@@ -207,18 +207,24 @@ as FSP-based start-up code does (the Arduino core included):
   programmed (`MSPMPUOAD`, `MSPMPUSA`, `MSPMPUEA`, and `NMIER.SPEEN`). This bootloader leaves them
   at their reset values. Both bootloaders hand over with the monitor itself disabled.
 
-Known remaining differences from the C++ bootloader:
+### Known remaining differences from the C++ bootloader
 
-- **No update-in-progress marker.** The C++ bootloader writes a marker at offset `0x10` of the
-  metadata block before it erases the app slot, and parks while the marker is set and no record is
-  valid. This bootloader neither writes nor reads it. A metadata block written by the C++
-  bootloader (record plus marker) reads as valid here.
-- **No deferred vector unit.** The C++ bootloader holds the image's first 8 bytes (SP and reset
-  vector) in RAM and programs them only at commit, so a half-written image fails the SP-word
-  fallback. This bootloader programs them with the first block: an update interrupted after that
-  block leaves no record but a plausible SP word, and the fallback boots the partial image.
-- **No CAN idle timeout.** The C++ bootloader resets out of CAN update mode after 20 s without an
-  accepted protocol frame. This bootloader stays in CAN update mode until GO or a reset.
+The application contract above is the same under both bootloaders. This list covers the
+bootloaders' own behaviour: how an update runs over CAN and USB, and what the chip is left in. An
+application image is not affected by any of it; a host tool or a recovery procedure written
+against the C++ bootloader can be.
+
+- **No CAN idle reset in CAN-only mode.** The C++ bootloader resets out of CAN update mode after
+  20 s without an accepted protocol frame. This bootloader stays in CAN-only update mode until GO
+  or a reset.
+- **DFU `wTransferSize` is 2048, not 64.** The C++ bootloader's DFU functional descriptor
+  advertises 64-byte transfers; this one advertises 2048 (one flash block per download request).
+  Plain `dfu-util -a0 -D <file>` reads the descriptor and works with both. A host script that pins
+  the C++ value with `-t 64` fails here.
+- **Residual chip state at the jump.** The ICU `IELSR0`–`IELSR3` links and the stack-monitor
+  registers, as listed under
+  [One application image for both bootloaders](#one-application-image-for-both-bootloaders).
+- TBD-MARKER
 
 ## Repo layout
 

@@ -2,12 +2,14 @@
 # Build the release firmware and export flashable .elf/.bin/.hex artifacts into out/.
 #
 # Builds the bootloader and the demo app for thumbv7em-none-eabihf, copies each ELF to out/,
-# converts it to .bin and .hex, and checks bootloader.bin against the 16384 B bootloader gate
-# (the 16 KB region shared with the C++ bootloader, same gate as CI).
+# converts it to .bin and .hex, and applies CI's two gates to bootloader.bin: the 16384 B
+# size gate (the 16 KB region shared with the C++ bootloader) and the option-byte check (the
+# 64 bytes at flash 0x400 against the stock dump).
 # Runs anywhere with the pinned Rust toolchain (Git Bash / WSL / Linux / CI).
 #
 # Errors:      `set -euo pipefail` — the first failing step aborts the script; exits 1 when
-#              bootloader.bin exceeds the gate.
+#              bootloader.bin exceeds the size gate or its option bytes differ from the stock
+#              dump.
 # Depends on:  llvm-objcopy / llvm-size from the toolchain's llvm-tools component (already
 #              required by rust-toolchain.toml) — same tool CI uses.
 # See also:    scripts/build-out.ps1 (the PowerShell 7+ port).
@@ -21,6 +23,20 @@ TARGET=thumbv7em-none-eabihf
 OUT=out
 # boot_logic::memory_map::BOOT_SIZE; .github/workflows/ci.yml SIZE_GATE_BYTES.
 BOOT_GATE_BYTES=16384
+# OFS0/OFS1/Security-MPU option bytes, flash 0x400..0x43F, byte-identical to the stock
+# bootloader dump (bootloader/src/ofs.rs). Must equal EXPECTED_OFS_HEX in
+# .github/workflows/ci.yml.
+OFS_OFFSET=1024
+OFS_LEN=64
+EXPECTED_OFS_HEX="\
+ffffffffdfceffff\
+fcffff00ffffff00\
+fcffff00ffffff00\
+fcffff00ffffff00\
+fcff0f20ffff0f20\
+fcff7f40ffff7f40\
+fcff0d40ffff0d40\
+ffffffffffffffff"
 HOST="$(rustc -vV | sed -n 's/host: //p')"
 OBJCOPY="$(rustc --print sysroot)/lib/rustlib/$HOST/bin/llvm-objcopy"
 SIZE="$(rustc --print sysroot)/lib/rustlib/$HOST/bin/llvm-size"
@@ -52,3 +68,13 @@ if [ "$boot_bytes" -gt "$BOOT_GATE_BYTES" ]; then
   echo "error: bootloader.bin exceeds the $BOOT_GATE_BYTES B bootloader region" >&2
   exit 1
 fi
+
+# A wrong byte here can brick the board (SPEC §1.5), so a mismatch is as fatal as in CI.
+actual_ofs_hex="$(od -An -v -tx1 -j "$OFS_OFFSET" -N "$OFS_LEN" "$OUT/bootloader.bin" | tr -d ' \n')"
+if [ "$actual_ofs_hex" != "$EXPECTED_OFS_HEX" ]; then
+  echo "error: bootloader.bin option bytes at flash 0x400..0x43F differ from the stock dump" >&2
+  echo "  expected: $EXPECTED_OFS_HEX" >&2
+  echo "  actual:   $actual_ofs_hex" >&2
+  exit 1
+fi
+echo "bootloader.bin: option bytes 0x400..0x43F match the stock dump"

@@ -1,11 +1,13 @@
 # Build the release firmware and export flashable .elf/.bin/.hex artifacts into out/.
 #
 # PowerShell 7+ port of build-out.sh for Windows: builds the bootloader and the demo app,
-# copies each ELF to out/, converts it to .bin and .hex, and checks bootloader.bin against the
-# 16384 B bootloader gate (the 16 KB region shared with the C++ bootloader, same gate as CI).
+# copies each ELF to out/, converts it to .bin and .hex, and applies CI's two gates to
+# bootloader.bin: the 16384 B size gate (the 16 KB region shared with the C++ bootloader) and
+# the option-byte check (the 64 bytes at flash 0x400 against the stock dump).
 #
 # Errors:      `$ErrorActionPreference = 'Stop'`; a failed cargo build throws with its exit
-#              code, and a bootloader.bin over the gate throws.
+#              code, and a bootloader.bin over the size gate or with option bytes that differ
+#              from the stock dump throws.
 # Depends on:  llvm-objcopy.exe / llvm-size.exe from the toolchain's llvm-tools component
 #              (already required by rust-toolchain.toml) — same tool CI uses.
 # See also:    scripts/build-out.sh.
@@ -19,6 +21,21 @@ $Target = 'thumbv7em-none-eabihf'
 $Out = 'out'
 # boot_logic::memory_map::BOOT_SIZE; .github/workflows/ci.yml SIZE_GATE_BYTES.
 $BootGateBytes = 16384
+# OFS0/OFS1/Security-MPU option bytes, flash 0x400..0x43F, byte-identical to the stock
+# bootloader dump (bootloader/src/ofs.rs). Must equal EXPECTED_OFS_HEX in
+# .github/workflows/ci.yml.
+$OfsOffset = 0x400
+$OfsLength = 64
+$ExpectedOfsHex = -join @(
+    'ffffffffdfceffff'
+    'fcffff00ffffff00'
+    'fcffff00ffffff00'
+    'fcffff00ffffff00'
+    'fcff0f20ffff0f20'
+    'fcff7f40ffff7f40'
+    'fcff0d40ffff0d40'
+    'ffffffffffffffff'
+)
 $Host_ = (& rustc -vV | Select-String '^host: ').Line -replace '^host: ', ''
 $Sysroot = (& rustc --print sysroot).Trim()
 $BinDir = Join-Path $Sysroot "lib\rustlib\$Host_\bin"
@@ -53,3 +70,14 @@ Write-Host "bootloader.bin: $BootBytes B / $BootGateBytes B gate"
 if ($BootBytes -gt $BootGateBytes) {
     throw "bootloader.bin exceeds the $BootGateBytes B bootloader region"
 }
+
+# A wrong byte here can brick the board (SPEC §1.5), so a mismatch is as fatal as in CI.
+$BootImage = [System.IO.File]::ReadAllBytes((Resolve-Path "$Out/bootloader.bin").Path)
+$OfsBytes = $BootImage | Select-Object -Skip $OfsOffset -First $OfsLength
+$ActualOfsHex = -join ($OfsBytes | ForEach-Object { $_.ToString('x2') })
+if ($ActualOfsHex -ne $ExpectedOfsHex) {
+    Write-Host "  expected: $ExpectedOfsHex"
+    Write-Host "  actual:   $ActualOfsHex"
+    throw 'bootloader.bin option bytes at flash 0x400..0x43F differ from the stock dump'
+}
+Write-Host 'bootloader.bin: option bytes 0x400..0x43F match the stock dump'

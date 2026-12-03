@@ -317,12 +317,16 @@ jobs:
         run: cargo build --release --target thumbv7em-none-eabihf --workspace --exclude boot-logic --exclude bootloader
       - name: Build ra4m1-hal example ELFs (loaded by the robot suites)
         run: cargo build --release --target thumbv7em-none-eabihf -p ra4m1-hal --examples
-      # The default (lean) bootloader has no defmt and so no `_SEGGER_RTT` symbol;
-      # bootloader.robot boots to the first RTT log line, so the suites need the
-      # debug flavor. This overwrites the lean ELF from the step above; the size
-      # gate builds its own lean image in the firmware-build job.
-      - name: Build the defmt bootloader ELF (loaded by bootloader.robot)
-        run: cargo build --release --target thumbv7em-none-eabihf -p bootloader --features defmt
+      # bootloader.robot runs its flash, CAN and VBTBKR cases on the lean (shipped)
+      # bootloader: the only flavor that fits the 16 KB region, so the only one an
+      # ERASE of the app slot (0x4000 up) leaves intact.
+      - name: Build the lean bootloader ELF (loaded by bootloader.robot)
+        run: cargo build --release --target thumbv7em-none-eabihf -p bootloader
+      # The lean bootloader has no defmt and so no `_SEGGER_RTT` symbol; the suite's
+      # first-log-line case needs the debug flavor. It goes to its own target
+      # directory so it does not overwrite the lean ELF.
+      - name: Build the defmt bootloader ELF (loaded by bootloader.robot's log-line case)
+        run: cargo build --release --target thumbv7em-none-eabihf -p bootloader --features defmt --target-dir target/defmt
 
       # Discover and run ALL renode/*.robot suites (smoke today; analog/serial/
       # bootloader added in parallel). The host shell expands the glob to files

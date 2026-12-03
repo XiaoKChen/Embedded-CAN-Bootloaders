@@ -9,12 +9,19 @@
 #               consumed, a CAN HELLO reply, and FACI erase -> program -> read-back.
 # Not covered:  flash P/E timing and the fetch-stall hazard, CAN bit-timing, HOCO tolerance,
 #               USB PHY/DFU, analog, and the host-side can_flash.py loop (details below).
+# Invariants:   the flash, CAN and VBTBKR cases load the lean (shipped) ELF, which fits the
+#               16 KB bootloader region; only the log-line case loads the `--features defmt`
+#               ELF. That debug image is larger than 16 KB and reaches into the app slot
+#               (0x4000 up), so an ERASE would blank its own code.
 # See also:     Ra4m1FlashLp.cs; Ra4m1Can0.cs; bootloader.resc; docs/plan-m2.5-renode.md §2.
 #
 # Boots the REAL bootloader release ELF (the artifact `cargo build --release -p
 # bootloader` produces at target/thumbv7em-none-eabihf/release/bootloader) on the
 # UNO R4 Minima platform, augmented with three custom models, and exercises the
-# M0-M2 integration paths that boot-logic host tests structurally cannot reach:
+# M0-M2 integration paths that boot-logic host tests structurally cannot reach.
+# The lean ELF has no defmt and so no `_SEGGER_RTT` symbol; the one case that
+# reads the RTT buffer loads the debug flavor, built into its own target
+# directory so the two ELFs coexist:
 #
 #   - renode/Ra4m1Gpt320.cs   GPT320 time base (executor ticks; existing model).
 #   - renode/Ra4m1FlashLp.cs  FACI-LP flash P/E sequencer -> backing code flash.
@@ -46,6 +53,7 @@
 # Run from the REPO ROOT (paths are ${CURDIR}-relative; Renode's CWD must be the
 # repo root and its path must have no spaces/parentheses):
 #   cargo build --release -p bootloader
+#   cargo build --release -p bootloader --features defmt --target-dir target/defmt
 #   <renode-install>/renode-test renode/bootloader.robot
 
 *** Settings ***
@@ -56,7 +64,9 @@ ${GPT_MODEL}          @${CURDIR}/Ra4m1Gpt320.cs
 ${FACI_MODEL}         @${CURDIR}/Ra4m1FlashLp.cs
 ${CAN_MODEL}          @${CURDIR}/Ra4m1Can0.cs
 ${PLATFORM}           @${CURDIR}/ra4m1-uno-r4.repl
+# Lean (shipped) ELF, and the `--features defmt` ELF from `--target-dir target/defmt`.
 ${BOOT_ELF}           @${CURDIR}/../target/thumbv7em-none-eabihf/release/bootloader
+${BOOT_DEFMT_ELF}     @${CURDIR}/../target/defmt/thumbv7em-none-eabihf/release/bootloader
 
 # Backup-register (VBTBKR) boot-mode handoff words (bootloader/src/main.rs,
 # crates/ra4m1-embassy/src/vbtbkr.rs; VBTBKR array base 0x4001E500).
@@ -73,14 +83,18 @@ ${CMD_ERASE}          0x02
 ${CMD_DATA}           0x03
 ${PROTO_VERSION}      0x01
 
-# App slot base (boot_logic::memory_map::APP_BASE) — first erasable app block.
-${APP_BASE}           0x8000
+# App slot base (boot_logic::memory_map::APP_BASE) — first erasable app block,
+# and the second word of that block's first write unit.
+${APP_BASE}           0x4000
+${APP_BASE_WORD_1}    0x4004
 
 *** Keywords ***
 Build Bootloader Machine
     # Mirror renode/bootloader.resc: compile the models, load the base platform,
     # then a fragment binding FACI-LP, CAN0 and the VBTBKR backup memory, load the
-    # real ELF, and wire CAN0 to a CANHub.
+    # real ELF (the lean one unless a case asks for the debug flavor), and wire
+    # CAN0 to a CANHub.
+    [Arguments]                     ${elf}=${BOOT_ELF}
     Execute Command                 include ${GPT_MODEL}
     Execute Command                 include ${FACI_MODEL}
     Execute Command                 include ${CAN_MODEL}
@@ -89,7 +103,7 @@ Build Bootloader Machine
     Execute Command                 machine LoadPlatformDescriptionFromString "faci: MTD.Ra4m1FlashLp @ sysbus 0x407EC000"
     Execute Command                 machine LoadPlatformDescriptionFromString "can0: CAN.Ra4m1Can0 @ sysbus 0x40050000"
     Execute Command                 machine LoadPlatformDescriptionFromString "vbtbkr_backup: Memory.ArrayMemory @ sysbus 0x4001E500 { size: 0x200 }"
-    Execute Command                 sysbus LoadELF ${BOOT_ELF}
+    Execute Command                 sysbus LoadELF ${elf}
     Execute Command                 emulation CreateCANHub "canHub"
     Execute Command                 connector Connect sysbus.can0 canHub
 
@@ -138,10 +152,10 @@ Inject Frame
 *** Test Cases ***
 Bootloader Boots To First Log Line
     [Documentation]                 Core + memory + vector table + LoadELF + the
-    ...                             CGC-ready shim: the real ELF boots and defmt-rtt
-    ...                             emits the S0 banner, so the up-channel WrOff grows
-    ...                             from 0. Mirrors bench S0.
-    Build Bootloader Machine
+    ...                             CGC-ready shim: the debug-flavor ELF boots and
+    ...                             defmt-rtt emits the S0 banner, so the up-channel
+    ...                             WrOff grows from 0. Mirrors bench S0.
+    Build Bootloader Machine        ${BOOT_DEFMT_ELF}
     Execute Command                 emulation RunFor "0.05"
     ${wroff}=                       Read RTT WrOff
     Should Be True                  ${wroff} > 0
@@ -196,7 +210,7 @@ FACI Erase Then Program Reads Back
     # growing (Renode v1.16.1 has no Wait For Frame keyword — see Read Model Uint).
     Inject And Settle               ${CMD_ID}  ${CMD_HELLO}  ${PROTO_VERSION}  0  0  0  0  0  0
     Inject And Settle               ${CMD_ID}  ${CMD_SIZE}  0  0x08  0  0  0  0  0
-    # ERASE -> the driver erases the metadata block + all 111 app blocks.
+    # ERASE -> the driver erases the metadata block + all 119 app blocks.
     Inject And Settle               ${CMD_ID}  ${CMD_ERASE}  0  0  0  0  0  0  0  settle=1.0
     ${erased}=                      Read Dword    ${APP_BASE}
     Should Be Equal As Integers     ${erased}    0xFFFFFFFF
@@ -205,7 +219,7 @@ FACI Erase Then Program Reads Back
     Inject And Settle               ${CMD_ID}  ${CMD_DATA}  0x00  0x11  0x22  0x33  0x44  0x55  0x66
     Inject And Settle               ${CMD_ID}  ${CMD_DATA}  0x01  0x77  0x88  0  0  0  0
     ${lo}=                          Read Dword    ${APP_BASE}
-    ${hi}=                          Read Dword    0x8004
+    ${hi}=                          Read Dword    ${APP_BASE_WORD_1}
     Should Be Equal As Integers     ${lo}    0x44332211
     ...                             programmed low word read back wrong through the FACI model
     Should Be Equal As Integers     ${hi}    0x88776655

@@ -78,13 +78,19 @@ against a pinned Renode. To reproduce a CI-equivalent run on a dev box:
 2. **Build the ELFs the suites `LoadELF`** (from the repo root):
    ```sh
    cargo build --release --target thumbv7em-none-eabihf -p ra4m1-hal --examples
-   cargo build --release --target thumbv7em-none-eabihf -p bootloader --features defmt  # suites read RTT
+   cargo build --release --target thumbv7em-none-eabihf -p bootloader   # lean: flash/CAN/VBTBKR cases
+   cargo build --release --target thumbv7em-none-eabihf -p bootloader --features defmt \
+     --target-dir target/defmt                                          # debug: the RTT log-line case
    ```
+   `bootloader.robot` loads the lean (shipped) ELF for every case that erases or programs flash:
+   the `--features defmt` image is larger than the 16 KB bootloader region and reaches into the
+   app slot at `0x4000`, so an ERASE would blank its own code. The separate `--target-dir` keeps
+   the two ELFs from overwriting each other.
 3. **Run from a checkout path with NO spaces or parentheses.** Renode's monitor cannot tokenize
    `@paths` containing them, and the suites resolve their `.cs`/`.repl`/ELF assets through
    `${CURDIR}` (an absolute path). If your working copy lives under such a path (e.g.
    `…\Work ( Normal Corporation )\…`), run the suites from a clean-path **copy** of `renode/` plus
-   the built `target/…` ELFs — a junction does **not** help because Robot resolves `${CURDIR}` back
+   the built `target/…` ELFs (`target/defmt/…` included) — a junction does **not** help because Robot resolves `${CURDIR}` back
    to the real path. Then:
    ```sh
    <renode-portable>/renode-test renode/smoke.robot renode/analog.robot renode/serial.robot renode/bootloader.robot
@@ -139,7 +145,8 @@ into CI — the `bootloader.robot` CAN case is frame-level (HELLO → reply) via
 
 All four suites run in CI as a **`renode` job** (`needs: firmware-build`) in the pinned
 `antmicro/renode:1.16.1` container (`.github/workflows/ci.yml`), which rebuilds the `ra4m1-hal`
-example + bootloader ELFs the suites `LoadELF`. The suites use `${CURDIR}`-relative absolute paths
+example ELFs and both bootloader ELFs (lean, and `--features defmt` under `target/defmt`) the suites
+`LoadELF`. The suites use `${CURDIR}`-relative absolute paths
 (clean in a CI checkout), the C# models compile at runtime (no Renode rebuild), and each run is
 headless, bounded (per-test timeout), and deterministic (virtual time). CI now runs only on `embassy-ra4m1-v*` tag
 pushes and manual `workflow_dispatch`. Renode version pinned: **v1.16.1**.

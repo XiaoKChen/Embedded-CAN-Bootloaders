@@ -77,6 +77,7 @@ use crate::tasks::{led, usb_dfu};
 mod board;
 mod drivers;
 mod flash_read;
+mod mem;
 mod ofs;
 mod tasks;
 

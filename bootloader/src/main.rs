@@ -258,8 +258,8 @@ fn load_config(flash: &mut FlashLp) -> DfuConfig {
 /// so an application finds the same core and chip state behind either
 /// bootloader.
 ///
-/// What the application inherits (the contract; `docs/` states it for app
-/// authors):
+/// What the application inherits (the contract; README § "One application
+/// image for both bootloaders" states it for app authors):
 ///
 /// - interrupts masked (PRIMASK set) — the application enables them;
 /// - `VTOR` = `APP_BASE`, `CONTROL` = 0 (privileged thread mode on MSP, no

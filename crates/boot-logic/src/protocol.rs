@@ -6,8 +6,8 @@
 //! [`Effect`] to perform. Flash, CAN and the clock never appear here, so every wire behavior is
 //! host-testable (R41).
 //!
-//! Owns:        the session state machine and the frame formats; SIZE/ERASE/HELLO values
-//!              superseded by docs/plan.md §1.2 follow the plan.
+//! Owns:        the session state machine and the frame formats. The slot size HELLO announces
+//!              and SIZE is checked against comes from `memory_map` (the C++ bootloader's map).
 //! Not here:    performing flash, CRC streaming and CAN I/O — the firmware task executes each
 //!              [`Effect`] and feeds the completion back.
 //! Invariants:  the machine can never wedge: a completion matching no outstanding effect is

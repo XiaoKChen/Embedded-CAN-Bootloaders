@@ -194,8 +194,9 @@ const STATUS_EXIT_TIMEOUT: u32 = 1 << 9;
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[non_exhaustive]
 pub enum FlashError {
-    /// R3 guard (tightened, plan §8): erase/program below `APP_BASE`
-    /// refused — the bootloader never writes its own region.
+    /// R3 guard: erase/program below `APP_BASE` (`0x4000`, the end of the
+    /// 16 KB bootloader region) refused — the bootloader never writes its
+    /// own region.
     Protected,
     /// Address/length not aligned to the required unit (8 B program,
     /// 2 KB erase).
@@ -888,7 +889,7 @@ impl FlashLp {
         })
     }
 
-    /// R3 guard (tightened): erase/program must stay inside
+    /// R3 guard: erase/program must stay inside
     /// `[APP_BASE, CODE_FLASH_SIZE)` — app slot + metadata block; the
     /// metadata block is the last block, so its end is the flash end
     /// (const-asserted in `boot_logic::memory_map`).

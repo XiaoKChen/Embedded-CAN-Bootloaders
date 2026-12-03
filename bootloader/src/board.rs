@@ -13,34 +13,28 @@
 //! Invariants:  `init()` runs exactly once, from `main`, before any other peripheral access.
 //! Depends on:  `ra4m1_embassy` (clocks, pin-function helpers) and the `ra4m1` PAC.
 //! See also:    `main.rs` (consumes `system` for the boot decision), `tasks/led.rs` (takes the
-//!              GPT/PFS pieces at spawn time).
-//!
-//! `main` consumes `system` for the boot decision (VBTBKR handoff words, reset-status read) and
-//! hands the GPT/PFS pieces to the parked-mode LED task.
+//!              PFS pieces at spawn time).
 
 use ra4m1_embassy::{clocks, pfs};
 
 /// UNO R4 Minima built-in LED "L": D13 = P111. Switched on here as the
-/// bring-up indicator; in parked mode `tasks::led` repurposes the pin for
-/// the GPT ch3 PWM fade (SPEC §2.5).
-const LED_PORT: u8 = 1;
-const LED_PIN: u8 = 11;
+/// bring-up indicator; in parked mode `tasks::led` blinks it (SPEC §2.5).
+pub const LED_PORT: u8 = 1;
+pub const LED_PIN: u8 = 11;
 
 /// Everything `main` needs after bring-up, split once at boot.
 pub struct Board {
     /// SYSTEM block: VBTBKR handoff words, reset/clock status registers.
     pub system: ra4m1::SYSTEM,
-    /// GPT channel 3 — the parked-mode LED PWM (`tasks::led`).
-    pub gpt163: ra4m1::GPT163,
     /// Pin-function blocks, owned by the LED task after spawn. CAN0's
     /// driver uses its own transient, documented PFS access for P102/P103
     /// only (see `drivers::can0::init_hw`'s SAFETY note).
     pub pfs: ra4m1::PFS,
     pub pmisc: ra4m1::PMISC,
-    /// USBFS controller singleton — handed to `tasks::usb_dfu`'s
-    /// `drivers::usbfs::Driver` in parked mode (U2.3). The rail it needs is
-    /// powered by `usb_rail::power_up_transceiver_rail` before the driver is
-    /// constructed; CAN-only mode drops it unused.
+    /// USBFS controller singleton — handed to `tasks::usb_dfu` in parked
+    /// mode. The rail it needs is powered by
+    /// `usb_rail::power_up_transceiver_rail` before the task starts;
+    /// CAN-only mode drops it unused.
     pub usbfs: ra4m1::USBFS,
 }
 
@@ -57,13 +51,12 @@ pub fn init() -> Board {
     clocks::init_hoco_48mhz(&p.SYSTEM);
 
     // LED on = "board alive" indicator: stays solid in CAN-only mode,
-    // replaced by the PWM fade once the parked-mode LED task starts, and
+    // replaced by the blink once the parked-mode LED task starts, and
     // visible only for the microseconds before an app jump.
     pfs::set_gpio_output(&p.PFS, &p.PMISC, LED_PORT, LED_PIN, true);
 
     Board {
         system: p.SYSTEM,
-        gpt163: p.GPT163,
         pfs: p.PFS,
         pmisc: p.PMISC,
         usbfs: p.USBFS,

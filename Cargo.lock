@@ -75,8 +75,6 @@ dependencies = [
  "embassy-executor",
  "embassy-sync",
  "embassy-time",
- "embassy-usb",
- "embassy-usb-driver",
  "embedded-can",
  "embedded-storage",
  "panic-probe",

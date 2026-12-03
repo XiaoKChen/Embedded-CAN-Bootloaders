@@ -49,11 +49,11 @@ use crate::FlashMutex;
 const CAN_RX_POLL: Duration = Duration::from_micros(500);
 
 /// Blocks one ERASE covers: the metadata block FIRST (fail-closed ordering,
-/// SPEC §4.5), then all 111 app-slot blocks (R21, plan §1.2 values).
+/// SPEC §4.5), then all 119 app-slot blocks (R21, `memory_map` values).
 const ERASE_TOTAL_BLOCKS: u32 = 1 + APP_BLOCK_COUNT;
 
 /// Bytes hashed per VERIFY-CRC chunk between yields: ~0.3 ms of bitwise
-/// CRC-32 at 48 MHz, so the LED fade never visibly stalls during VERIFY.
+/// CRC-32 at 48 MHz, so the LED blink never visibly stalls during VERIFY.
 const CRC_CHUNK: usize = 256;
 
 /// Awaited before terminal resets so the probe-rs host drains the RTT
@@ -98,7 +98,7 @@ struct Session {
     info_name: [u8; dfu_config::NAME_LEN],
     info_name_len: u8,
     /// ERASE progress: `Some(n)` = next block to erase (0 = metadata block,
-    /// 1..=111 = app block n−1); `None` = no erase in flight (R21 chunking).
+    /// 1..=119 = app block n−1); `None` = no erase in flight (R21 chunking).
     erase_next: Option<u32>,
 }
 
@@ -363,7 +363,7 @@ impl Session {
 }
 
 /// Stream CRC-32 over code flash `[APP_BASE, APP_BASE + len)` (VERIFY,
-/// SPEC §4.6), yielding between [`CRC_CHUNK`]-byte chunks so the LED fade
+/// SPEC §4.6), yielding between [`CRC_CHUNK`]-byte chunks so the LED blink
 /// stays live through the ~0.3 s a full-slot hash takes.
 async fn compute_app_crc(len: u32) -> u32 {
     let reader = CodeFlashReader;
@@ -391,7 +391,7 @@ async fn compute_app_crc(len: u32) -> u32 {
 /// One-poll yield back to the executor (`embassy_futures::yield_now`'s
 /// shape, hand-rolled because embassy-futures is not among this crate's
 /// frozen dependencies): wakes itself immediately, so the task resumes on
-/// the next executor pass after other ready tasks (the LED fade) have run.
+/// the next executor pass after other ready tasks (the LED blink) have run.
 fn yield_now() -> impl core::future::Future<Output = ()> {
     let mut yielded = false;
     core::future::poll_fn(move |cx| {

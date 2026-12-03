@@ -1,144 +1,143 @@
-//! USB DFU 1.1 function (device class) for parked/DFU mode.
+//! USB DFU 1.1 device for parked mode: the EP0 control stack, the DFU class, the flash storage.
 //!
-//! U2.2, docs/plan.md §6 M2; SPEC §6.1–6.3, R36–R38, with the plan §1.2/§8 layout values
-//! superseding R36's block counts. The bootloader **is** DFU mode — there is no run-time
-//! (appIDLE) half. The module is fully generic over `D: embassy_usb::driver::Driver<'d>`; the
-//! concrete USBFS driver is U2.1's and never appears in the generic pieces.
+//! SPEC §6.1–6.3, R36–R38. The bootloader **is** DFU mode — there is no run-time (appIDLE) half.
+//! DFU needs only the default control pipe, so this module serves the standard and DFU requests
+//! itself on `drivers::usbfs` instead of pulling in a general USB device stack: the same
+//! requests and descriptors as the C++ bootloader's TinyUSB build, in a fraction of the 16 KB
+//! region.
 //!
-//! Owns:        the DFU descriptors and identity (VID/PID, memory-layout strings), the pure
-//!              DFU state machine ([`machine`]), the flash-backed [`DfuStorage`] implementation
-//!              and the DETACH → drain → reset flow (SPEC §6.1).
+//! Owns:        the USB identity and descriptors (VID/PID, the memory-layout strings), the
+//!              standard-request subset below, the DFU class requests, the pure DFU state
+//!              machine ([`machine`]), the flash-backed [`DfuStorage`] implementation and the
+//!              DETACH → drain → reset flow (SPEC §6.1).
 //! Not here:    the USBFS register layer (`drivers/usbfs.rs`); flash sequencing
 //!              (`drivers/flash_lp.rs`); the CAN session (`tasks/can_update.rs`); spawning
 //!              (`main.rs`).
-//! Invariants:  downloads clamp at the 111-block app slot (the machine's SPEC §6.3 oversize
+//! Invariants:  downloads clamp at the 119-block app slot (the machine's SPEC §6.3 oversize
 //!              guard); the metadata block is written only by the machine's manifest (R38). The
 //!              DFU config block is never re-read here (R37 — `main` loads it once).
-//! Concurrency: flash is the shared `FlashMutex`; the synchronous [`Handler`] hooks run flash
-//!              work inline in the control request. No device-side timeouts by design: the
-//!              device is a server parked on host commands, and the host owns every
-//!              retry/timeout budget. The only exits are the DETACH reset and an external reset.
-//! Errors:      [`machine`] reports [`StorageError`] through DFU status codes.
-//! Depends on:  `embassy_usb`, `boot_logic`, `flash_read`, `drivers::flash_lp`.
+//! Concurrency: flash is the shared `FlashMutex`; flash work runs inline in the control request.
+//!              No device-side timeouts by design: the device is a server parked on host
+//!              commands, and the host owns every retry/timeout budget. The only exits are the
+//!              DETACH reset and an external reset.
+//! Errors:      a request this device does not serve stalls EP0; [`machine`] reports
+//!              [`StorageError`] through DFU status codes.
+//! Depends on:  `drivers::usbfs`, `boot_logic`, `flash_read`, `drivers::flash_lp`, `tasks::led`
+//!              (the blink interval).
 //! See also:    `drivers/usbfs.rs`; `tasks/can_update.rs`; docs/plan.md §4, §6; SPEC §6.
 //!
 //! # Pieces
 //!
 //! - [`machine`]: the pure DFU state machine over the [`DfuStorage`] seam — zero USB/HAL/executor
-//!   deps, so U2.3 implements storage and the SPEC §6.3 guards stay host-testable logic.
-//! - [`DfuHandler`]: the embassy-usb [`Handler`] gluing control requests to the machine (one DFU
-//!   interface, alt 0 `@CodeFlash` / alt 1 `@DataFlash`).
-//! - [`register`]: writes the descriptors into a [`Builder`] and installs the handler.
-//! - [`run_device`]: drives [`UsbDevice::run`] and performs the DETACH → drain → reset flow (SPEC
-//!   §6.1).
+//!   deps, so the SPEC §6.3 guards stay host-testable logic.
+//! - `Device`: the device-side state and the request handlers. One DFU interface, alt 0
+//!   `@CodeFlash` / alt 1 `@DataFlash`, the C++ bootloader's descriptor shape.
+//! - [`run`]: the task. It serves bus events and SETUP packets from `drivers::usbfs`.
 //!
-//! # U2.3 integration seam
+//! # Standard requests served
 //!
-//! `#[embassy_executor::task]` functions cannot be generic, so U2.3 wraps
-//! these pieces in a concrete task around the U2.1 driver type:
+//! GET_DESCRIPTOR (device, configuration, string), SET_ADDRESS, SET/GET_CONFIGURATION,
+//! SET/GET_INTERFACE and GET_STATUS. Everything else stalls:
 //!
-//! ```ignore
-//! #[embassy_executor::task]
-//! async fn usb_dfu(driver: crate::drivers::usbfs::Driver<'static>) {
-//!     static DETACH: DetachSignal = DetachSignal::new();
-//!     // U2.3 storage impl: writable-window blocks over the shared
-//!     // Mutex<NoopRawMutex, FlashLp>, reads via memory-mapped code flash.
-//!     let mut handler = DfuHandler::new(storage, &DETACH);
-//!     let mut builder = embassy_usb::Builder::new(
-//!         driver,
-//!         device_config(mfr, prod, serial), // names from the config block (R37)
-//!         config_descriptor_buf,            // ≥ 64 B
-//!         bos_descriptor_buf,               // ≥ 16 B
-//!         &mut [],                          // no MS OS descriptors
-//!         control_buf,                      // ≥ CONTROL_BUF_LEN (2 KB DNLOAD data stage)
-//!     );
-//!     register(&mut builder, &mut handler);
-//!     let mut usb = builder.build();
-//!     run_device(&mut usb, &DETACH).await
-//! }
-//! ```
-//!
-//! When the concrete driver's lifetime is `'static`, every `&'d mut` above
-//! (buffers + handler) must be `'static` too — `StaticCell` per rules
-//! (embassy.md), never `static mut`.
+//! - BOS and device-qualifier descriptors — a full-speed-only USB 2.00 device has neither, and
+//!   the C++ bootloader's TinyUSB stalls them too;
+//! - SET/CLEAR_FEATURE for remote wakeup and endpoint halt. TinyUSB would accept those; no host
+//!   sends them to a device whose descriptors offer no remote wakeup and no endpoint besides
+//!   EP0.
 //!
 //! # Blocking exceptions (docs/plan.md §4 class)
 //!
-//! The [`Handler`] hooks are synchronous, so — exactly like the C TinyUSB
-//! callbacks — flash work runs inline in the control request:
+//! Flash work runs inline in the control request, exactly like the C++ TinyUSB callbacks:
 //!
 //! - each full DNLOAD chunk = one block erase + one block program (the same
-//!   bounded, IRQ-masked FACI sessions can_update uses; R39 granularity);
+//!   bounded, IRQ-masked FACI sessions `can_update` uses; R39 granularity);
 //! - the manifest CRC pass reads back the whole image once (≤ ~0.27 s for a
 //!   full slot at 48 MHz, once per completed download).
-
-use core::future::{poll_fn, Future};
-use core::pin::{pin, Pin};
-use core::sync::atomic::{AtomicBool, Ordering};
-use core::task::Poll;
 
 use boot_logic::dfu_config::{self, DfuConfig};
 use boot_logic::image_meta::{ImageRead, MetadataRecord};
 use boot_logic::memory_map::{
-    APP_BASE, BOOT_SIZE, CODE_FLASH_SIZE, FLASH_BLOCK_SIZE, METADATA_ADDR,
+    APP_BASE, APP_BLOCK_COUNT, BOOT_SIZE, CODE_FLASH_SIZE, FLASH_BLOCK_SIZE, METADATA_ADDR,
 };
 use embassy_time::{Duration, Timer};
-use embassy_usb::control::{InResponse, OutResponse, Recipient, Request, RequestType};
-use embassy_usb::driver::Driver;
-use embassy_usb::types::{InterfaceNumber, StringIndex};
-use embassy_usb::{Builder, Config, Handler, UsbDevice, UsbVersion};
-use static_cell::StaticCell;
 
 use crate::drivers::flash_lp::DATA_FLASH_BASE;
+use crate::drivers::usbfs::{Abandoned, Event, Usbfs, EP0_MAX_PACKET_SIZE};
 use crate::flash_read::CodeFlashReader;
-use machine::{DfuAlt, DfuStorage, StorageError};
+use crate::tasks::led;
+use machine::{DfuAlt, DfuMachine, DfuStorage, StorageError};
 
 // --- Identity & descriptors (SPEC §6.1, R36) -----------------------------
 
 /// USB vendor ID: Arduino.
-pub const USB_VID: u16 = 0x2341;
+const USB_VID: u16 = 0x2341;
 /// USB product ID: UNO R4 Minima DFU bootloader.
-pub const USB_PID: u16 = 0x0369;
+const USB_PID: u16 = 0x0369;
+/// bcdDevice 1.00, fixed: Arduino's Windows DFU driver INF matches `Rev_0100` only.
+const DEVICE_RELEASE_BCD: u16 = 0x0100;
+/// bcdUSB 2.00.
+const USB_VERSION_BCD: u16 = 0x0200;
 
 /// Compiled-default manufacturer string; a valid config block overrides it
 /// at enumeration (R37).
-pub const DEFAULT_MANUFACTURER: &str = "Arduino";
-/// Compiled-default product string (C: `BOARD_NAME " DFU"`); config-block
+const DEFAULT_MANUFACTURER: &str = "Arduino";
+/// Compiled-default product string (C++: `BOARD_NAME " DFU"`); config-block
 /// override as above (R37).
-pub const DEFAULT_PRODUCT: &str = "UNO R4 Minima DFU";
+const DEFAULT_PRODUCT: &str = "UNO R4 Minima DFU";
 
 /// Alt-setting 0 memory-layout string, `dfu-util`-style
 /// (`<name>/<address>/<blocks>*<size><unit><mode>`).
 ///
-/// Arithmetic (plan §1.2/§8 — supersedes R36's `8*2Ka,120*2Kg`):
-/// - `16*2Ka` read-only blocks  = `BOOT_SIZE / FLASH_BLOCK_SIZE` = 32 KB / 2 KB = 16;
-/// - `112*2Kg` erase/write blocks = 111 app blocks (`APP_BLOCK_COUNT`) + the
-///   metadata block = 112 (uploads span all 112; *downloads* clamp at the
-///   111-block app slot — the machine's SPEC §6.3 oversize guard — and the
-///   metadata block is written only by the machine's manifest, R38);
-/// - 16 + 112 = 128 blocks = the whole 256 KB code flash.
+/// Byte-identical to the C++ bootloader's `CODE_FLASH_DESCRIPTOR` (`Makefile.minima`):
+/// - `8*2Ka` read-only blocks = `BOOT_SIZE / FLASH_BLOCK_SIZE` = 16 KB / 2 KB = 8;
+/// - `119*2Kg` erase/write blocks = the app slot (`APP_BLOCK_COUNT`), where downloads clamp
+///   (the machine's SPEC §6.3 oversize guard);
+/// - `1*2Ka` read-only block = the metadata block: uploads read through it, and only the
+///   machine's manifest writes it (R38);
+/// - 8 + 119 + 1 = 128 blocks = the whole 256 KB code flash.
 ///
 /// Const-asserted below so a memory-map edit cannot silently desync it.
-pub const CODE_FLASH_LAYOUT: &str = "@CodeFlash /0x00000000/16*2Ka,112*2Kg";
+const CODE_FLASH_LAYOUT: &str = "@CodeFlash /0x00000000/8*2Ka,119*2Kg,1*2Ka";
 
-/// Alt-setting 1 layout string, byte-identical to the C bootloader's
+/// Alt-setting 1 layout string, byte-identical to the C++ bootloader's
 /// (8 × 1 KB data-flash blocks, SPEC §1.2). The `0x08000000` address is the
 /// stock descriptor's value, kept frozen for tool parity — the RA4M1 data
 /// flash actually sits at `0x4010_0000`.
-pub const DATA_FLASH_LAYOUT: &str = "@DataFlash /0x08000000/8*1Kg";
+const DATA_FLASH_LAYOUT: &str = "@DataFlash /0x08000000/8*1Kg";
 
 const _: () = assert!(
-    BOOT_SIZE / FLASH_BLOCK_SIZE == 16,
-    "CODE_FLASH_LAYOUT '16*2Ka' desynced from the bootloader region"
+    BOOT_SIZE / FLASH_BLOCK_SIZE == 8,
+    "CODE_FLASH_LAYOUT '8*2Ka' desynced from the bootloader region"
 );
 const _: () = assert!(
-    machine::WRITABLE_BLOCKS == 112,
-    "CODE_FLASH_LAYOUT '112*2Kg' desynced from the app+metadata region"
+    APP_BLOCK_COUNT == 119 && machine::WRITABLE_BLOCKS == 119 + 1,
+    "CODE_FLASH_LAYOUT '119*2Kg,1*2Ka' desynced from the app slot + metadata block"
 );
 const _: () = assert!(
-    (16 + 112) * FLASH_BLOCK_SIZE == CODE_FLASH_SIZE,
+    (8 + 119 + 1) * FLASH_BLOCK_SIZE == CODE_FLASH_SIZE,
     "CODE_FLASH_LAYOUT block counts must tile the code flash exactly"
 );
+
+/// String-descriptor indices. 1–3 are the device's (3, the serial number, is
+/// not provided); the layout strings sit at 4 and 5 as in the C++ descriptors.
+const STRING_MANUFACTURER: u8 = 1;
+const STRING_PRODUCT: u8 = 2;
+const STRING_CODE_FLASH: u8 = 4;
+const STRING_DATA_FLASH: u8 = 5;
+
+/// Standard descriptor types (USB 2.0 Table 9-5).
+const DESC_DEVICE: u8 = 1;
+const DESC_CONFIGURATION: u8 = 2;
+const DESC_STRING: u8 = 3;
+const DESC_INTERFACE: u8 = 4;
+/// bDescriptorType of the DFU functional descriptor (DFU 1.1 §4.1.3).
+const DESC_DFU_FUNCTIONAL: u8 = 0x21;
+
+/// The one configuration's bConfigurationValue.
+const CONFIGURATION_VALUE: u8 = 1;
+/// The DFU interface's number, and how many alt settings it has.
+const DFU_INTERFACE: u8 = 0;
+const DFU_ALT_COUNT: u8 = 2;
 
 /// DFU interface class triple (DFU 1.1 §4.2.3): application-specific /
 /// DFU / **DFU-mode** protocol. The run-time protocol (`0x01`) is
@@ -147,20 +146,17 @@ const USB_CLASS_APPLICATION_SPECIFIC: u8 = 0xFE;
 const DFU_SUBCLASS: u8 = 0x01;
 const DFU_PROTOCOL_DFU_MODE: u8 = 0x02;
 
-/// bDescriptorType of the DFU functional descriptor (DFU 1.1 §4.1.3).
-const DESC_DFU_FUNCTIONAL: u8 = 0x21;
-
 /// bmAttributes: bitCanDnload | bitCanUpload | bitManifestationTolerant —
-/// the C build's `FUNC_ATTRS` exactly (no bitWillDetach: the host issues
+/// the C++ build's `FUNC_ATTRS` exactly (no bitWillDetach: the host issues
 /// DFU_DETACH and we reset, SPEC §6.1).
 const DFU_ATTRIBUTES: u8 = 0x07;
 
-/// wDetachTimeOut in ms (C parity).
+/// wDetachTimeOut in ms (C++ parity).
 const DETACH_TIMEOUT_MS: u16 = 1000;
 
 /// wTransferSize: one flash erase block per DNLOAD, so every full chunk is
 /// erase-one-block/program-one-block (R39 granularity). Deviation from the
-/// C's 64 B EP0-packet-sized value, sanctioned by plan U2.2 — DFU control
+/// C++'s 64 B EP0-packet-sized value, sanctioned by plan U2.2 — DFU control
 /// transfers may span many EP0 packets.
 const DFU_TRANSFER_SIZE: u16 = 2048;
 const _: () = assert!(
@@ -171,13 +167,75 @@ const _: () = assert!(
 /// bcdDFUVersion 1.1.
 const DFU_VERSION_BCD: u16 = 0x0110;
 
-/// DFU functional descriptor body (bLength/bDescriptorType prepended by
-/// embassy-usb): bmAttributes, wDetachTimeOut, wTransferSize, bcdDFUVersion.
-const DFU_FUNCTIONAL_DESCRIPTOR: [u8; 7] = {
+/// Device descriptor: the C++ bootloader's USB identity — bDeviceClass 0 (one
+/// function, no IAD), EP0 64 B, one configuration, no serial-number string.
+const DEVICE_DESCRIPTOR: [u8; 18] = {
+    let usb = USB_VERSION_BCD.to_le_bytes();
+    let vid = USB_VID.to_le_bytes();
+    let pid = USB_PID.to_le_bytes();
+    let release = DEVICE_RELEASE_BCD.to_le_bytes();
+    [
+        18,
+        DESC_DEVICE,
+        usb[0],
+        usb[1],
+        0x00, // bDeviceClass
+        0x00, // bDeviceSubClass
+        0x00, // bDeviceProtocol
+        EP0_MAX_PACKET_SIZE as u8,
+        vid[0],
+        vid[1],
+        pid[0],
+        pid[1],
+        release[0],
+        release[1],
+        STRING_MANUFACTURER,
+        STRING_PRODUCT,
+        0, // iSerialNumber: none
+        1, // bNumConfigurations
+    ]
+};
+
+/// Configuration descriptor (TinyUSB `TUD_CONFIG_DESCRIPTOR` +
+/// `TUD_DFU_DESCRIPTOR` layout): bus-powered 100 mA, one interface with the
+/// two alt settings, then one DFU functional descriptor for both.
+const CONFIG_DESCRIPTOR: [u8; 36] = {
     let detach = DETACH_TIMEOUT_MS.to_le_bytes();
     let transfer = DFU_TRANSFER_SIZE.to_le_bytes();
     let version = DFU_VERSION_BCD.to_le_bytes();
     [
+        9,
+        DESC_CONFIGURATION,
+        36, // wTotalLength
+        0,
+        1, // bNumInterfaces
+        CONFIGURATION_VALUE,
+        0,    // iConfiguration
+        0x80, // bmAttributes: bus-powered, no remote wakeup
+        50,   // bMaxPower: 100 mA in 2 mA units
+        // Alt 0: @CodeFlash.
+        9,
+        DESC_INTERFACE,
+        DFU_INTERFACE,
+        0, // bAlternateSetting
+        0, // bNumEndpoints
+        USB_CLASS_APPLICATION_SPECIFIC,
+        DFU_SUBCLASS,
+        DFU_PROTOCOL_DFU_MODE,
+        STRING_CODE_FLASH,
+        // Alt 1: @DataFlash.
+        9,
+        DESC_INTERFACE,
+        DFU_INTERFACE,
+        1, // bAlternateSetting
+        0, // bNumEndpoints
+        USB_CLASS_APPLICATION_SPECIFIC,
+        DFU_SUBCLASS,
+        DFU_PROTOCOL_DFU_MODE,
+        STRING_DATA_FLASH,
+        // DFU functional descriptor.
+        9,
+        DESC_DFU_FUNCTIONAL,
         DFU_ATTRIBUTES,
         detach[0],
         detach[1],
@@ -188,169 +246,223 @@ const DFU_FUNCTIONAL_DESCRIPTOR: [u8; 7] = {
     ]
 };
 
+/// String descriptor 0: the one supported language, English (US) `0x0409`.
+const LANG_ID_DESCRIPTOR: [u8; 4] = [4, DESC_STRING, 0x09, 0x04];
+
+// --- Requests (USB 2.0 §9.3–9.4, DFU 1.1 §3) -------------------------------
+
+/// bmRequestType direction bit: device-to-host.
+const DIR_IN: u8 = 0x80;
+/// bmRequestType recipient field and its "interface" value.
+const RECIPIENT_MASK: u8 = 0x1F;
+const RECIPIENT_INTERFACE: u8 = 0x01;
+/// bmRequestType values served, without the direction bit.
+const STANDARD_DEVICE: u8 = 0x00;
+const STANDARD_INTERFACE: u8 = 0x01;
+const STANDARD_ENDPOINT: u8 = 0x02;
+const CLASS_INTERFACE: u8 = 0x21;
+
+/// Standard request codes (USB 2.0 Table 9-4).
+const REQ_GET_STATUS: u8 = 0;
+const REQ_SET_ADDRESS: u8 = 5;
+const REQ_GET_DESCRIPTOR: u8 = 6;
+const REQ_GET_CONFIGURATION: u8 = 8;
+const REQ_SET_CONFIGURATION: u8 = 9;
+const REQ_GET_INTERFACE: u8 = 10;
+const REQ_SET_INTERFACE: u8 = 11;
+
 /// DFU 1.1 class request codes (§3).
-const REQ_DETACH: u8 = 0;
-const REQ_DNLOAD: u8 = 1;
-const REQ_UPLOAD: u8 = 2;
-const REQ_GETSTATUS: u8 = 3;
-const REQ_CLRSTATUS: u8 = 4;
-const REQ_GETSTATE: u8 = 5;
-const REQ_ABORT: u8 = 6;
+const DFU_DETACH: u8 = 0;
+const DFU_DNLOAD: u8 = 1;
+const DFU_UPLOAD: u8 = 2;
+const DFU_GETSTATUS: u8 = 3;
+const DFU_CLRSTATUS: u8 = 4;
+const DFU_GETSTATE: u8 = 5;
+const DFU_ABORT: u8 = 6;
 
-/// Minimum `control_buf` length for [`Builder::new`]: the DNLOAD data stage
-/// is buffered whole by embassy-usb before the handler sees it.
-pub const CONTROL_BUF_LEN: usize = machine::TRANSFER_SIZE;
+/// Control-transfer buffer: one wTransferSize DNLOAD or UPLOAD data stage.
+const CONTROL_BUF_LEN: usize = machine::TRANSFER_SIZE;
 
-/// How long [`run_device`] keeps servicing USB after DFU_DETACH before the
-/// system reset — lets the status stage + host cleanup complete and flushes
-/// RTT (C parity: "drain USB 100 ms → NVIC_SystemReset", SPEC §6.1).
+/// How long USB stays up after DFU_DETACH before the system reset — lets the
+/// status stage complete and flushes RTT (C++ parity: "drain USB 100 ms →
+/// NVIC_SystemReset", SPEC §6.1).
 const DETACH_DRAIN: Duration = Duration::from_millis(100);
 
-// --- Device configuration (SPEC §6.1) ------------------------------------
-
-/// embassy-usb device [`Config`] with the C bootloader's USB identity:
-/// VID/PID `0x2341`/`0x0369`, bDeviceClass 0 (single-function device, no
-/// IAD), bcdUSB 2.00, bcdDevice 1.00, EP0 64 B, bus-powered 100 mA.
-///
-/// `manufacturer`/`product` come from a valid DFU config block via
-/// [`config_name`] (R37) and fall back to the compiled defaults here.
-/// `serial` is the chip-ID hex string (SPEC §6.1); producing it needs
-/// chip-unique-ID access, so U2.3 supplies it (`None` omits the descriptor
-/// until then).
-pub fn device_config<'a>(
-    manufacturer: Option<&'a str>,
-    product: Option<&'a str>,
-    serial: Option<&'a str>,
-) -> Config<'a> {
-    let mut config = Config::new(USB_VID, USB_PID);
-    // C descriptor parity: no CDC ⇒ class 0/0/0, plain USB 2.0 device.
-    config.device_class = 0x00;
-    config.device_sub_class = 0x00;
-    config.device_protocol = 0x00;
-    config.composite_with_iads = false;
-    config.bcd_usb = UsbVersion::Two; // C: bcdUSB 0x0200
-    config.device_release = 0x0100; // C: bcdDevice 0x0100
-    config.manufacturer = Some(manufacturer.unwrap_or(DEFAULT_MANUFACTURER));
-    config.product = Some(product.unwrap_or(DEFAULT_PRODUCT));
-    config.serial_number = serial;
-    config
+/// A parsed SETUP packet (USB 2.0 §9.3).
+struct Setup {
+    request_type: u8,
+    request: u8,
+    value: u16,
+    index: u16,
+    length: u16,
 }
 
-/// View a config-block name field (`DfuConfig::{manufacturer,product}` +
-/// its length) as the `&str` [`Config`] wants (R37). `None` — empty name or
-/// non-UTF-8 garbage — means "use the compiled default".
-pub fn config_name(name: &[u8; dfu_config::NAME_LEN], len: u8) -> Option<&str> {
-    let len = usize::from(len).min(dfu_config::NAME_LEN);
-    if len == 0 {
-        return None;
-    }
-    core::str::from_utf8(&name[..len]).ok()
-}
-
-// --- Detach → reset plumbing (SPEC §6.1) ----------------------------------
-
-/// DETACH latch shared between [`DfuHandler`] (setter) and [`run_device`]
-/// (consumer).
-///
-/// A relaxed `AtomicBool` with no waker is sufficient **by construction**:
-/// the flag is only ever set inside the handler, which runs inside
-/// `UsbDevice::run`'s poll, and [`run_device`] re-checks it after every such
-/// poll — a set can never be missed and never needs to wake anything.
-pub struct DetachSignal {
-    requested: AtomicBool,
-}
-
-impl DetachSignal {
-    /// A fresh, un-requested signal (const: usable as a plain `static`).
-    pub const fn new() -> Self {
+impl Setup {
+    fn parse(raw: [u8; 8]) -> Self {
         Self {
-            requested: AtomicBool::new(false),
+            request_type: raw[0],
+            request: raw[1],
+            value: u16::from_le_bytes([raw[2], raw[3]]),
+            index: u16::from_le_bytes([raw[4], raw[5]]),
+            length: u16::from_le_bytes([raw[6], raw[7]]),
         }
     }
+}
 
-    fn request(&self) {
-        self.requested.store(true, Ordering::Relaxed);
+/// Encode `text` as a string descriptor in `buf`, one UTF-16 unit per byte —
+/// the C++ bootloader's widening, exact for the ASCII these strings hold.
+/// `text` is at most 127 bytes (every caller's is under 50).
+fn string_descriptor<'a>(buf: &'a mut [u8; CONTROL_BUF_LEN], text: &[u8]) -> &'a [u8] {
+    let (header, units) = buf.split_at_mut(2);
+    for (unit, &byte) in units.chunks_exact_mut(2).zip(text) {
+        unit[0] = byte;
+        unit[1] = 0;
     }
+    let len = 2 + 2 * text.len();
+    header[0] = len as u8; // lossless: text.len() ≤ 127
+    header[1] = DESC_STRING;
+    &buf[..len]
+}
 
-    /// True once DFU_DETACH has been received.
-    pub fn is_requested(&self) -> bool {
-        self.requested.load(Ordering::Relaxed)
+/// A config-block name field (`DfuConfig::{manufacturer,product}` + its
+/// length), or the compiled default when the block left it empty (R37).
+fn name_or<'a>(name: &'a [u8; dfu_config::NAME_LEN], len: u8, default: &'a str) -> &'a [u8] {
+    match name.get(..usize::from(len)) {
+        Some(name) if !name.is_empty() => name,
+        _ => default.as_bytes(),
     }
 }
 
-impl Default for DetachSignal {
-    fn default() -> Self {
-        Self::new()
-    }
+// --- The device --------------------------------------------------------------
+
+/// Device-side state and the request handlers.
+struct Device {
+    machine: DfuMachine,
+    storage: FlashDfuStorage,
+    config: &'static DfuConfig,
+    /// SET_CONFIGURATION(1) seen since the last bus reset.
+    configured: bool,
+    /// The DFU interface's current alt setting.
+    alt: u8,
+    /// A SETUP arrived since the last bus reset. Suspend/resume count only
+    /// then (TinyUSB's `connected`): the bus idles like a suspend while no
+    /// host is attached.
+    connected: bool,
+    /// DFU_DETACH accepted: drain and reset.
+    detach: bool,
 }
 
-// --- The embassy-usb handler ----------------------------------------------
-
-/// Control-request glue between embassy-usb and the pure [`machine`]. Owns
-/// the storage seam and the machine's 2 KB transfer window — U2.3 places it
-/// somewhere `'static`-capable (see the module docs).
-pub struct DfuHandler<'d, S: DfuStorage> {
-    machine: machine::DfuMachine,
-    storage: S,
-    detach: &'d DetachSignal,
-    /// Set by [`register`]; `None` = not registered ⇒ handles nothing.
-    interface: Option<InterfaceNumber>,
-    code_layout_index: Option<StringIndex>,
-    data_layout_index: Option<StringIndex>,
-}
-
-impl<'d, S: DfuStorage> DfuHandler<'d, S> {
-    /// A handler in `dfuIDLE` over `storage`, reporting DETACH on `detach`.
-    pub fn new(storage: S, detach: &'d DetachSignal) -> Self {
-        Self {
-            machine: machine::DfuMachine::new(),
-            storage,
-            detach,
-            interface: None,
-            code_layout_index: None,
-            data_layout_index: None,
-        }
-    }
-
-    /// This request addresses our DFU interface (class request, interface
-    /// recipient, wIndex = our interface number).
-    fn handles(&self, req: &Request) -> bool {
-        req.request_type == RequestType::Class
-            && req.recipient == Recipient::Interface
-            && self
-                .interface
-                .is_some_and(|iface| u16::from(u8::from(iface)) == req.index)
-    }
-}
-
-fn accept_or_stall(accepted: bool) -> OutResponse {
-    if accepted {
-        OutResponse::Accepted
-    } else {
-        OutResponse::Rejected
-    }
-}
-
-impl<S: DfuStorage> Handler for DfuHandler<'_, S> {
-    fn reset(&mut self) {
-        // USB bus reset = the host re-enumerated; a half-done session is void.
+impl Device {
+    /// USB bus reset = the host re-enumerated; a half-done session is void.
+    fn bus_reset(&mut self) {
         self.machine.bus_reset();
+        self.configured = false;
+        self.alt = 0;
+        self.connected = false;
     }
 
-    fn set_alternate_setting(&mut self, iface: InterfaceNumber, alternate_setting: u8) {
-        if Some(iface) == self.interface {
-            self.machine.set_alt(alternate_setting);
+    /// Answer a device-to-host request with data from `buf` or a descriptor;
+    /// `None` stalls.
+    fn control_in<'a>(
+        &mut self,
+        req: &Setup,
+        buf: &'a mut [u8; CONTROL_BUF_LEN],
+    ) -> Option<&'a [u8]> {
+        let len = match (req.request_type & !DIR_IN, req.request) {
+            (STANDARD_DEVICE, REQ_GET_DESCRIPTOR) => return self.descriptor(req.value, buf),
+            (STANDARD_DEVICE, REQ_GET_CONFIGURATION) => {
+                buf[0] = if self.configured {
+                    CONFIGURATION_VALUE
+                } else {
+                    0
+                };
+                1
+            }
+            // Bus-powered, no remote wakeup; nothing halted.
+            (STANDARD_DEVICE | STANDARD_INTERFACE | STANDARD_ENDPOINT, REQ_GET_STATUS) => {
+                buf[..2].fill(0);
+                2
+            }
+            (STANDARD_INTERFACE, REQ_GET_INTERFACE) => {
+                buf[0] = self.alt;
+                1
+            }
+            (CLASS_INTERFACE, DFU_GETSTATUS) => {
+                // Manifestation (metadata write-back, R38) runs inside this
+                // call when a download just completed — module docs.
+                let status = self.machine.get_status(&mut self.storage);
+                buf[..status.len()].copy_from_slice(&status);
+                status.len()
+            }
+            (CLASS_INTERFACE, DFU_GETSTATE) => {
+                buf[0] = self.machine.get_state();
+                1
+            }
+            (CLASS_INTERFACE, DFU_UPLOAD) => {
+                let want = usize::from(req.length).min(buf.len());
+                self.machine.upload(&mut self.storage, &mut buf[..want])?
+            }
+            _ => return None,
+        };
+        buf.get(..len)
+    }
+
+    /// GET_DESCRIPTOR: `value` is the descriptor type (high byte) and index.
+    fn descriptor<'a>(&self, value: u16, buf: &'a mut [u8; CONTROL_BUF_LEN]) -> Option<&'a [u8]> {
+        let [index, descriptor_type] = value.to_le_bytes();
+        match descriptor_type {
+            DESC_DEVICE => Some(&DEVICE_DESCRIPTOR),
+            DESC_CONFIGURATION => Some(&CONFIG_DESCRIPTOR),
+            DESC_STRING => {
+                let config = self.config;
+                let text = match index {
+                    0 => return Some(&LANG_ID_DESCRIPTOR),
+                    STRING_MANUFACTURER => name_or(
+                        &config.manufacturer,
+                        config.manufacturer_len,
+                        DEFAULT_MANUFACTURER,
+                    ),
+                    STRING_PRODUCT => name_or(&config.product, config.product_len, DEFAULT_PRODUCT),
+                    STRING_CODE_FLASH => CODE_FLASH_LAYOUT.as_bytes(),
+                    STRING_DATA_FLASH => DATA_FLASH_LAYOUT.as_bytes(),
+                    _ => return None,
+                };
+                Some(string_descriptor(buf, text))
+            }
+            _ => None,
         }
     }
 
-    fn control_out(&mut self, req: Request, data: &[u8]) -> Option<OutResponse> {
-        if !self.handles(&req) {
-            return None;
-        }
-        Some(match req.request {
-            REQ_DNLOAD => {
+    /// Act on a host-to-device request and its data stage; `false` stalls.
+    fn control_out(&mut self, req: &Setup, data: &[u8]) -> bool {
+        match (req.request_type, req.request) {
+            // The controller latches the address itself at the status stage.
+            (STANDARD_DEVICE, REQ_SET_ADDRESS) => (1..=127).contains(&req.value),
+            (STANDARD_DEVICE, REQ_SET_CONFIGURATION) => {
+                let configured = req.value == u16::from(CONFIGURATION_VALUE);
+                if !configured && req.value != 0 {
+                    return false;
+                }
+                self.configured = configured;
+                // C++ parity: `tud_mount_cb` / `tud_umount_cb`.
+                led::set_blink_interval(if configured {
+                    led::BLINK_MOUNTED_MS
+                } else {
+                    led::BLINK_NOT_MOUNTED_MS
+                });
+                true
+            }
+            (STANDARD_INTERFACE, REQ_SET_INTERFACE) => match u8::try_from(req.value) {
+                Ok(alt) if alt < DFU_ALT_COUNT => {
+                    self.alt = alt;
+                    self.machine.set_alt(alt);
+                    true
+                }
+                _ => false,
+            },
+            (CLASS_INTERFACE, DFU_DNLOAD) => {
                 // Blocking exception (module docs): one erase + one program
-                // per full chunk, inline, like the C's tud_dfu_download_cb.
+                // per full chunk, inline, like the C++'s tud_dfu_download_cb.
                 let accepted = self.machine.dnload(&mut self.storage, data);
                 if !accepted {
                     warn!(
@@ -360,167 +472,98 @@ impl<S: DfuStorage> Handler for DfuHandler<'_, S> {
                         self.machine.status()
                     );
                 }
-                accept_or_stall(accepted)
+                accepted
             }
-            REQ_CLRSTATUS => accept_or_stall(self.machine.clr_status()),
-            REQ_ABORT => accept_or_stall(self.machine.abort()),
-            REQ_DETACH => {
-                // SPEC §6.1 detach→reset: latch it; run_device drains
-                // DETACH_DRAIN (status stage completes) and resets.
+            (CLASS_INTERFACE, DFU_CLRSTATUS) => self.machine.clr_status(),
+            (CLASS_INTERFACE, DFU_ABORT) => self.machine.abort(),
+            (CLASS_INTERFACE, DFU_DETACH) => {
+                // SPEC §6.1 detach→reset: the task drains, then resets.
                 info!("usb_dfu: DETACH — reset scheduled");
-                self.detach.request();
-                OutResponse::Accepted
+                self.detach = true;
+                true
             }
-            _ => OutResponse::Rejected,
-        })
-    }
-
-    fn control_in<'a>(&'a mut self, req: Request, buf: &'a mut [u8]) -> Option<InResponse<'a>> {
-        if !self.handles(&req) {
-            return None;
-        }
-        match req.request {
-            REQ_GETSTATUS => {
-                // Manifestation (metadata write-back, R38) runs inside this
-                // call when a download just completed — module docs.
-                let status = self.machine.get_status(&mut self.storage);
-                let Some(out) = buf.get_mut(..status.len()) else {
-                    return Some(InResponse::Rejected);
-                };
-                out.copy_from_slice(&status);
-                Some(InResponse::Accepted(&buf[..status.len()]))
-            }
-            REQ_GETSTATE => {
-                let Some(first) = buf.first_mut() else {
-                    return Some(InResponse::Rejected);
-                };
-                *first = self.machine.get_state();
-                Some(InResponse::Accepted(&buf[..1]))
-            }
-            REQ_UPLOAD => {
-                let want = usize::from(req.length).min(buf.len());
-                match self.machine.upload(&mut self.storage, &mut buf[..want]) {
-                    Some(count) => Some(InResponse::Accepted(&buf[..count])),
-                    None => Some(InResponse::Rejected),
-                }
-            }
-            _ => Some(InResponse::Rejected),
-        }
-    }
-
-    fn get_string(&mut self, index: StringIndex, _lang_id: u16) -> Option<&str> {
-        if Some(index) == self.code_layout_index {
-            Some(CODE_FLASH_LAYOUT)
-        } else if Some(index) == self.data_layout_index {
-            Some(DATA_FLASH_LAYOUT)
-        } else {
-            None
+            _ => false,
         }
     }
 }
 
-// --- Registration + run seam (U2.3 entry points) ---------------------------
+/// Send `data` as the IN data stage of a request for `requested` bytes, in
+/// EP0 packets. The stage ends with a short packet (a zero-length one when
+/// `data` is a whole number of packets) or once `requested` bytes went out.
+async fn send_data_stage(usb: &mut Usbfs, data: &[u8], requested: usize) -> Result<(), Abandoned> {
+    let (mut rest, _) = data.split_at(data.len().min(requested));
+    let total = rest.len();
+    loop {
+        let (packet, tail) = rest.split_at(rest.len().min(EP0_MAX_PACKET_SIZE));
+        rest = tail;
+        let last = packet.len() < EP0_MAX_PACKET_SIZE || total - rest.len() == requested;
+        usb.data_in(packet, last).await?;
+        if last {
+            return Ok(());
+        }
+    }
+}
 
-/// Write the DFU interface into `builder` — one interface, alt 0
-/// `@CodeFlash` / alt 1 `@DataFlash`, one DFU functional descriptor after
-/// both (TinyUSB `TUD_DFU_DESCRIPTOR` layout) — and install `handler`.
-///
-/// Panics only at init time (rules/rust.md exception) when the builder's
-/// `control_buf` cannot hold a wTransferSize DNLOAD data stage.
-pub fn register<'d, D: Driver<'d>, S: DfuStorage + 'd>(
-    builder: &mut Builder<'d, D>,
-    handler: &'d mut DfuHandler<'d, S>,
+/// Serve one control transfer: decode the SETUP, run the data stage, answer.
+/// A transfer the host abandons just ends — the event that ended it is next.
+async fn serve_setup(
+    usb: &mut Usbfs,
+    device: &mut Device,
+    buf: &mut [u8; CONTROL_BUF_LEN],
+    raw: [u8; 8],
 ) {
-    assert!(
-        builder.control_buf_len() >= CONTROL_BUF_LEN,
-        "usb_dfu: control_buf must hold one wTransferSize (2048 B) DNLOAD data stage"
-    );
+    let req = Setup::parse(raw);
+    let length = usize::from(req.length);
 
-    let mut func = builder.function(
-        USB_CLASS_APPLICATION_SPECIFIC,
-        DFU_SUBCLASS,
-        DFU_PROTOCOL_DFU_MODE,
-    );
-    let mut iface = func.interface();
-    handler.interface = Some(iface.interface_number());
-
-    let code_layout = iface.string();
-    let data_layout = iface.string();
-    handler.code_layout_index = Some(code_layout);
-    handler.data_layout_index = Some(data_layout);
-
-    // Alt numbers are allocated in call order: 0 = @CodeFlash, 1 = @DataFlash.
-    iface.alt_setting(
-        USB_CLASS_APPLICATION_SPECIFIC,
-        DFU_SUBCLASS,
-        DFU_PROTOCOL_DFU_MODE,
-        Some(code_layout),
-    );
-    let mut data_alt = iface.alt_setting(
-        USB_CLASS_APPLICATION_SPECIFIC,
-        DFU_SUBCLASS,
-        DFU_PROTOCOL_DFU_MODE,
-        Some(data_layout),
-    );
-    // Written after both interface descriptors — the TUD_DFU_DESCRIPTOR shape
-    // hosts already parse (one functional descriptor for all alts).
-    data_alt.descriptor(DESC_DFU_FUNCTIONAL, &DFU_FUNCTIONAL_DESCRIPTOR);
-
-    drop(func);
-    builder.handler(handler);
-}
-
-/// Serve USB DFU until a DETACH-triggered system reset (never returns).
-///
-/// **Not** a `#[embassy_executor::task]` — tasks cannot be generic over the
-/// driver, so U2.3 wraps this in a concrete task fn (module docs).
-///
-/// No timeout on the USB awaits by design: the device is a server parked on
-/// host commands (same story as the CAN session task). On DETACH the device
-/// keeps servicing the bus for [`DETACH_DRAIN`] — the request's status stage
-/// and host-side cleanup complete, and RTT flushes — then resets into the
-/// boot decision, which validates and boots the downloaded image (mirrors
-/// R13: never a direct jump out of update mode).
-pub async fn run_device<'d, D: Driver<'d>>(usb: &mut UsbDevice<'d, D>, detach: &DetachSignal) -> ! {
+    // Interface requests must address the DFU interface.
+    if req.request_type & RECIPIENT_MASK == RECIPIENT_INTERFACE
+        && req.index != u16::from(DFU_INTERFACE)
     {
-        let mut run = pin!(usb.run());
-        let mut drain: Option<Timer> = None;
-        poll_fn(|cx| {
-            // usb.run() never resolves (`-> !`); polling it services the bus.
-            // The handler — the only setter of `detach` — runs inside this
-            // poll, so checking afterwards can never miss a request (see
-            // DetachSignal). Once latched, keep polling the SAME run future
-            // through the drain window: dropping it would abandon the
-            // control pipe mid-status-stage.
-            let _ = run.as_mut().poll(cx);
-            if detach.is_requested() {
-                let timer = drain.get_or_insert_with(|| Timer::after(DETACH_DRAIN));
-                return Pin::new(timer).poll(cx);
-            }
-            Poll::Pending
-        })
-        .await;
+        usb.reject();
+        return;
     }
-    info!("usb_dfu: DETACH drained — system reset");
-    cortex_m::peripheral::SCB::sys_reset();
+
+    if req.request_type & DIR_IN != 0 {
+        match device.control_in(&req, buf) {
+            Some(data) => {
+                let _abandoned = send_data_stage(usb, data, length).await;
+            }
+            None => usb.reject(),
+        }
+        return;
+    }
+
+    let Some(stage) = buf.get_mut(..length) else {
+        // Longer than wTransferSize: nothing this device serves.
+        usb.reject();
+        return;
+    };
+    let mut received = 0;
+    for packet in stage.chunks_mut(EP0_MAX_PACKET_SIZE) {
+        let Ok(len) = usb.data_out(packet, received == 0).await else {
+            return;
+        };
+        received += len;
+        if len < packet.len() {
+            break; // short packet: the host sent less than wLength
+        }
+    }
+    if device.control_out(&req, &buf[..received]) {
+        usb.accept();
+    } else {
+        usb.reject();
+    }
 }
 
-// --- U2.3 concrete task + flash storage ------------------------------------
-
-/// Config-descriptor scratch (RAM, not flash — no size-gate cost). The DFU
-/// configuration + one interface + two alt settings + the functional
-/// descriptor total ~40 B; sized with margin.
-const CONFIG_DESC_LEN: usize = 128;
-/// BOS-descriptor scratch: no device capabilities are declared, so minimal.
-const BOS_DESC_LEN: usize = 32;
+// --- Flash storage -----------------------------------------------------------
 
 /// [`DfuStorage`] over the shared [`crate::FlashMutex`] + memory-mapped code
-/// flash — the U2.3 seam the [`machine`] was written against.
+/// flash — the seam the [`machine`] was written against.
 ///
 /// Guard-span discipline (docs/plan.md §4): every method acquires with
 /// `try_lock`, does at most **one** block op (R39), and releases — never held
-/// across an await (these are synchronous `fn`s called from the embassy-usb
-/// control hooks). On one cooperative executor `try_lock` is total; a failure
+/// across an await (these are synchronous `fn`s called from the request
+/// handlers). On one cooperative executor `try_lock` is total; a failure
 /// would mean a guard was held across an await, so it is logged and fails
 /// closed (the machine maps it to a DFU status code).
 pub struct FlashDfuStorage {
@@ -611,50 +654,73 @@ impl DfuStorage for FlashDfuStorage {
     }
 }
 
-/// The parked-mode USB DFU task (U2.3). `#[task]` fns can't be generic, so
-/// this pins U2.1's concrete `Driver` and the [`FlashDfuStorage`] type around
-/// the module's generic pieces (the integration seam in the module docs).
+// --- The task ----------------------------------------------------------------
+
+/// The parked-mode USB DFU task: serve the bus until a DETACH-triggered
+/// system reset.
 ///
-/// `driver` requires `usb_rail::power_up_transceiver_rail()` to have already
+/// `usbfs` requires `usb_rail::power_up_transceiver_rail()` to have already
 /// run — `main::run_update_mode` does it pre-executor for both update tasks.
 /// `config` is the shared [`DfuConfig`]; the USB manufacturer/product strings
 /// come from it (R37), never re-read from data flash.
+///
+/// The machine's 2 KB window and the 2 KB control buffer live in this task's
+/// future, a static pool slot — SRAM, as the flash driver's source-in-RAM
+/// requirement needs.
 #[embassy_executor::task]
 pub async fn run(
-    driver: crate::drivers::usbfs::Driver<'static>,
+    usbfs: ra4m1::USBFS,
     flash: &'static crate::FlashMutex,
     config: &'static DfuConfig,
 ) {
-    // Function-local `'static`s: one instance (pool_size 1), so each is
-    // initialized exactly once (rules/embassy.md — StaticCell, never
-    // `static mut`).
-    static DETACH: DetachSignal = DetachSignal::new();
-    static CONFIG_DESC: StaticCell<[u8; CONFIG_DESC_LEN]> = StaticCell::new();
-    static BOS_DESC: StaticCell<[u8; BOS_DESC_LEN]> = StaticCell::new();
-    static CONTROL_BUF: StaticCell<[u8; CONTROL_BUF_LEN]> = StaticCell::new();
-    static HANDLER: StaticCell<DfuHandler<'static, FlashDfuStorage>> = StaticCell::new();
+    let mut usb = Usbfs::new(usbfs);
+    let mut device = Device {
+        machine: DfuMachine::new(),
+        storage: FlashDfuStorage::new(flash),
+        config,
+        configured: false,
+        alt: 0,
+        connected: false,
+        detach: false,
+    };
+    let mut buf = [0u8; CONTROL_BUF_LEN];
 
-    let handler = HANDLER.init(DfuHandler::new(FlashDfuStorage::new(flash), &DETACH));
-
-    let mut builder = Builder::new(
-        driver,
-        device_config(
-            config_name(&config.manufacturer, config.manufacturer_len),
-            config_name(&config.product, config.product_len),
-            None, // serial (chip-ID hex) not wired yet — omits the descriptor
-        ),
-        CONFIG_DESC.init([0u8; CONFIG_DESC_LEN]),
-        BOS_DESC.init([0u8; BOS_DESC_LEN]),
-        &mut [], // no MS OS descriptors
-        CONTROL_BUF.init([0u8; CONTROL_BUF_LEN]),
-    );
-    register(&mut builder, handler);
-    let mut usb = builder.build();
+    // Attach without waiting for a VBUS edge: the interrupt that reports one
+    // is armed by `enable` itself.
+    usb.enable();
     info!(
         "usb_dfu: enumerating (VID {=u16:#x} PID {=u16:#x})",
         USB_VID, USB_PID
     );
-    run_device(&mut usb, &DETACH).await
+
+    loop {
+        match usb.next_event().await {
+            Event::Setup(raw) => {
+                device.connected = true;
+                serve_setup(&mut usb, &mut device, &mut buf, raw).await;
+                if device.detach {
+                    // The DETACH status stage completes in hardware; then
+                    // reset into the boot decision, which validates and boots
+                    // the downloaded image (mirrors R13: never a direct jump
+                    // out of update mode).
+                    Timer::after(DETACH_DRAIN).await;
+                    info!("usb_dfu: DETACH drained — system reset");
+                    cortex_m::peripheral::SCB::sys_reset();
+                }
+            }
+            Event::Reset => device.bus_reset(),
+            Event::PowerDetected => usb.enable(),
+            Event::PowerRemoved => {
+                usb.disable();
+                // C++ parity: `tud_umount_cb`.
+                led::set_blink_interval(led::BLINK_NOT_MOUNTED_MS);
+            }
+            // C++ parity: `tud_suspend_cb` / `tud_resume_cb`.
+            Event::Suspend if device.connected => led::set_blink_interval(led::BLINK_SUSPENDED_MS),
+            Event::Resume if device.connected => led::set_blink_interval(led::BLINK_MOUNTED_MS),
+            Event::Suspend | Event::Resume => {}
+        }
+    }
 }
 
 // --- Pure state machine ----------------------------------------------------
@@ -687,7 +753,7 @@ pub mod machine {
     //!
     //! Guards owned here (SPEC §6.3 / R38):
     //! - zero-length download (DNLOAD(0) straight from dfuIDLE) → `dfuERROR`;
-    //! - writes beyond `APP_SLOT_SIZE` (111 blocks) → `errADDRESS`. Stricter
+    //! - writes beyond `APP_SLOT_SIZE` (119 blocks) → `errADDRESS`. Stricter
     //!   than the C, which let an oversized image spill through the metadata
     //!   block and merely skipped the write-back — plan U2.2 mandates the
     //!   error form, which also keeps the metadata block out of `erase_block`
@@ -708,8 +774,8 @@ pub mod machine {
     // Lossless: u32 → usize on this 32-bit target (and any ≥ 32-bit host).
     pub const TRANSFER_SIZE: usize = FLASH_BLOCK_SIZE as usize;
 
-    /// The `112*2Kg` region of the layout string: the 111 app blocks plus
-    /// the metadata block. This is the *descriptor/upload* extent only —
+    /// The `119*2Kg,1*2Ka` region of the layout string: the 119 app blocks
+    /// plus the metadata block. This is the *descriptor/upload* extent only —
     /// downloads clamp at [`APP_SLOT_SIZE`] (the SPEC §6.3 oversize guard),
     /// so the metadata block is readable over DFU but written exclusively by
     /// [`DfuStorage::write_metadata`] at manifest (R38).
@@ -733,7 +799,7 @@ pub mod machine {
     #[cfg_attr(feature = "defmt", derive(defmt::Format))]
     pub enum DfuAlt {
         /// Alt 0 `@CodeFlash`: offset 0 = `APP_BASE`. Downloads clamp at
-        /// the 111-block app slot; uploads span the full 112-block window.
+        /// the 119-block app slot; uploads span the full 120-block window.
         CodeFlash,
         /// Alt 1 `@DataFlash`: offset 0 = data-flash base. Upload only —
         /// downloads are rejected (`errTARGET`). Deviation from the C, which
@@ -862,7 +928,7 @@ pub mod machine {
         }
 
         /// SET_INTERFACE: select the addressed memory. Alt numbers beyond
-        /// the two we declared can't reach us (embassy-usb validates).
+        /// the two we declared can't reach us (the request handler validates).
         pub fn set_alt(&mut self, alt: u8) {
             self.alt = match alt {
                 0 => DfuAlt::CodeFlash,
@@ -921,7 +987,7 @@ pub mod machine {
             let end = self.received_len.saturating_add(len);
             if end > APP_SLOT_SIZE {
                 // SPEC §6.3 oversize guard (strict form, plan U2.2): the
-                // image would outgrow the 111-block app slot. Rejecting the
+                // image would outgrow the 119-block app slot. Rejecting the
                 // chunk also fences the metadata block off from downloads.
                 return self.fail(DfuStatus::ErrAddress);
             }
@@ -1269,7 +1335,7 @@ mod tests {
     #[test]
     fn oversize_download_rejected_at_the_app_slot_boundary() {
         let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-        // SPEC §6.3 oversize guard (strict form): a full app slot (111
+        // SPEC §6.3 oversize guard (strict form): a full app slot (119
         // blocks) is accepted; the chunk that would spill into the metadata
         // block is rejected without any storage call.
         let full = vec![0xAB; APP_SLOT_SIZE as usize];

@@ -29,11 +29,11 @@
 //! | Mode | Tasks |
 //! |------|-------|
 //! | CAN-only (`VBTBKR[4]` magic) | `can_update` |
-//! | Parked (double-tap magic / no valid app) | `can_update` + `usb_dfu` + `led` fade |
+//! | Parked (double-tap magic / no valid app) | `can_update` + `usb_dfu` + `led` blink |
 //!
-//! Parked mode (U2.3) runs USB DFU, the CAN engine, and the LED fade at once, sharing one flash
-//! driver behind [`FlashMutex`]; CAN-only mode stays CAN-only, exactly as M1 (SPEC §2.3 vs
-//! §2.5).
+//! Parked mode (U2.3) runs USB DFU, the CAN engine, and the LED blink at once, sharing one
+//! flash driver behind [`FlashMutex`]; CAN-only mode stays CAN-only, exactly as M1 (SPEC §2.3
+//! vs §2.5).
 
 #![no_std]
 #![no_main]
@@ -69,7 +69,7 @@ use ra4m1_embassy::{clocks, time_driver, vbtbkr};
 use static_cell::StaticCell;
 
 use crate::drivers::flash_lp::FlashLp;
-use crate::drivers::{usb_rail, usbfs};
+use crate::drivers::usb_rail;
 use crate::flash_read::CodeFlashReader;
 use crate::tasks::can_update::{self, EntryMode};
 use crate::tasks::{led, usb_dfu};
@@ -163,7 +163,7 @@ fn main() -> ! {
     // SPEC §2 step 4 (R10/R11): full metadata validation with the stock
     // SP-word fallback for absent/corrupt metadata only. Read failures and
     // every other validation failure fail CLOSED into the parked bootloader
-    // (LED fading, CAN listening) — never a dead board.
+    // (LED blinking, CAN listening) — never a dead board.
     match image_meta::app_bootable(&CodeFlashReader) {
         Ok(true) => jump_to_app(&board.system), // SPEC §2 step 5: valid → jump
         Ok(false) => warn!("boot: no valid app — parking (fail closed)"),
@@ -182,7 +182,7 @@ fn main() -> ! {
 /// - **Rail first (SPEC §5.3, R33):** on custom boards the CAN transceiver
 ///   *and* the USBFS device both hang off VCC_USB. Powering it here (not
 ///   inside a task) guarantees a live rail before either `can_update`'s CAN
-///   init or `usb_dfu`'s `Bus::enable` runs — no fragile spawn-order
+///   init or `usb_dfu`'s `Usbfs::enable` runs — no fragile spawn-order
 ///   dependency. `usb_rail` uses cycle-counted delays (no `embassy-time`), so
 ///   it is a legal pre-executor blocking one-shot (docs/plan.md §4).
 /// - **Config once (R34/R37):** the data-flash gate + config-block read run
@@ -215,17 +215,15 @@ fn run_update_mode(board: board::Board, mode: EntryMode) -> ! {
             can_update::run(mode, flash, config).expect("can_update pool empty: spawned twice"),
         );
         if mode == EntryMode::Parked {
-            // USB DFU + LED fade are parked-mode only (SPEC §2.3 vs §2.5): the
-            // C bootloader's CAN-only path ran neither. Both share the flash
+            // USB DFU + LED blink are parked-mode only (SPEC §2.3 vs §2.5): the
+            // C++ bootloader's CAN-only path runs neither. Both share the flash
             // mutex; `usb_dfu` also shares the config strings.
-            let driver = usbfs::Driver::new(board.usbfs);
             spawner.spawn(
-                usb_dfu::run(driver, flash, config).expect("usb_dfu pool empty: spawned twice"),
+                usb_dfu::run(board.usbfs, flash, config)
+                    .expect("usb_dfu pool empty: spawned twice"),
             );
-            spawner.spawn(
-                led::fade(board.gpt163, board.pfs, board.pmisc)
-                    .expect("led pool empty: spawned twice"),
-            );
+            spawner
+                .spawn(led::blink(board.pfs, board.pmisc).expect("led pool empty: spawned twice"));
         }
     })
 }

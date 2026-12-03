@@ -7,7 +7,8 @@
 //!
 //! Owns:        the boot decision (double-tap and CAN-update magics, the 500 ms double-tap
 //!              window, app validation), the jump sequence to `APP_BASE` (R12), the thread-mode
-//!              `EXECUTOR`, the shared `FLASH` driver and `CONFIG`, and per-mode task spawning.
+//!              `EXECUTOR`, the shared `FLASH` driver, its owner latch [`FLASH_OWNER`] and
+//!              `CONFIG`, and per-mode task spawning.
 //! Not here:    clock bring-up and peripheral singletons (`board.rs`); the transceiver-rail
 //!              power-up (`drivers/usb_rail.rs`); the CAN, USB DFU and LED task bodies
 //!              (`tasks/`); image validation logic (`boot_logic`).
@@ -17,7 +18,8 @@
 //!              read exactly once (R37); `NoopRawMutex` is sound because one thread-mode
 //!              executor runs everything and no ISR touches the flash driver.
 //! Concurrency: one thread-mode executor; the flash driver is shared behind [`FlashMutex`] and
-//!              guards are never held across an await.
+//!              guards are never held across an await. [`FLASH_OWNER`] gives one update
+//!              transport at a time the whole erase → program → commit sequence.
 //! Errors:      validation or flash-read failure fails CLOSED into parked mode (never a dead
 //!              board); spawn failures are init errors and panic. In a release build a panic
 //!              resets: directly in the lean flavor; in the `defmt` flavor `panic-probe` logs
@@ -65,11 +67,13 @@ mod fmt;
 use boot_logic::dfu_config::{self, DfuConfig};
 use boot_logic::image_meta;
 use boot_logic::memory_map::APP_BASE;
+use core::sync::atomic::{AtomicU8, Ordering};
 use cortex_m::peripheral::scb::SystemHandler;
 use cortex_m_rt::entry;
 use embassy_executor::Executor;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::mutex::Mutex;
+use embassy_time::Duration;
 use ra4m1_embassy::{clocks, time_driver, vbtbkr};
 use static_cell::StaticCell;
 
@@ -129,6 +133,80 @@ pub type FlashMutex = Mutex<NoopRawMutex, FlashLp>;
 /// The one flash driver, shared by `can_update` and `usb_dfu` in parked mode
 /// (docs/plan.md §4). Initialized once via `StaticCell` at update-mode entry.
 static FLASH: StaticCell<FlashMutex> = StaticCell::new();
+
+/// An update transport that can own flash (see [`FLASH_OWNER`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FlashOwner {
+    /// The CAN update session (`tasks/can_update.rs`).
+    Can = 1,
+    /// The USB DFU download (`tasks/usb_dfu.rs`).
+    Dfu = 2,
+}
+
+/// Which update transport, if any, owns flash. See [`FLASH_OWNER`].
+pub struct FlashOwnerLatch(AtomicU8);
+
+impl FlashOwnerLatch {
+    /// No transport owns flash.
+    const FREE: u8 = 0;
+
+    /// Take ownership for `who`. True when `who` now owns flash (it was
+    /// free, or `who` already held it); false when the other transport does.
+    pub fn try_take(&self, who: FlashOwner) -> bool {
+        self.held_by(who)
+            || self
+                .0
+                .compare_exchange(Self::FREE, who as u8, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+    }
+
+    /// Give ownership up. Does nothing unless `who` holds it, so a transport
+    /// may release without checking and can never release the other's hold.
+    pub fn release(&self, who: FlashOwner) {
+        // An `Err` only says `who` was not the holder: nothing to release.
+        let _ =
+            self.0
+                .compare_exchange(who as u8, Self::FREE, Ordering::Relaxed, Ordering::Relaxed);
+    }
+
+    /// True while `who` owns flash.
+    pub fn held_by(&self, who: FlashOwner) -> bool {
+        self.0.load(Ordering::Relaxed) == who as u8
+    }
+}
+
+/// Flash-owner latch between the two update transports of parked mode (the
+/// C++ `dfu_owns_flash` / `can_update_owns_flash` pair).
+///
+/// [`FlashMutex`] serializes single block operations only; both tasks yield
+/// between blocks. This latch gives one transport the whole erase → program
+/// → commit sequence, so their writes never interleave and neither commits
+/// an image the other wrote into. A reset releases it.
+///
+/// The contract, per transport:
+///
+/// - **CAN** holds it exactly while `Engine::owns_flash()`: from an accepted
+///   SIZE until the session is back in `Idle` or `Greeted` (HELLO, a flash
+///   failure, the ownership timeout). While DFU holds it, SIZE, ERASE, DATA
+///   and VERIFY are NAKed `ERR_STATE`.
+/// - **USB DFU** owns flash from download block 0: `release(Dfu)` (block 0
+///   always starts a new download), then `try_take(Dfu)`, and a refusal
+///   fails the download with `errWRITE` before any flash access. Every
+///   later block and the manifest commit require `held_by(Dfu)`. It
+///   releases at manifest (passed or failed), abort, any download failure,
+///   a USB reset or unmount, and its ownership timeout.
+///
+/// A transport that goes silent must not lock the other out until a reset:
+/// each releases after [`FLASH_OWNER_IDLE_TIMEOUT`] without an accepted
+/// frame (CAN) or block (DFU). Nothing is erased then; the
+/// update-in-progress marker keeps the board parked until an update
+/// completes.
+pub static FLASH_OWNER: FlashOwnerLatch = FlashOwnerLatch(AtomicU8::new(FlashOwnerLatch::FREE));
+
+/// How long a silent transport keeps [`FLASH_OWNER`] (the C++
+/// `CAN_UPDATE_IDLE_TIMEOUT_MS`).
+pub const FLASH_OWNER_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Per-device config (USB names + CAN IDs), loaded once behind the data-flash
 /// gate (R34) and shared by both update tasks so the DFU config block at

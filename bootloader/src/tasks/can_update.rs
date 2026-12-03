@@ -3,7 +3,10 @@
 //! The bootloader is a **server** (U1.4, docs/plan.md §4/§6): it parks awaiting host commands
 //! by design, executing the protocol engine's effects against the flash-LP and CAN0 drivers.
 //! Session awaits carry NO timeout; the host owns every retry/timeout budget (SPEC §4.8). The
-//! only exits are the GO reset (R13) and an external reset.
+//! only exits are the GO reset (R13) and an external reset. One clock does run: in parked mode
+//! a session that owns flash and sees no accepted frame for `FLASH_OWNER_IDLE_TIMEOUT` is
+//! dropped, so a host that walked away does not lock USB DFU out (the C++
+//! `flash_ownership_timeouts`).
 //!
 //! Owns:        the CAN session loop: CAN0 bring-up (250 kbit/s, RX-filtered to the effective
 //!              cmd ID), RX polling cadence, ERASE/VERIFY chunking, and the terminal resets;
@@ -22,7 +25,10 @@
 //! Concurrency: flash is the shared [`crate::FlashMutex`] (U2.3): every erase/program acquires
 //!              with `try_lock`, does one synchronous block op, and releases — the guard is
 //!              never held across an await, so `usb_dfu` and `led` stay live between blocks
-//!              (R39) and `try_lock` always succeeds on this one executor. RX is ticker-paced
+//!              (R39) and `try_lock` always succeeds on this one executor. Across those
+//!              awaits the session keeps flash through `crate::FLASH_OWNER`, which this task
+//!              holds exactly while `Engine::owns_flash()`; while USB DFU holds it the engine
+//!              refuses SIZE/ERASE/DATA/VERIFY. RX is ticker-paced
 //!              polling (see [`CAN_RX_POLL`]); flash P/E and the bounded CAN TX poll are the
 //!              plan's two documented blocking exceptions.
 //! Errors:      CAN init failure: CAN-only mode resets back into the boot decision, parked mode
@@ -43,13 +49,13 @@ use boot_logic::image_meta::{
 };
 use boot_logic::memory_map::{APP_BASE, APP_BLOCK_COUNT, FLASH_BLOCK_SIZE, METADATA_ADDR};
 use boot_logic::protocol::{build_info_reply, Effect, Engine, Event, Output};
-use embassy_time::{Duration, Ticker, Timer};
+use embassy_time::{Duration, Instant, Ticker, Timer};
 use embedded_can::StandardId;
 
 use crate::drivers::can0::{Bitrate, Can0, CanError, Frame};
 use crate::drivers::flash_lp::{FlashError, FlashLp};
 use crate::flash_read::CodeFlashReader;
-use crate::FlashMutex;
+use crate::{FlashMutex, FlashOwner, FLASH_OWNER, FLASH_OWNER_IDLE_TIMEOUT};
 
 /// RX poll cadence. Sized for 250 kbit/s + the 4-deep hardware FIFO: a
 /// DLC-8 frame occupies ≥ ~444 µs of wire time, so draining the whole FIFO
@@ -225,6 +231,8 @@ pub async fn run(mode: EntryMode, flash: &'static FlashMutex, config: &'static D
     // No timeout on any await below BY DESIGN: the device is the server and
     // parks forever awaiting commands; the host owns retries (plan §4).
     let mut ticker = Ticker::every(CAN_RX_POLL);
+    // When the last accepted protocol frame had been handled.
+    let mut last_frame = Instant::now();
     'serve: loop {
         ticker.next().await;
 
@@ -236,6 +244,8 @@ pub async fn run(mode: EntryMode, flash: &'static FlashMutex, config: &'static D
             if let Some(out) = session.erase_step() {
                 // Skip the ticker backlog the seconds-long erase built up.
                 ticker.reset();
+                // The ERASE frame has been handled only now.
+                last_frame = Instant::now();
                 if session.handle_output(&mut can, out).await == SessionExit::Reset {
                     break 'serve;
                 }
@@ -247,11 +257,19 @@ pub async fn run(mode: EntryMode, flash: &'static FlashMutex, config: &'static D
         loop {
             match can.try_receive() {
                 Ok(Some(frame)) => {
-                    let out = session
-                        .engine
-                        .handle_frame(frame.id().as_raw(), frame.data());
+                    let (id, data) = (frame.id().as_raw(), frame.data());
+                    // App traffic on the command ID is not session activity.
+                    let accepted = session.engine.accepts_frame(id, data);
+                    let out = session.engine.handle(Event::Frame {
+                        id,
+                        data,
+                        flash_locked: FLASH_OWNER.held_by(FlashOwner::Dfu),
+                    });
                     if session.handle_output(&mut can, out).await == SessionExit::Reset {
                         break 'serve;
+                    }
+                    if accepted {
+                        last_frame = Instant::now();
                     }
                 }
                 Ok(None) => break,
@@ -267,6 +285,18 @@ pub async fn run(mode: EntryMode, flash: &'static FlashMutex, config: &'static D
                     break;
                 }
             }
+        }
+
+        // Parked mode shares flash with USB DFU: a host that walked away
+        // must not hold it until a reset (C++ `flash_ownership_timeouts`).
+        // Nothing is erased; the marker keeps the board parked.
+        if mode == EntryMode::Parked
+            && session.engine.owns_flash()
+            && last_frame.elapsed() >= FLASH_OWNER_IDLE_TIMEOUT
+        {
+            warn!("can_update: session idle — flash ownership released");
+            session.engine.end_session();
+            session.sync_flash_owner();
         }
     }
 
@@ -287,6 +317,8 @@ impl Session {
     /// are drained, so `ERR_STATE`-while-pending is unreachable in practice.
     async fn handle_output(&mut self, can: &mut Can0, mut out: Output) -> SessionExit {
         loop {
+            // Every engine step ends up here before the next await.
+            self.sync_flash_owner();
             if let Some(reply) = out.reply {
                 self.send_reply(can, &reply);
             }
@@ -322,6 +354,20 @@ impl Session {
                 }
                 Effect::Reset => return SessionExit::Reset,
             };
+        }
+    }
+
+    /// Hold [`FLASH_OWNER`] exactly while the session owns flash (the C++
+    /// `can_update_owns_flash`). Called after every engine step, before any
+    /// await, so `usb_dfu` never sees a session that owns flash without the
+    /// latch.
+    fn sync_flash_owner(&self) {
+        if self.engine.owns_flash() {
+            // Always granted: the engine refuses SIZE while DFU holds the
+            // latch, and DFU cannot take it while this task does.
+            let _granted = FLASH_OWNER.try_take(FlashOwner::Can);
+        } else {
+            FLASH_OWNER.release(FlashOwner::Can);
         }
     }
 

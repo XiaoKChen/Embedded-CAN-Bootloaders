@@ -47,6 +47,15 @@
 //! while `Transferred` (only its last frame is answered), and VERIFY with the committed CRC
 //! while `Verified`.
 //!
+//! # Flash ownership (C++ `can_update_owns_flash`, `hal->flash_locked`)
+//!
+//! The session owns flash from SIZE until it is back in `Idle` or `Greeted`
+//! ([`Engine::owns_flash`]); the task mirrors that into the flash-owner latch it shares with
+//! USB DFU. While the other transport owns flash the task says so with each frame
+//! (`flash_locked`), and SIZE, ERASE, DATA and VERIFY are NAKed `ERR_STATE` in the phase that
+//! would otherwise act on them. [`Engine::end_session`] gives ownership up when the host has
+//! walked away.
+//!
 //! # Deferred vector unit and the VERIFY commit (C++ `handle_data`, `handle_verify`)
 //!
 //! The image's first 8 bytes — initial SP and reset vector — are never programmed with block 0:
@@ -200,6 +209,9 @@ pub enum Event<'a> {
         id: u16,
         /// Frame payload; length is the received DLC.
         data: &'a [u8],
+        /// True while another update transport owns flash: the commands
+        /// that claim or write it are refused.
+        flash_locked: bool,
     },
     /// [`Effect::EraseAll`] finished; `true` = every block erased.
     EraseDone(bool),
@@ -358,7 +370,11 @@ impl Engine {
     /// ill-timed commands produce an `ERR_STATE` NAK.
     pub fn handle(&mut self, event: Event<'_>) -> Output {
         match event {
-            Event::Frame { id, data } => self.on_frame(id, data),
+            Event::Frame {
+                id,
+                data,
+                flash_locked,
+            } => self.on_frame(id, data, flash_locked),
             Event::EraseDone(ok) => self.on_erase_done(ok),
             Event::ProgramDone(ok) => self.on_program_done(ok),
             Event::CrcResult(crc) => self.on_crc_result(crc),
@@ -366,12 +382,31 @@ impl Engine {
         }
     }
 
-    /// Convenience wrapper for the common case: `handle(Event::Frame {..})`.
+    /// Convenience wrapper for a frame received while no other transport
+    /// owns flash: `handle(Event::Frame {..})` with `flash_locked` false.
     pub fn handle_frame(&mut self, id: u16, data: &[u8]) -> Output {
-        self.handle(Event::Frame { id, data })
+        self.handle(Event::Frame {
+            id,
+            data,
+            flash_locked: false,
+        })
     }
 
-    fn on_frame(&mut self, id: u16, data: &[u8]) -> Output {
+    /// True from an accepted SIZE until the session is back in `Idle` or
+    /// `Greeted` (the C++ `can_update_owns_flash`): the span in which the
+    /// session may erase and program, and no other transport may.
+    pub fn owns_flash(&self) -> bool {
+        !matches!(self.phase, Phase::Idle | Phase::Greeted)
+    }
+
+    /// Drop the session (the C++ `can_update_end_session`): back to `Idle`,
+    /// flash untouched. For the task's ownership timeout — call it only
+    /// while no effect is outstanding.
+    pub fn end_session(&mut self) {
+        self.reset_session();
+    }
+
+    fn on_frame(&mut self, id: u16, data: &[u8], flash_locked: bool) -> Output {
         // Not a protocol frame (other ID, app traffic, our own reply
         // marker): silence.
         if !self.accepts_frame(id, data) {
@@ -394,7 +429,17 @@ impl Engine {
         }
         // Every command is valid in exactly one phase, or is an exact
         // repeat of the previous command whose ACK the host did not see.
+        // The four that claim or write flash are out of order while the
+        // other transport owns it.
         match (cmd, self.phase) {
+            (CMD_SIZE, Phase::Greeted)
+            | (CMD_ERASE, Phase::Sized)
+            | (CMD_DATA, Phase::Transfer)
+            | (CMD_VERIFY, Phase::Transferred)
+                if flash_locked =>
+            {
+                Output::reply(nak(cmd, ERR_STATE, 0))
+            }
             (CMD_SIZE, Phase::Greeted) => self.on_size(frame),
             (CMD_SIZE, Phase::Sized) if le_u32(frame, 2) == self.image_size => {
                 Output::reply(ack(CMD_SIZE, 0))
@@ -1613,6 +1658,75 @@ mod tests {
         // The vector unit or the record may be half written: only a new
         // session, with its ERASE, can go on (C++ `handle_verify`).
         assert_eq!(e.phase(), Phase::Idle);
+    }
+
+    // ---- flash ownership ----
+
+    #[test]
+    fn owns_flash_from_size_until_idle_or_greeted() {
+        let owns = |phase| engine_in_phase(phase).owns_flash();
+        assert!(!owns(Phase::Idle));
+        assert!(!owns(Phase::Greeted));
+        assert!(owns(Phase::Sized));
+        assert!(owns(Phase::Transfer));
+        assert!(owns(Phase::Transferred));
+        assert!(owns(Phase::Verified));
+        // HELLO gives it back.
+        let mut e = engine_in_phase(Phase::Transfer);
+        hello(&mut e);
+        assert!(!e.owns_flash());
+    }
+
+    #[test]
+    fn end_session_returns_to_idle() {
+        let mut e = engine_in_phase(Phase::Transfer);
+        e.end_session();
+        assert_eq!(e.phase(), Phase::Idle);
+        assert!(!e.owns_flash());
+        // The host's next command is out of order; HELLO starts over.
+        let out = e.handle_frame(CMD_ID, &erase_frame());
+        assert_eq!(out, Output::reply(nak(CMD_ERASE, ERR_STATE, 0)));
+        assert_eq!(hello(&mut e).reply, Some(hello_ack_bytes()));
+    }
+
+    /// While USB DFU owns flash, the commands that claim or write it are
+    /// NAKed `ERR_STATE` (C++ `handle_size`/`_erase`/`_data`/`_verify`) and
+    /// nothing moves; HELLO, GO and the retries need no flash.
+    #[test]
+    fn flash_locked_refuses_size_erase_data_verify() {
+        fn locked(e: &mut Engine, data: &[u8; 8]) -> Output {
+            e.handle(Event::Frame {
+                id: CMD_ID,
+                data,
+                flash_locked: true,
+            })
+        }
+        let cases = [
+            (Phase::Greeted, size_frame(16)),
+            (Phase::Sized, erase_frame()),
+            (Phase::Transfer, data_frame(0, &[0; 6])),
+            (Phase::Transferred, verify_frame(0x1234_5678)),
+        ];
+        for (phase, frame) in cases {
+            let mut e = engine_in_phase(phase);
+            let out = locked(&mut e, &frame);
+            assert_eq!(out, Output::reply(nak(frame[0], ERR_STATE, 0)));
+            assert_eq!(e.phase(), phase);
+            // Unlocked, the same frame is acted on.
+            let out = e.handle_frame(CMD_ID, &frame);
+            assert_ne!(out.reply, Some(nak_bytes(frame[0], ERR_STATE, 0)));
+        }
+        // SIZE refused: the session never comes to own flash.
+        let mut e = engine_in_phase(Phase::Greeted);
+        locked(&mut e, &size_frame(16));
+        assert!(!e.owns_flash());
+        // HELLO and GO are answered as usual.
+        let mut e = engine_in_phase(Phase::Verified);
+        assert_eq!(locked(&mut e, &go_frame()).effect, Some(Effect::Reset));
+        assert_eq!(
+            locked(&mut e, &hello_frame()).reply,
+            Some(hello_ack_bytes())
+        );
     }
 
     #[test]

@@ -8,8 +8,6 @@
 //! Depends on:   `ra4m1_hal` and the shared `ra4m1_embassy` base (clocks, time driver).
 //! See also:     `src/interrupt.rs`.
 //!
-//! and wakes a task, without editing `ra4m1-embassy`.
-//!
 //! It binds slot **IEL2** to a handler via [`ra4m1_hal::bind_interrupts`],
 //! enables the NVIC line, then **software-pends** IEL2 (no external hardware
 //! needed — `NVIC::pend` drives the line directly). The bound vector runs, the

@@ -148,5 +148,6 @@ All four suites run in CI as a **`renode` job** (`needs: firmware-build`) in the
 example ELFs and both bootloader ELFs (lean, and `--features defmt` under `target/defmt`) the suites
 `LoadELF`. The suites use `${CURDIR}`-relative absolute paths
 (clean in a CI checkout), the C# models compile at runtime (no Renode rebuild), and each run is
-headless, bounded (per-test timeout), and deterministic (virtual time). CI now runs only on `embassy-ra4m1-v*` tag
-pushes and manual `workflow_dispatch`. Renode version pinned: **v1.16.1**.
+headless, bounded (per-test timeout), and deterministic (virtual time). CI runs on pushes to
+`version/embassy/ra4m1`, on pull requests that target it, on `embassy-ra4m1-v*` tag pushes and on
+manual `workflow_dispatch`. Renode version pinned: **v1.16.1**.

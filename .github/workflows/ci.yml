@@ -1,17 +1,23 @@
 # CI for the Embassy RA4M1 bootloader: format, lint, host tests, firmware build, Renode, release.
 #
-# Runs on `embassy-ra4m1-v*` tags and on manual dispatch. Builds the lean bootloader and the demo
-# app, fails the job when `bootloader.bin` exceeds the 16,384 B bootloader region or its option
-# bytes differ from the stock dump, runs the Renode robot suites, and publishes a GitHub release
-# for a tag.
+# Runs on pushes to `version/embassy/ra4m1`, on pull requests that target it, on
+# `embassy-ra4m1-v*` tags and on manual dispatch. Builds the lean bootloader and the demo app,
+# fails the job when `bootloader.bin` exceeds the 16,384 B bootloader region or its option bytes
+# differ from the stock dump, runs the Renode robot suites, and publishes a GitHub release for a
+# tag.
 #
 # Owns:        the bootloader size gate (`SIZE_GATE_BYTES`), the expected option bytes
 #              (`EXPECTED_OFS_HEX`), and the release tag and title scheme.
-# Not here:    the local artifact export, which applies the same gate (scripts/build-out.sh,
+# Not here:    the local artifact export, which applies the same size gate and option-byte
+#              check with its own copy of the expected bytes (scripts/build-out.sh,
 #              scripts/build-out.ps1).
 # Invariants:  `release` needs `firmware-build`, so an image over the gate or with wrong option
 #              bytes is never released. Only the lean (default-features) bootloader is gated:
 #              the `--features defmt` flavor is a debug build that does not fit 16 KB.
+# Errors:      every cargo job needs the `DEPLOY_KEY_RA4M1_EMBASSY` secret to fetch the private
+#              `ra4m1-embassy` dependency. GitHub passes no secrets to a pull request from a
+#              fork, so such a run fails in the key-wiring step; pull requests from branches of
+#              this repository get the secret.
 # See also:    crates/boot-logic/src/memory_map.rs (`BOOT_SIZE`); bootloader/memory.x;
 #              renode/README.md.
 
@@ -19,9 +25,14 @@ name: CI
 
 on:
   push:
+    # A push runs when either filter matches. Only this bootloader's branch:
+    # other branches of this repo ship other bootloaders.
+    branches: ["version/embassy/ra4m1"]
     # Variant-prefixed: other branches of this repo ship other bootloaders,
     # so tags must not collide. v0.1.0-alpha.1 predates this (plain v* tag).
     tags: ["embassy-ra4m1-v*"]
+  pull_request:
+    branches: ["version/embassy/ra4m1"]
   workflow_dispatch:
 
 env:

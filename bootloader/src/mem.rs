@@ -10,12 +10,16 @@
 //!              the linker falls back to `compiler_builtins`' copies, which are correct).
 //! Invariants:  per the ARM run-time ABI the `__aeabi_*` helpers clobber only r0–r3, r12 and the
 //!              flags; `memcpy` and `memset` return `dest` in r0. Written in assembly because a
-//!              Rust byte loop is itself compiled into a call to `memcpy`/`memset`.
+//!              Rust byte loop is itself compiled into a call to `memcpy`/`memset`. Both
+//!              sections are 2-byte aligned (`.p2align 1`): a hand-written section defaults to
+//!              byte alignment, and after an odd-sized input the Thumb entry points would land
+//!              on odd addresses.
 //! See also:    `Cargo.toml` (release profile); ARM IHI 0043 (RTABI) §4.3.4.
 
 core::arch::global_asm!(
     ".syntax unified",
     ".section .text.mem_copy,\"ax\",%progbits",
+    ".p2align 1",
     ".global memcpy, __aeabi_memcpy, __aeabi_memcpy4, __aeabi_memcpy8",
     ".thumb_func",
     "memcpy:",
@@ -33,6 +37,7 @@ core::arch::global_asm!(
     "    b     1b",
     "2:  bx    lr",
     ".section .text.mem_set,\"ax\",%progbits",
+    ".p2align 1",
     ".global memset, __aeabi_memset, __aeabi_memset4, __aeabi_memset8",
     ".global __aeabi_memclr, __aeabi_memclr4, __aeabi_memclr8",
     // C order: memset(dest, value, len). Swap into the RTABI's (dest, len, value).

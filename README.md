@@ -32,11 +32,13 @@ the other. The lean `bootloader.bin` is 13,388 B of the 16,384 B size gate.
 **Not yet run on hardware.** To fit 16 KB, issue #51 replaced three things the hardware results
 below were obtained with, and none of the replacements has run on silicon:
 
-- **USB DFU** is served by a hand-written EP0-only USB device stack (`bootloader/src/drivers/usbfs.rs`,
-  `bootloader/src/tasks/usb_dfu.rs`). `embassy-usb` is no longer linked into the bootloader, and
-  the parked-mode LED is a GPIO blink instead of the GPT PWM fade.
+- **USB DFU** is served by a hand-written EP0-only USB device stack
+  (`bootloader/src/drivers/usbfs.rs`, `bootloader/src/tasks/usb_dfu.rs`). `embassy-usb` is no
+  longer linked into the bootloader, and the parked-mode LED is a GPIO blink instead of the GPT
+  PWM fade.
 - **Start-up** now makes the battery-backup domain valid and switches the chip from its reset
-  low-voltage operating mode to high-speed mode before it raises the clock (`bootloader/src/board.rs`).
+  low-voltage operating mode to high-speed mode before it raises the clock
+  (`bootloader/src/board.rs`).
 - **The jump** enters the application with interrupts disabled and in the chip state listed under
   [One application image for both bootloaders](#one-application-image-for-both-bootloaders).
 
@@ -169,13 +171,32 @@ bootloaders keep the same contract:
   `[0x4000, 0x4000 + image_size)`. With no valid record (wrong magic or header CRC) an image whose
   SP word reads `0x20xx_xxxx` still boots, which is how an SWD-flashed image without a record
   starts; a record that fails any later check parks the board in the bootloader.
-- **State at entry.** Interrupts disabled (PRIMASK set), every NVIC line masked and unpended,
-  SysTick stopped, VTOR at `0x4000`, MSP loaded from the image's first word. The application
-  enables interrupts itself: `demo-app` and the `ra4m1-hal` examples do it as the first statement
-  of `main`.
+- **State at entry** (`jump_to_app` in `bootloader/src/main.rs`, the C++ `boot5`):
+  - *Core.* Interrupts disabled (PRIMASK set), every NVIC line disabled and not pending, SysTick
+    stopped and not pending, VTOR at `0x4000`, CONTROL = 0 (privileged thread mode on the main
+    stack, no floating-point context), MSP loaded from the image's first word.
+  - *Clocks and power.* The HOCO 48 MHz clock tree (ICLK 48 / PCLKA 48 / PCLKB 24 / FCLK 24 MHz),
+    the USB clock on HOCO, high-speed operating mode, the flash cache enabled, the battery-backup
+    domain valid.
+  - *Peripherals.* The USB FS pins (P407, P914, P915) routed to USBFS, USBFS itself
+    module-stopped, the LED pin (P111) an output driving low, the main-stack monitor off.
+
+  The application enables interrupts itself: `demo-app` and the `ra4m1-hal` examples do it as the
+  first statement of `main`.
 - **Entering the bootloader from the application.** Write `0xB007CAFE` to `VBTBKR[4..8]` under
   the PRCR unlock, then system-reset. `VBTBKR[0..4]` stays reserved for the double-tap magic
   `0x07738135`.
+
+Two pieces of residual chip state differ on purpose. Both are left over from the C++
+bootloader's FSP start-up and are no part of the contract. They are harmless to an application
+that configures its own ICU event links and its own stack monitor before it relies on either,
+as FSP-based start-up code does (the Arduino core included):
+
+- **ICU event links.** The C++/FSP start-up leaves ICU `IELSR0`–`IELSR3` linked to the USBFS
+  events. This bootloader leaves them at their reset value, unlinked.
+- **Stack-monitor registers.** The C++/FSP start-up leaves the main-stack monitor's registers
+  programmed (`MSPMPUOAD`, `MSPMPUSA`, `MSPMPUEA`, and `NMIER.SPEEN`). This bootloader leaves them
+  at their reset values. Both bootloaders hand over with the monitor itself disabled.
 
 Known remaining differences from the C++ bootloader:
 

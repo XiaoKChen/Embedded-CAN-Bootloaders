@@ -19,8 +19,10 @@
 //! Concurrency: one thread-mode executor; the flash driver is shared behind [`FlashMutex`] and
 //!              guards are never held across an await.
 //! Errors:      validation or flash-read failure fails CLOSED into parked mode (never a dead
-//!              board); spawn failures are init errors and panic; a panic resets (lean flavor)
-//!              or logs then resets (`defmt` flavor).
+//!              board); spawn failures are init errors and panic. In a release build a panic
+//!              resets: directly in the lean flavor; in the `defmt` flavor `panic-probe` logs
+//!              it and raises a `HardFault`, which `fault.rs` turns into the reset (as it does
+//!              for every other fault and unhandled exception, in both flavors).
 //! Depends on:  `boot_logic` (pure decisions), `ra4m1_embassy` (clocks, time driver, VBTBKR),
 //!              `board`, `drivers`, `tasks`.
 //! See also:    `board.rs`; `tasks/can_update.rs`; `tasks/usb_dfu.rs`; docs/plan.md §4; SPEC §2.
@@ -39,11 +41,12 @@
 #![no_std]
 #![no_main]
 
-// Debug flavor (`--features defmt`): RTT transport + panic-probe (log + reset).
+// Debug flavor (`--features defmt`): RTT transport + panic-probe, which logs
+// the panic and ends in `udf` — a HardFault. `fault.rs` resets from there.
 #[cfg(feature = "defmt")]
 use defmt_rtt as _; // defmt transport over RTT
 #[cfg(feature = "defmt")]
-use panic_probe as _; // panic = defmt log, then reset
+use panic_probe as _; // panic = defmt log, then HardFault
 
 // Lean flavor (default, no defmt): no logger exists, so panic-probe can't be
 // used (it needs a defmt sink). Reset on panic instead — release firmware never
@@ -78,6 +81,7 @@ use crate::tasks::{led, usb_dfu};
 
 mod board;
 mod drivers;
+mod fault;
 mod flash_read;
 mod mem;
 mod ofs;

@@ -24,9 +24,9 @@
 //! | Effect emitted            | Completion the task must feed back |
 //! |---------------------------|------------------------------------|
 //! | [`Effect::EraseAll`]      | [`Event::EraseDone`]               |
-//! | [`Effect::ProgramBlock`]  | [`Event::ProgramDone`]             |
+//! | [`Effect::Program`]       | [`Event::ProgramDone`]             |
 //! | [`Effect::ComputeCrc`]    | [`Event::CrcResult`]               |
-//! | [`Effect::WriteMetadata`] | [`Event::MetadataDone`]            |
+//! | [`Effect::Commit`]        | [`Event::CommitDone`]              |
 //!
 //! The reply frame the host is waiting for is produced by the *completion*
 //! event, matching the C engine where the flash call ran inline. The task
@@ -36,17 +36,23 @@
 //! corrupt the in-flight operation, and a completion that matches no
 //! outstanding effect is ignored — the machine can never wedge.
 //!
-//! # CRC seam (VERIFY)
+//! # Deferred vector unit and the VERIFY commit (C++ `handle_data`, `handle_verify`)
 //!
-//! The engine never sees flash contents, so VERIFY emits
-//! [`Effect::ComputeCrc`] naming how many bytes to hash from the app base;
-//! the task streams flash through the CRC-32 and answers with
-//! [`Event::CrcResult`]. The comparison against the host's expected value
-//! stays *inside* the engine — the task computes, the engine decides — so the
-//! commit decision (metadata write only on match, SPEC §4.6) is host-tested.
+//! The image's first 8 bytes — initial SP and reset vector — are never programmed with block 0:
+//! the engine keeps them ([`Engine::vector_unit`]) and block 0 is programmed from its second
+//! write unit. The SP word therefore reads erased over a partial image, and an interrupted
+//! update cannot boot through the stock SP-word fallback (`image_meta`).
+//!
+//! VERIFY is the C++ `image_check_staged` split along the flash seam. The engine first runs
+//! [`check_vectors`] on the held unit and NAKs `ERR_CRC` if it fails. It never sees flash
+//! contents, so it then emits [`Effect::ComputeCrc`]; the task hashes the held unit followed by
+//! flash and answers with [`Event::CrcResult`]. The comparison against the host's value stays
+//! *inside* the engine — the task computes, the engine decides. Only on a match does
+//! [`Effect::Commit`] program the vector unit and then the record, so the commit decision is
+//! host-tested.
 
 use crate::dfu_config::NAME_LEN;
-use crate::image_meta::MIN_IMAGE_SIZE;
+use crate::image_meta::{check_vectors, MIN_IMAGE_SIZE, VECTOR_UNIT_LEN};
 
 /// Reply-frame marker, byte 0 of every ACK/NAK/INFO frame (SPEC §4.3).
 pub const REPLY_MARKER: u8 = 0x79;
@@ -116,32 +122,38 @@ enum PendingOp {
     Erase,
     Program,
     Crc,
-    Metadata,
+    Commit,
 }
 
-/// Abstract side effect for the firmware task to perform. Flash geometry
-/// (addresses) is the task's business; the engine speaks block indexes.
+/// Abstract side effect for the firmware task to perform. The engine names
+/// flash positions as byte offsets from `APP_BASE`; absolute addresses are
+/// the task's business.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effect {
-    /// Erase the metadata block FIRST, then every app-slot block — the
-    /// fail-closed ordering of SPEC §4.5. Answer with [`Event::EraseDone`].
+    /// Put the update-in-progress marker in place — erasing what
+    /// `image_meta::update_start_plan` requires — then erase every app-slot
+    /// block, the first block first (the C++ `flash_erase_app_and_metadata`).
+    /// Answer with [`Event::EraseDone`].
     EraseAll,
-    /// Program [`Engine::window`]'s bytes at app-slot block `index`
-    /// (0..=118; address = APP_BASE + index × 2048) and read-back verify.
-    /// Answer with [`Event::ProgramDone`].
-    ProgramBlock {
-        /// App-slot block index, 0..=118.
-        index: u32,
+    /// Program [`Engine::window`]'s bytes at `APP_BASE + offset` and
+    /// read-back verify. Answer with [`Event::ProgramDone`].
+    Program {
+        /// Byte offset from `APP_BASE`: a multiple of the block size, except
+        /// block 0, which starts after the deferred vector unit (8).
+        offset: u32,
     },
-    /// Compute CRC-32 over flash `[APP_BASE, APP_BASE + len)` and answer
-    /// with [`Event::CrcResult`]. `len` is the SIZE-declared image size.
+    /// Compute the image CRC-32 as it will read once committed —
+    /// [`Engine::vector_unit`], then flash
+    /// `[APP_BASE + 8, APP_BASE + len)` — and answer with
+    /// [`Event::CrcResult`]. `len` is the SIZE-declared image size.
     ComputeCrc {
-        /// Bytes to hash, 1..=`APP_SLOT_SIZE`.
+        /// Image bytes to hash, 9..=`APP_SLOT_SIZE`.
         len: u32,
     },
-    /// CRC matched: write the 16-byte metadata record — the commit point
-    /// (SPEC §4.6). Answer with [`Event::MetadataDone`].
-    WriteMetadata {
+    /// CRC and vector words passed — the commit: program
+    /// [`Engine::vector_unit`] at `APP_BASE`, then the 16-byte metadata
+    /// record, in that order (SPEC §4.6). Answer with [`Event::CommitDone`].
+    Commit {
         /// Image size in bytes for the record.
         image_size: u32,
         /// CRC-32 of the image for the record.
@@ -168,12 +180,13 @@ pub enum Event<'a> {
     },
     /// [`Effect::EraseAll`] finished; `true` = every block erased.
     EraseDone(bool),
-    /// [`Effect::ProgramBlock`] finished; `true` = programmed and verified.
+    /// [`Effect::Program`] finished; `true` = programmed and verified.
     ProgramDone(bool),
     /// [`Effect::ComputeCrc`] result.
     CrcResult(u32),
-    /// [`Effect::WriteMetadata`] finished; `true` = record committed.
-    MetadataDone(bool),
+    /// [`Effect::Commit`] finished; `true` = vector unit and record both
+    /// programmed and verified.
+    CommitDone(bool),
 }
 
 /// What one [`Engine::handle`] call asks of the task: transmit `reply` (if
@@ -230,6 +243,8 @@ pub struct Engine {
     expected_seq: u8,
     /// Seq of the current window's first frame — the `ERR_SEQ` rewind target.
     window_start_seq: u8,
+    /// The image's vector unit, held from block 0 until the commit.
+    vector_unit: [u8; VECTOR_UNIT_LEN],
     window: [u8; BLOCK_SIZE as usize],
 }
 
@@ -248,6 +263,7 @@ impl Engine {
             window_fill: 0,
             expected_seq: 0,
             window_start_seq: 0,
+            vector_unit: [FILL; VECTOR_UNIT_LEN],
             window: [FILL; BLOCK_SIZE as usize],
         }
     }
@@ -257,12 +273,22 @@ impl Engine {
         self.phase
     }
 
-    /// Bytes to program for the outstanding [`Effect::ProgramBlock`]: the
+    /// Bytes to program for the outstanding [`Effect::Program`]: the
     /// window contents tail-padded with `0xFF` to a whole number of 8-byte
-    /// write units (SPEC §4.4). Meaningful only between a `ProgramBlock`
-    /// emission and its [`Event::ProgramDone`]; 8..=2048 bytes long there.
+    /// write units (SPEC §4.4), without block 0's vector unit. Meaningful
+    /// only between a `Program` emission and its [`Event::ProgramDone`];
+    /// 8..=2048 bytes long there, empty when there is nothing to program.
     pub fn window(&self) -> &[u8] {
-        &self.window[..self.window_fill.next_multiple_of(WRITE_UNIT)]
+        let end = self.window_fill.next_multiple_of(WRITE_UNIT);
+        self.window.get(self.window_skip()..end).unwrap_or(&[])
+    }
+
+    /// The image's first 8 bytes (initial SP and reset vector), held back
+    /// from block 0. Meaningful from block 0's completion onward: the source
+    /// of [`Effect::ComputeCrc`]'s first bytes and of [`Effect::Commit`]'s
+    /// first program.
+    pub fn vector_unit(&self) -> &[u8; VECTOR_UNIT_LEN] {
+        &self.vector_unit
     }
 
     /// Advance the machine by one event. Never panics on any input; unknown
@@ -274,7 +300,7 @@ impl Engine {
             Event::EraseDone(ok) => self.on_erase_done(ok),
             Event::ProgramDone(ok) => self.on_program_done(ok),
             Event::CrcResult(crc) => self.on_crc_result(crc),
-            Event::MetadataDone(ok) => self.on_metadata_done(ok),
+            Event::CommitDone(ok) => self.on_commit_done(ok),
         }
     }
 
@@ -312,13 +338,7 @@ impl Engine {
                 Output::effect(Effect::EraseAll)
             }
             (CMD_DATA, Phase::Transfer) => self.on_data(frame),
-            (CMD_VERIFY, Phase::Transferred) => {
-                self.expected_crc = le_u32(frame, 2);
-                self.pending = Some(PendingOp::Crc);
-                Output::effect(Effect::ComputeCrc {
-                    len: self.image_size,
-                })
-            }
+            (CMD_VERIFY, Phase::Transferred) => self.on_verify(frame),
             (CMD_GO, Phase::Verified) => Output {
                 reply: Some(ack(CMD_GO, 0)),
                 effect: Some(Effect::Reset),
@@ -384,8 +404,34 @@ impl Engine {
         let padded = target.next_multiple_of(WRITE_UNIT);
         self.window[target..padded].fill(FILL);
         self.pending = Some(PendingOp::Program);
-        Output::effect(Effect::ProgramBlock {
-            index: self.committed / BLOCK_SIZE,
+        // Block 0 skips its vector unit: it waits here until VERIFY commits
+        // it, so the SP word stays erased over a partial image.
+        let skip = self.window_skip();
+        if skip != 0 {
+            self.vector_unit
+                .copy_from_slice(&self.window[..VECTOR_UNIT_LEN]);
+        }
+        if padded == skip {
+            // An image of only the vector unit: nothing to program yet.
+            return self.on_program_done(true);
+        }
+        // Lossless: skip ≤ 8.
+        Output::effect(Effect::Program {
+            offset: self.committed + skip as u32,
+        })
+    }
+
+    fn on_verify(&mut self, frame: &[u8; 8]) -> Output {
+        self.expected_crc = le_u32(frame, 2);
+        // Fail closed: nothing is committed over an image that would not
+        // validate at boot. Bad vector words draw the same NAK as a CRC
+        // mismatch (C++ `handle_verify`); the session stays Transferred.
+        if check_vectors(&self.vector_unit, self.image_size).is_err() {
+            return Output::reply(nak(CMD_VERIFY, ERR_CRC, 0));
+        }
+        self.pending = Some(PendingOp::Crc);
+        Output::effect(Effect::ComputeCrc {
+            len: self.image_size,
         })
     }
 
@@ -436,26 +482,29 @@ impl Engine {
         }
         self.pending = None;
         if crc != self.expected_crc {
-            // Fail closed: metadata stays erased (SPEC §4.6). Host may
-            // re-VERIFY (it won't — a NAK here is fatal to it — but the
-            // engine stays consistent).
+            // Fail closed: neither the vector unit nor the record is
+            // programmed (SPEC §4.6). Host may re-VERIFY (it won't — a NAK
+            // here is fatal to it — but the engine stays consistent).
             return Output::reply(nak(CMD_VERIFY, ERR_CRC, 0));
         }
-        self.pending = Some(PendingOp::Metadata);
-        Output::effect(Effect::WriteMetadata {
+        self.pending = Some(PendingOp::Commit);
+        Output::effect(Effect::Commit {
             image_size: self.image_size,
             image_crc: crc,
         })
     }
 
-    fn on_metadata_done(&mut self, ok: bool) -> Output {
-        if self.pending != Some(PendingOp::Metadata) {
+    fn on_commit_done(&mut self, ok: bool) -> Output {
+        if self.pending != Some(PendingOp::Commit) {
             return Output::none();
         }
         self.pending = None;
         if !ok {
-            // Metadata possibly torn — still fail closed (header CRC will
-            // reject it at boot); stay Transferred so VERIFY can be retried.
+            // Vector unit or record possibly torn — still fail closed (the
+            // marker parks the board; a torn record fails its header CRC).
+            // Neither can be programmed again without an erase: drop the
+            // session so the host restarts from HELLO (C++ `handle_verify`).
+            self.reset_session();
             return Output::reply(nak(CMD_VERIFY, ERR_FLASH, 0));
         }
         self.phase = Phase::Verified;
@@ -467,6 +516,16 @@ impl Engine {
     fn window_target(&self) -> usize {
         // Lossless: the min is ≤ BLOCK_SIZE (2048).
         BLOCK_SIZE.min(self.image_size.saturating_sub(self.committed)) as usize
+    }
+
+    /// Bytes at the start of the current window that are not programmed with
+    /// it: block 0's vector unit.
+    fn window_skip(&self) -> usize {
+        if self.committed == 0 {
+            VECTOR_UNIT_LEN
+        } else {
+            0
+        }
     }
 
     fn discard_window(&mut self) {
@@ -632,13 +691,18 @@ mod tests {
             let target = (image.len() - offset).min(BLOCK_SIZE as usize);
             let frames = target.div_ceil(DATA_BYTES_PER_FRAME);
             let out = send_window(e, image, offset, seq);
+            // Block 0 is programmed without its vector unit.
+            let skip = if offset == 0 { VECTOR_UNIT_LEN } else { 0 };
             assert_eq!(
                 out.effect,
-                Some(Effect::ProgramBlock {
-                    index: (offset as u32) / BLOCK_SIZE
+                Some(Effect::Program {
+                    offset: (offset + skip) as u32
                 })
             );
-            assert_eq!(&e.window()[..target], &image[offset..offset + target]);
+            assert_eq!(
+                &e.window()[..target - skip],
+                &image[offset + skip..offset + target]
+            );
             seq = seq.wrapping_add(frames as u8);
             let ack = e.handle(Event::ProgramDone(true));
             assert_eq!(ack.reply, Some(ack_bytes(CMD_DATA, seq.wrapping_sub(1))));
@@ -652,8 +716,23 @@ mod tests {
         [0x79, 0x01, 0x00, 0x01, 0x00, 0xB8, 0x03, 0x00]
     }
 
+    /// Vector words that pass `check_vectors` for any image of 9 bytes or
+    /// more: SP at the top of SRAM, entry right after the vector unit.
+    const VALID_SP: u32 = crate::memory_map::SRAM_END;
+    const VALID_ENTRY: u32 = (crate::memory_map::APP_BASE + 8) | 1;
+
+    fn vector_unit(sp: u32, entry: u32) -> [u8; VECTOR_UNIT_LEN] {
+        let mut unit = [0u8; VECTOR_UNIT_LEN];
+        unit[..4].copy_from_slice(&sp.to_le_bytes());
+        unit[4..].copy_from_slice(&entry.to_le_bytes());
+        unit
+    }
+
+    /// Deterministic image starting with valid vector words (`len` ≥ 8).
     fn make_image(len: usize) -> Vec<u8> {
-        (0..len).map(image_byte).collect()
+        let mut image: Vec<u8> = (0..len).map(image_byte).collect();
+        image[..VECTOR_UNIT_LEN].copy_from_slice(&vector_unit(VALID_SP, VALID_ENTRY));
+        image
     }
 
     // ---- HELLO ----
@@ -714,7 +793,7 @@ mod tests {
         transfer_image(&mut e, &img);
         e.handle_frame(CMD_ID, &verify_frame(0xDEAD_BEEF));
         e.handle(Event::CrcResult(0xDEAD_BEEF));
-        e.handle(Event::MetadataDone(true));
+        e.handle(Event::CommitDone(true));
         assert_eq!(e.phase(), Phase::Verified);
         assert_eq!(hello(&mut e).reply, Some(hello_ack_bytes()));
         assert_eq!(e.phase(), Phase::Greeted);
@@ -723,9 +802,9 @@ mod tests {
     #[test]
     fn hello_during_pending_restarts_and_stale_completion_is_ignored() {
         let mut e = engine();
-        enter_transfer(&mut e, 8);
-        let out = send_window(&mut e, &make_image(8), 0, 0);
-        assert_eq!(out.effect, Some(Effect::ProgramBlock { index: 0 }));
+        enter_transfer(&mut e, 16);
+        let out = send_window(&mut e, &make_image(16), 0, 0);
+        assert_eq!(out.effect, Some(Effect::Program { offset: 8 }));
         // Restart while the program effect is outstanding.
         assert_eq!(hello(&mut e).reply, Some(hello_ack_bytes()));
         // The stale completion must not produce a reply or corrupt state.
@@ -832,7 +911,7 @@ mod tests {
         }
         e.handle_frame(CMD_ID, &verify_frame(0x1234_5678));
         e.handle(Event::CrcResult(0x1234_5678));
-        e.handle(Event::MetadataDone(true));
+        e.handle(Event::CommitDone(true));
         assert_eq!(e.phase(), Phase::Verified);
         e
     }
@@ -930,9 +1009,9 @@ mod tests {
         enter_transfer(&mut e, img.len() as u32);
         let out = send_window(&mut e, &img, 0, 0);
         // 2048 = 341×6 + 2 → 342 frames, seqs 0..=341 (341 % 256 = 85).
-        assert_eq!(out.effect, Some(Effect::ProgramBlock { index: 0 }));
+        assert_eq!(out.effect, Some(Effect::Program { offset: 8 }));
         assert_eq!(out.reply, None);
-        assert_eq!(e.window(), &img[..2048]);
+        assert_eq!(e.window(), &img[8..2048]);
         let ack = e.handle(Event::ProgramDone(true));
         assert_eq!(ack.reply, Some(ack_bytes(CMD_DATA, 85)));
         assert_eq!(e.phase(), Phase::Transfer);
@@ -956,10 +1035,10 @@ mod tests {
         // Block-completing frame stuffed with 6 bytes; the last 4 are garbage.
         let last = [CMD_DATA, seq, img[2046], img[2047], 0xAA, 0xBB, 0xCC, 0xDD];
         let out = e.handle_frame(CMD_ID, &last);
-        assert_eq!(out.effect, Some(Effect::ProgramBlock { index: 0 }));
+        assert_eq!(out.effect, Some(Effect::Program { offset: 8 }));
         assert_eq!(
             e.window(),
-            &img[..2048],
+            &img[8..2048],
             "garbage must not enter the window"
         );
     }
@@ -977,7 +1056,7 @@ mod tests {
             Output::none()
         );
         let out = e.handle_frame(CMD_ID, &data_frame(87, &img[2054..2058]));
-        assert_eq!(out.effect, Some(Effect::ProgramBlock { index: 1 }));
+        assert_eq!(out.effect, Some(Effect::Program { offset: 2048 }));
         assert_eq!(e.window().len(), 16, "10 bytes pad to two 8-byte units");
         assert_eq!(&e.window()[..10], &img[2048..2058]);
         assert_eq!(&e.window()[10..], &[0xFF; 6]);
@@ -988,7 +1067,7 @@ mod tests {
 
     fn transfer_first_block(e: &mut Engine, img: &[u8]) {
         let out = send_window(e, img, 0, 0);
-        assert_eq!(out.effect, Some(Effect::ProgramBlock { index: 0 }));
+        assert_eq!(out.effect, Some(Effect::Program { offset: 8 }));
         e.handle(Event::ProgramDone(true));
     }
 
@@ -1002,12 +1081,56 @@ mod tests {
             Output::none()
         );
         let out = e.handle_frame(CMD_ID, &data_frame(1, &img[6..]));
-        assert_eq!(out.effect, Some(Effect::ProgramBlock { index: 0 }));
-        assert_eq!(e.window().len(), 16);
-        assert_eq!(&e.window()[..10], &img[..]);
-        assert_eq!(&e.window()[10..], &[0xFF; 6]);
+        assert_eq!(out.effect, Some(Effect::Program { offset: 8 }));
+        // 10 bytes pad to 16; the first 8 are the deferred vector unit.
+        assert_eq!(e.window().len(), 8);
+        assert_eq!(&e.window()[..2], &img[8..]);
+        assert_eq!(&e.window()[2..], &[0xFF; 6]);
         e.handle(Event::ProgramDone(true));
         assert_eq!(e.phase(), Phase::Transferred);
+    }
+
+    // ---- deferred vector unit ----
+
+    /// Block 0 is programmed from its second write unit; the first 8 bytes
+    /// stay in the engine (C++ `handle_data`).
+    #[test]
+    fn block_0_holds_back_vector_unit() {
+        let img = make_image(2 * BLOCK_SIZE as usize);
+        let mut e = engine();
+        enter_transfer(&mut e, img.len() as u32);
+        let out = send_window(&mut e, &img, 0, 0);
+        assert_eq!(out.effect, Some(Effect::Program { offset: 8 }));
+        assert_eq!(e.window(), &img[8..2048]);
+        assert_eq!(e.vector_unit(), &img[..8]);
+        e.handle(Event::ProgramDone(true));
+        // Later blocks are programmed whole, and the unit is kept.
+        let out = send_window(&mut e, &img, 2048, 86);
+        assert_eq!(out.effect, Some(Effect::Program { offset: 2048 }));
+        assert_eq!(e.window(), &img[2048..]);
+        assert_eq!(e.vector_unit(), &img[..8]);
+    }
+
+    /// An 8-byte image is only the vector unit: nothing is programmed before
+    /// the commit, and the window is ACKed at once.
+    #[test]
+    fn image_of_only_vector_unit_programs_nothing() {
+        let img = make_image(8);
+        let mut e = engine();
+        enter_transfer(&mut e, 8);
+        assert_eq!(
+            e.handle_frame(CMD_ID, &data_frame(0, &img[..6])),
+            Output::none()
+        );
+        let out = e.handle_frame(CMD_ID, &data_frame(1, &img[6..]));
+        assert_eq!(out.effect, None);
+        assert_eq!(out.reply, Some(ack_bytes(CMD_DATA, 1)));
+        assert_eq!(e.phase(), Phase::Transferred);
+        assert_eq!(e.vector_unit(), &img[..]);
+        // It can never commit: no byte lies past the vector words to enter.
+        let out = e.handle_frame(CMD_ID, &verify_frame(0));
+        assert_eq!(out.reply, Some(nak_bytes(CMD_VERIFY, ERR_CRC, 0)));
+        assert_eq!(out.effect, None);
     }
 
     // ---- seq errors & rewind ----
@@ -1038,7 +1161,7 @@ mod tests {
         // Retransmission from the window start completes the block; the
         // completed block 0 stayed counted (index is 1).
         let out = send_window(&mut e, &img, 2048, 86);
-        assert_eq!(out.effect, Some(Effect::ProgramBlock { index: 1 }));
+        assert_eq!(out.effect, Some(Effect::Program { offset: 2048 }));
         assert_eq!(e.window(), &img[2048..4096]);
         let ack = e.handle(Event::ProgramDone(true));
         assert_eq!(ack.reply, Some(ack_bytes(CMD_DATA, 171)));
@@ -1066,7 +1189,7 @@ mod tests {
         enter_transfer(&mut e, img.len() as u32);
         transfer_first_block(&mut e, &img);
         let out = send_window(&mut e, &img, 2048, 86);
-        assert_eq!(out.effect, Some(Effect::ProgramBlock { index: 1 }));
+        assert_eq!(out.effect, Some(Effect::Program { offset: 2048 }));
         let out = e.handle(Event::ProgramDone(false));
         assert_eq!(out.reply, Some(nak_bytes(CMD_DATA, ERR_FLASH, 0)));
         assert_eq!(out.effect, None);
@@ -1094,7 +1217,17 @@ mod tests {
             assert_eq!(seq, (86u32 * block % 256) as u8, "block {block}");
             let offset = (block * BLOCK_SIZE) as usize;
             let out = send_window(&mut e, &img, offset, seq);
-            assert_eq!(out.effect, Some(Effect::ProgramBlock { index: block }));
+            let skip = if block == 0 {
+                VECTOR_UNIT_LEN as u32
+            } else {
+                0
+            };
+            assert_eq!(
+                out.effect,
+                Some(Effect::Program {
+                    offset: block * BLOCK_SIZE + skip
+                })
+            );
             seq = seq.wrapping_add(86); // 342 frames per window, mod 256
             let ack = e.handle(Event::ProgramDone(true));
             assert_eq!(ack.reply, Some(ack_bytes(CMD_DATA, seq.wrapping_sub(1))));
@@ -1119,15 +1252,64 @@ mod tests {
         let out = e.handle(Event::CrcResult(0xCAFE_F00D));
         assert_eq!(
             out.effect,
-            Some(Effect::WriteMetadata {
+            Some(Effect::Commit {
                 image_size: 16,
                 image_crc: 0xCAFE_F00D
             })
         );
         assert_eq!(out.reply, None, "no ACK before the metadata commit");
-        let out = e.handle(Event::MetadataDone(true));
+        let out = e.handle(Event::CommitDone(true));
         assert_eq!(out.reply, Some(ack_bytes(CMD_VERIFY, 0)));
         assert_eq!(e.phase(), Phase::Verified);
+    }
+
+    /// Drive a session to Transferred with the given vector words in a
+    /// 16-byte image.
+    fn transferred_with_vectors(sp: u32, entry: u32) -> Engine {
+        let mut img = make_image(16);
+        img[..VECTOR_UNIT_LEN].copy_from_slice(&vector_unit(sp, entry));
+        let mut e = engine();
+        enter_transfer(&mut e, 16);
+        transfer_image(&mut e, &img);
+        e
+    }
+
+    /// Asserts that VERIFY is refused before any flash work: the C++ NAK for
+    /// bad vector words (`ERR_CRC`, arg 0), no CRC pass, no commit.
+    fn assert_verify_refused(mut e: Engine) {
+        let out = e.handle_frame(CMD_ID, &verify_frame(0xCAFE_F00D));
+        assert_eq!(out.reply, Some(nak_bytes(CMD_VERIFY, ERR_CRC, 0)));
+        assert_eq!(out.effect, None, "neither vector unit nor record written");
+        assert_eq!(e.phase(), Phase::Transferred);
+        // No effect is outstanding: a stray completion commits nothing.
+        assert_eq!(e.handle(Event::CrcResult(0xCAFE_F00D)), Output::none());
+        assert_eq!(e.handle(Event::CommitDone(true)), Output::none());
+        assert_eq!(e.phase(), Phase::Transferred);
+    }
+
+    #[test]
+    fn verify_bad_sp_naks_err_crc_and_commits_nothing() {
+        for sp in [
+            crate::memory_map::SRAM_BASE,
+            VALID_SP + 8,
+            VALID_SP - 4,
+            0xFFFF_FFFF,
+        ] {
+            assert_verify_refused(transferred_with_vectors(sp, VALID_ENTRY));
+        }
+    }
+
+    #[test]
+    fn verify_bad_entry_naks_err_crc_and_commits_nothing() {
+        let app_base = crate::memory_map::APP_BASE;
+        for entry in [
+            app_base + 8,        // Thumb bit clear
+            app_base | 1,        // inside the vector words
+            (app_base + 16) | 1, // first byte past the 16-byte image
+            0xFFFF_FFFF,
+        ] {
+            assert_verify_refused(transferred_with_vectors(VALID_SP, entry));
+        }
     }
 
     #[test]
@@ -1142,13 +1324,16 @@ mod tests {
     }
 
     #[test]
-    fn metadata_write_failure_naks_err_flash_and_stays_transferred() {
+    fn commit_failure_drops_the_session() {
         let mut e = engine_in_phase(Phase::Transferred);
         e.handle_frame(CMD_ID, &verify_frame(0x3333_3333));
         e.handle(Event::CrcResult(0x3333_3333));
-        let out = e.handle(Event::MetadataDone(false));
+        let out = e.handle(Event::CommitDone(false));
         assert_eq!(out.reply, Some(nak_bytes(CMD_VERIFY, ERR_FLASH, 0)));
-        assert_eq!(e.phase(), Phase::Transferred);
+        assert_eq!(out.effect, None);
+        // The vector unit or the record may be half written: only a new
+        // session, with its ERASE, can go on (C++ `handle_verify`).
+        assert_eq!(e.phase(), Phase::Idle);
     }
 
     #[test]
@@ -1189,27 +1374,27 @@ mod tests {
         }
         record(e.handle_frame(CMD_ID, &verify_frame(crc)));
         record(e.handle(Event::CrcResult(crc)));
-        record(e.handle(Event::MetadataDone(true)));
+        record(e.handle(Event::CommitDone(true)));
         record(e.handle_frame(CMD_ID, &go_frame()));
 
         let pos = |fx: &Effect| effects.iter().position(|x| x == fx);
         let erase = pos(&Effect::EraseAll).expect("EraseAll emitted");
         let first_program = effects
             .iter()
-            .position(|fx| matches!(fx, Effect::ProgramBlock { .. }))
-            .expect("ProgramBlock emitted");
+            .position(|fx| matches!(fx, Effect::Program { .. }))
+            .expect("Program emitted");
         let compute = pos(&Effect::ComputeCrc { len: 3000 }).expect("ComputeCrc emitted");
-        let metadata = pos(&Effect::WriteMetadata {
+        let metadata = pos(&Effect::Commit {
             image_size: 3000,
             image_crc: crc,
         })
-        .expect("WriteMetadata emitted");
+        .expect("Commit emitted");
         let reset = pos(&Effect::Reset).expect("Reset emitted");
         assert!(erase < first_program, "erase precedes all programming");
         let last_program = effects
             .iter()
-            .rposition(|fx| matches!(fx, Effect::ProgramBlock { .. }))
-            .expect("ProgramBlock emitted");
+            .rposition(|fx| matches!(fx, Effect::Program { .. }))
+            .expect("Program emitted");
         assert!(
             last_program < compute && compute < metadata,
             "commit is last write"
@@ -1219,7 +1404,7 @@ mod tests {
             effects
                 .iter()
                 .filter(|fx| **fx
-                    == Effect::WriteMetadata {
+                    == Effect::Commit {
                         image_size: 3000,
                         image_crc: crc
                     })
@@ -1296,8 +1481,8 @@ mod tests {
                 Event::ProgramDone(true),
                 Event::ProgramDone(false),
                 Event::CrcResult(0),
-                Event::MetadataDone(true),
-                Event::MetadataDone(false),
+                Event::CommitDone(true),
+                Event::CommitDone(false),
             ] {
                 assert_eq!(e.handle(event), Output::none());
                 assert_eq!(e.phase(), phase);
@@ -1317,7 +1502,7 @@ mod tests {
         // Wrong completion kinds must not resolve the pending erase.
         assert_eq!(e.handle(Event::ProgramDone(true)), Output::none());
         assert_eq!(e.handle(Event::CrcResult(1)), Output::none());
-        assert_eq!(e.handle(Event::MetadataDone(true)), Output::none());
+        assert_eq!(e.handle(Event::CommitDone(true)), Output::none());
         // The right one still does.
         assert_eq!(
             e.handle(Event::EraseDone(true)).reply,
@@ -1376,14 +1561,14 @@ mod tests {
             }
             // Not wedged: HELLO restarts and a full tiny session completes.
             assert_eq!(hello(&mut e).reply, Some(hello_ack_bytes()));
-            let img = make_image(8);
-            e.handle_frame(CMD_ID, &size_frame(8));
+            let img = make_image(16);
+            e.handle_frame(CMD_ID, &size_frame(16));
             e.handle_frame(CMD_ID, &erase_frame());
             e.handle(Event::EraseDone(true));
             transfer_image(&mut e, &img);
             e.handle_frame(CMD_ID, &verify_frame(7));
             e.handle(Event::CrcResult(7));
-            e.handle(Event::MetadataDone(true));
+            e.handle(Event::CommitDone(true));
             let out = e.handle_frame(CMD_ID, &go_frame());
             assert_eq!(out.effect, Some(Effect::Reset), "from phase {phase:?}");
         }
@@ -1393,19 +1578,19 @@ mod tests {
     /// cancel it (except HELLO, tested elsewhere).
     #[test]
     fn adversarial_frames_during_pending_program_leave_it_pending() {
-        let img = make_image(8);
+        let img = make_image(16);
         let mut e = engine();
-        enter_transfer(&mut e, 8);
+        enter_transfer(&mut e, 16);
         assert_eq!(
             send_window(&mut e, &img, 0, 0).effect,
-            Some(Effect::ProgramBlock { index: 0 })
+            Some(Effect::Program { offset: 8 })
         );
         for data in [&[0xFFu8; 8][..], &[0x03, 0x02, 0, 0, 0, 0, 0, 0], &[]] {
             let _ = e.handle_frame(CMD_ID, data);
         }
         assert_eq!(
             e.handle(Event::ProgramDone(true)).reply,
-            Some(ack_bytes(CMD_DATA, 1)) // 2 frames: seqs 0, 1
+            Some(ack_bytes(CMD_DATA, 2)) // 3 frames: seqs 0..=2
         );
         assert_eq!(e.phase(), Phase::Transferred);
     }

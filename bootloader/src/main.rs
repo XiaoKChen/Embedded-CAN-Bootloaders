@@ -170,7 +170,8 @@ fn main() -> ! {
     }
 
     // SPEC §2 step 4 (R10/R11): full metadata validation with the stock
-    // SP-word fallback for absent/corrupt metadata only. Read failures and
+    // SP-word fallback only when there is neither a record nor the
+    // update-in-progress marker. Read failures, an interrupted update and
     // every other validation failure fail CLOSED into the parked bootloader
     // (LED blinking, CAN listening) — never a dead board.
     match image_meta::app_bootable(&CodeFlashReader) {
@@ -364,13 +365,21 @@ fn jump_to_app(board: board::Board) -> ! {
     cortex_m::asm::dsb();
     cortex_m::asm::isb();
 
-    // SAFETY: validation proved the SP word points into SRAM and the reset
-    // vector is a Thumb address inside the app slot (SPEC §3.3 steps 4–5;
-    // the stock fallback checks the SP word's SRAM high byte). Both vector
-    // words are in registers before MSP moves, and CONTROL, MSP and the
-    // branch are one asm block, so nothing uses the old stack in between.
-    // CONTROL = 0 selects MSP in privileged thread mode and clears FPCA (no
-    // lazy FP context carried into the app).
+    // SAFETY: the only caller is the boot decision, after `app_bootable`
+    // returned true, which means one of two things. With a valid record,
+    // validation proved the SP word is an aligned address inside SRAM and
+    // the reset vector a Thumb address inside the CRC-checked image
+    // (SPEC §3.3 steps 4–6). With no record and no update-in-progress
+    // marker — the stock fallback, for an image flashed over SWD into an
+    // erased metadata block — only the SP word's top byte (0x20) was
+    // checked and the reset vector is taken on trust, as the stock
+    // bootloader does; an update can never leave flash in that state,
+    // because the marker and the erased SP word both park it until its
+    // commit (`boot_logic::image_meta`). Both vector words are in registers
+    // before MSP moves, and CONTROL, MSP and the branch are one asm block,
+    // so nothing uses the old stack in between. CONTROL = 0 selects MSP in
+    // privileged thread mode and clears FPCA (no lazy FP context carried
+    // into the app).
     unsafe {
         let vectors = APP_BASE as *const u32;
         let initial_sp = vectors.read_volatile();

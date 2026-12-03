@@ -6,13 +6,18 @@
 //! only exits are the GO reset (R13) and an external reset.
 //!
 //! Owns:        the CAN session loop: CAN0 bring-up (250 kbit/s, RX-filtered to the effective
-//!              cmd ID), RX polling cadence, ERASE/VERIFY chunking, and the terminal resets.
+//!              cmd ID), RX polling cadence, ERASE/VERIFY chunking, and the terminal resets;
+//!              and the two flash sequences every update transport shares,
+//!              [`mark_update_pending`] and [`commit_image`].
 //! Not here:    rail power-up and config load (`main::run_update_mode`, once, pre-executor); the
 //!              protocol state machine (`boot_logic::protocol`); the CAN register driver
 //!              (`drivers/can0.rs`); the flash sequencer (`drivers/flash_lp.rs`).
 //! Invariants:  entry order is load-bearing (SPEC §2.3): the task receives a powered rail and a
-//!              loaded [`DfuConfig`] and never re-reads the data-flash block. ERASE covers the
-//!              metadata block FIRST (fail-closed ordering, SPEC §4.5). No failure path
+//!              loaded [`DfuConfig`] and never re-reads the data-flash block. No app-slot block
+//!              is erased before the update-in-progress marker is in place, the app blocks are
+//!              erased first block first, and the image's vector unit and then its record are
+//!              programmed only at the commit — so a reset at any instant leaves the old image
+//!              intact or the board parked (`boot_logic::image_meta`). No failure path
 //!              dead-loops (R35).
 //! Concurrency: flash is the shared [`crate::FlashMutex`] (U2.3): every erase/program acquires
 //!              with `try_lock`, does one synchronous block op, and releases — the guard is
@@ -32,13 +37,17 @@
 
 use boot_logic::crc32::Crc32;
 use boot_logic::dfu_config::{self, DfuConfig};
-use boot_logic::image_meta::{ImageRead, MetadataRecord};
+use boot_logic::image_meta::{
+    update_start_plan, ImageRead, MetadataRecord, UpdateStart, PENDING_MARKER, PENDING_MARKER_ADDR,
+    VECTOR_UNIT_LEN,
+};
 use boot_logic::memory_map::{APP_BASE, APP_BLOCK_COUNT, FLASH_BLOCK_SIZE, METADATA_ADDR};
 use boot_logic::protocol::{build_info_reply, Effect, Engine, Event, Output};
 use embassy_time::{Duration, Ticker, Timer};
 use embedded_can::StandardId;
 
 use crate::drivers::can0::{Bitrate, Can0, CanError, Frame};
+use crate::drivers::flash_lp::{FlashError, FlashLp};
 use crate::flash_read::CodeFlashReader;
 use crate::FlashMutex;
 
@@ -48,9 +57,12 @@ use crate::FlashMutex;
 /// deviation from interrupt-driven RX).
 const CAN_RX_POLL: Duration = Duration::from_micros(500);
 
-/// Blocks one ERASE covers: the metadata block FIRST (fail-closed ordering,
-/// SPEC §4.5), then all 119 app-slot blocks (R21, `memory_map` values).
-const ERASE_TOTAL_BLOCKS: u32 = 1 + APP_BLOCK_COUNT;
+/// Steps of one ERASE: [`mark_update_pending`] first, then the 119 app-slot
+/// blocks from the first one up (R21, `memory_map` values).
+const ERASE_STEPS: u32 = 1 + APP_BLOCK_COUNT;
+
+/// The first word of an erased code-flash block.
+const ERASED_WORD: [u8; 4] = [0xFF; 4];
 
 /// Bytes hashed per VERIFY-CRC chunk between yields: ~0.3 ms of bitwise
 /// CRC-32 at 48 MHz, so the LED blink never visibly stalls during VERIFY.
@@ -97,9 +109,70 @@ struct Session {
     /// proved readability AND the config block parsed valid.
     info_name: [u8; dfu_config::NAME_LEN],
     info_name_len: u8,
-    /// ERASE progress: `Some(n)` = next block to erase (0 = metadata block,
+    /// ERASE progress: `Some(n)` = next step (0 = [`mark_update_pending`],
     /// 1..=119 = app block n−1); `None` = no erase in flight (R21 chunking).
     erase_next: Option<u32>,
+}
+
+/// Leave the update-in-progress marker programmed and the record area blank
+/// (the C++ `flash_mark_update_pending`) — the first flash step of every
+/// update, CAN ERASE and USB DFU block 0 alike.
+///
+/// No app-slot block may be erased unless this returned `Ok`: until then a
+/// reset still boots the old app, or parks. `update_start_plan` keeps the
+/// marker of an interrupted update, and has the `APP_BASE` block erased first
+/// when the slot is not bootable, so that no prefix of these steps hands a
+/// partial image to the SP-word fallback.
+///
+/// Blocking: at most two block erases and one program, after the boot
+/// decision's payload CRC when no marker is in place yet (about 0.3 s for a
+/// full slot).
+///
+/// # Errors
+/// The [`FlashError`] of the erase or program that failed;
+/// [`FlashError::VerifyMismatch`] when the `APP_BASE` word does not read
+/// erased after its erase, or the marker does not read back.
+pub fn mark_update_pending(flash: &mut FlashLp) -> Result<(), FlashError> {
+    // `CodeFlashReader` fails only on a range outside code flash.
+    let plan = update_start_plan(&CodeFlashReader).map_err(|_| FlashError::OutOfBounds)?;
+    if plan == UpdateStart::MarkerInPlace {
+        return Ok(());
+    }
+    if plan == UpdateStart::EraseAppThenMetadata {
+        flash.erase_block(APP_BASE)?;
+        // The SP-word fallback reads only the first word: it must read
+        // erased before the marker's block may be erased.
+        flash.verify(APP_BASE, &ERASED_WORD)?;
+    }
+    flash.erase_block(METADATA_ADDR)?;
+    // `black_box` keeps the source on the stack: code flash is not readable
+    // while it is in P/E mode, and the constant itself lives there.
+    let marker = core::hint::black_box(PENDING_MARKER);
+    flash.program_verified(PENDING_MARKER_ADDR, &marker)
+}
+
+/// The commit of an update (SPEC §4.6, R15; the tail of the C++
+/// `handle_verify` and `dfu_commit_image`): program the image's vector unit
+/// at `APP_BASE`, then the 16-byte metadata record — the record last.
+///
+/// Call it only after the commit check passed (`image_meta::check_vectors`
+/// and the payload CRC over the vector unit followed by flash). A reset
+/// between the two programs leaves the marker and no record: the board
+/// parks. `vector_unit` must lie in SRAM (it is read while code flash is in
+/// P/E mode).
+///
+/// # Errors
+/// The [`FlashError`] of the program or read-back that failed. Either area
+/// may then be partly written, and needs an erase before the next attempt.
+pub fn commit_image(
+    flash: &mut FlashLp,
+    vector_unit: &[u8; VECTOR_UNIT_LEN],
+    image_size: u32,
+    image_crc: u32,
+) -> Result<(), FlashError> {
+    flash.program_verified(APP_BASE, vector_unit)?;
+    let record = MetadataRecord::for_image(image_size, image_crc).to_bytes();
+    flash.program_verified(METADATA_ADDR, &record)
 }
 
 #[embassy_executor::task]
@@ -224,27 +297,24 @@ impl Session {
                 Effect::EraseAll => {
                     // Deferred: erase_step() runs one block per task-loop
                     // iteration (R21) and feeds EraseDone when finished.
-                    info!(
-                        "can_update: ERASE start ({=u32} blocks, metadata first)",
-                        ERASE_TOTAL_BLOCKS
-                    );
+                    info!("can_update: ERASE start (marker, then the app slot)");
                     self.erase_next = Some(0);
                     return SessionExit::Continue;
                 }
-                Effect::ProgramBlock { index } => {
-                    let ok = self.program_window(index);
+                Effect::Program { offset } => {
+                    let ok = self.program_window(offset);
                     self.engine.handle(Event::ProgramDone(ok))
                 }
                 Effect::ComputeCrc { len } => {
-                    let crc = compute_app_crc(len).await;
+                    let crc = compute_image_crc(*self.engine.vector_unit(), len).await;
                     self.engine.handle(Event::CrcResult(crc))
                 }
-                Effect::WriteMetadata {
+                Effect::Commit {
                     image_size,
                     image_crc,
                 } => {
-                    let ok = self.write_metadata(image_size, image_crc);
-                    self.engine.handle(Event::MetadataDone(ok))
+                    let ok = self.commit(image_size, image_crc);
+                    self.engine.handle(Event::CommitDone(ok))
                 }
                 Effect::SendInfo => {
                     self.send_info(can);
@@ -255,30 +325,29 @@ impl Session {
         }
     }
 
-    /// One R21 erase chunk: erase the next block (metadata block first,
-    /// SPEC §4.5), returning the engine's output when the sequence finishes
-    /// or fails. `None` = more blocks remain (or nothing in flight).
+    /// One R21 erase chunk: put the marker in place, then erase the next
+    /// app block (first block first), returning the engine's output when
+    /// the sequence finishes or fails. `None` = more steps remain (or
+    /// nothing in flight).
     fn erase_step(&mut self) -> Option<Output> {
         let step = self.erase_next?;
-        let addr = if step == 0 {
-            METADATA_ADDR
-        } else {
-            APP_BASE + (step - 1) * FLASH_BLOCK_SIZE
-        };
-        // Acquire → one block erase → release. `try_lock` is total here:
-        // guards are never held across an await, so no other task holds it.
+        // Acquire → one step → release. `try_lock` is total here: guards
+        // are never held across an await, so no other task holds it.
         let result = {
             let Ok(mut flash) = self.flash.try_lock() else {
                 self.erase_next = None;
                 error!("can_update: flash busy during erase (unreachable on one executor)");
                 return Some(self.engine.handle(Event::EraseDone(false)));
             };
-            flash.erase_block(addr)
+            match step.checked_sub(1) {
+                None => mark_update_pending(&mut flash),
+                Some(block) => flash.erase_block(APP_BASE + block * FLASH_BLOCK_SIZE),
+            }
         };
         match result {
             Ok(()) => {
                 let next = step + 1;
-                if next == ERASE_TOTAL_BLOCKS {
+                if next == ERASE_STEPS {
                     self.erase_next = None;
                     info!("can_update: ERASE complete");
                     Some(self.engine.handle(Event::EraseDone(true)))
@@ -289,18 +358,19 @@ impl Session {
             }
             Err(err) => {
                 self.erase_next = None;
-                error!("can_update: erase at {=u32:#x} failed ({})", addr, err);
+                error!("can_update: erase step {=u32} failed ({})", step, err);
                 Some(self.engine.handle(Event::EraseDone(false)))
             }
         }
     }
 
-    /// Program + read-back-verify the engine's tail-padded window at app
-    /// block `index` (R22). One IRQ-masked RAM-resident critical section —
-    /// safe because the windowed protocol guarantees no frame arrives
-    /// mid-program (mid-window frames are unACKed; SPEC §9.1.4).
-    fn program_window(&mut self, index: u32) -> bool {
-        let addr = APP_BASE + index * FLASH_BLOCK_SIZE;
+    /// Program + read-back-verify the engine's tail-padded window at
+    /// `APP_BASE + offset` (R22; block 0 starts after its vector unit). One
+    /// IRQ-masked RAM-resident critical section — safe because the windowed
+    /// protocol guarantees no frame arrives mid-program (mid-window frames
+    /// are unACKed; SPEC §9.1.4).
+    fn program_window(&mut self, offset: u32) -> bool {
+        let addr = APP_BASE + offset;
         let Ok(mut flash) = self.flash.try_lock() else {
             error!("can_update: flash busy during program (unreachable on one executor)");
             return false;
@@ -310,24 +380,24 @@ impl Session {
         match flash.program_verified(addr, self.engine.window()) {
             Ok(()) => true,
             Err(err) => {
-                error!("can_update: program block {=u32} failed ({})", index, err);
+                error!("can_update: program at {=u32:#x} failed ({})", addr, err);
                 false
             }
         }
     }
 
-    /// Commit point (SPEC §4.6, R15): build and program the 16-byte
-    /// metadata record at `METADATA_ADDR` (erased earlier by EraseAll).
-    fn write_metadata(&mut self, image_size: u32, image_crc: u32) -> bool {
-        let record = MetadataRecord::for_image(image_size, image_crc).to_bytes();
+    /// Commit point (SPEC §4.6, R15): [`commit_image`] with the vector unit
+    /// the engine held back. The engine lives in this task's static future,
+    /// so the unit is in SRAM.
+    fn commit(&mut self, image_size: u32, image_crc: u32) -> bool {
         let Ok(mut flash) = self.flash.try_lock() else {
-            error!("can_update: flash busy during metadata write (unreachable)");
+            error!("can_update: flash busy during commit (unreachable)");
             return false;
         };
-        match flash.program_verified(METADATA_ADDR, &record) {
+        match commit_image(&mut flash, self.engine.vector_unit(), image_size, image_crc) {
             Ok(()) => true,
             Err(err) => {
-                error!("can_update: metadata write failed ({})", err);
+                error!("can_update: commit failed ({})", err);
                 false
             }
         }
@@ -362,14 +432,18 @@ impl Session {
     }
 }
 
-/// Stream CRC-32 over code flash `[APP_BASE, APP_BASE + len)` (VERIFY,
-/// SPEC §4.6), yielding between [`CRC_CHUNK`]-byte chunks so the LED blink
-/// stays live through the ~0.3 s a full-slot hash takes.
-async fn compute_app_crc(len: u32) -> u32 {
+/// Stream the CRC-32 of the image as it will read once committed (VERIFY,
+/// SPEC §4.6; the C++ `image_check_staged`): the vector unit still held in
+/// RAM, then code flash `[APP_BASE + 8, APP_BASE + len)`. Yields between
+/// [`CRC_CHUNK`]-byte chunks so the LED blink stays live through the ~0.3 s
+/// a full-slot hash takes.
+async fn compute_image_crc(vector_unit: [u8; VECTOR_UNIT_LEN], len: u32) -> u32 {
     let reader = CodeFlashReader;
     let mut crc = Crc32::new();
+    crc.update(&vector_unit);
     let mut buf = [0u8; CRC_CHUNK];
-    let mut offset = 0u32;
+    // Lossless: VECTOR_UNIT_LEN is 8.
+    let mut offset = VECTOR_UNIT_LEN as u32;
     while offset < len {
         // Lossless: take ≤ CRC_CHUNK (256).
         let take = (len - offset).min(CRC_CHUNK as u32);
@@ -377,7 +451,7 @@ async fn compute_app_crc(len: u32) -> u32 {
         if reader.read(APP_BASE + offset, chunk).is_err() {
             // Unreachable: the engine bounds len ≤ APP_SLOT_SIZE, keeping
             // the range inside code flash. Fail closed anyway: the partial
-            // CRC cannot match, so VERIFY NAKs ERR_CRC (metadata untouched).
+            // CRC cannot match, so VERIFY NAKs ERR_CRC (nothing committed).
             error!("can_update: flash read failed during VERIFY CRC");
             break;
         }

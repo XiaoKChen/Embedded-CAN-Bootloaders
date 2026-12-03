@@ -78,9 +78,6 @@ pub const PENDING_MARKER: [u8; PENDING_MARKER_LEN] = {
     ]
 };
 
-/// Erased code-flash byte.
-const ERASED: u8 = 0xFF;
-
 /// Thumb bit of a Cortex-M vector-table entry address.
 const THUMB_BIT: u32 = 1;
 
@@ -320,7 +317,9 @@ pub fn stock_sp_word_plausible<R: ImageRead>(flash: &R) -> Result<bool, ReadErro
 fn pending_marker_present<R: ImageRead>(flash: &R) -> Result<bool, ReadError> {
     let mut marker = [0u8; PENDING_MARKER_LEN];
     flash.read(PENDING_MARKER_ADDR, &mut marker)?;
-    Ok(marker == PENDING_MARKER)
+    // Compared as one integer: an array comparison would pull `memcmp` into
+    // the 16 KB bootloader.
+    Ok(u64::from_le_bytes(marker) == u64::from_le_bytes(PENDING_MARKER))
 }
 
 /// Boot-decision app check (SPEC §2 step 4, R10 + R11; the C++
@@ -373,7 +372,7 @@ pub enum UpdateStart {
 pub fn update_start_plan<R: ImageRead>(flash: &R) -> Result<UpdateStart, ReadError> {
     let mut record = [0u8; METADATA_LEN];
     flash.read(METADATA_ADDR, &mut record)?;
-    if pending_marker_present(flash)? && record == [ERASED; METADATA_LEN] {
+    if pending_marker_present(flash)? && u128::from_le_bytes(record) == u128::MAX {
         return Ok(UpdateStart::MarkerInPlace);
     }
     Ok(if app_bootable(flash)? {
@@ -383,7 +382,9 @@ pub fn update_start_plan<R: ImageRead>(flash: &R) -> Result<UpdateStart, ReadErr
     })
 }
 /// Explicit little-endian u32 load — no aliased/misaligned pointer loads
-/// (SPEC §3.3).
+/// (SPEC §3.3). Always inlined: every caller passes a fixed-size array and a
+/// constant offset, so the bounds checks fold away with their panic paths.
+#[inline(always)]
 fn read_u32_le(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes([
         bytes[offset],
@@ -397,6 +398,9 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> u32 {
 mod tests {
     use super::*;
     use crate::memory_map::CODE_FLASH_SIZE;
+
+    /// Erased code-flash byte.
+    const ERASED: u8 = 0xFF;
 
     /// Full 256 KB fake code flash backed by a `Vec`.
     struct FakeFlash {

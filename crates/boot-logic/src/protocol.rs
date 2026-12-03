@@ -14,7 +14,7 @@
 //!              ignored, and a frame arriving mid-effect is NAKed `ERR_STATE` rather than
 //!              corrupting the in-flight operation.
 //! Errors:      reported on the wire as NAK codes (`ERR_*`), never as `Result`.
-//! Depends on:  `dfu_config` (name field width).
+//! Depends on:  `dfu_config` (name field width), `image_meta` (image size bounds).
 //! See also:    `image_meta.rs`, `crc32.rs`.
 //!
 //! # Effect / completion contract
@@ -46,6 +46,7 @@
 //! commit decision (metadata write only on match, SPEC §4.6) is host-tested.
 
 use crate::dfu_config::NAME_LEN;
+use crate::image_meta::MIN_IMAGE_SIZE;
 
 /// Reply-frame marker, byte 0 of every ACK/NAK/INFO frame (SPEC §4.3).
 pub const REPLY_MARKER: u8 = 0x79;
@@ -75,7 +76,7 @@ pub const ERR_SEQ: u8 = 0x01;
 pub const ERR_FLASH: u8 = 0x02;
 /// VERIFY CRC mismatch — metadata NOT written, fail closed.
 pub const ERR_CRC: u8 = 0x03;
-/// SIZE zero or above the app-slot capacity.
+/// SIZE below the two vector words (8 B) or above the app-slot capacity.
 pub const ERR_SIZE: u8 = 0x04;
 /// Out-of-order/unknown command, bad HELLO version, or DLC ≠ 8.
 pub const ERR_STATE: u8 = 0x05;
@@ -356,7 +357,8 @@ impl Engine {
 
     fn on_size(&mut self, frame: &[u8; 8]) -> Output {
         let size = le_u32(frame, 2);
-        if size == 0 || size > APP_SLOT_SIZE {
+        // Below the two vector words no image can validate (C++ `IMAGE_MIN_SIZE`).
+        if !(MIN_IMAGE_SIZE..=APP_SLOT_SIZE).contains(&size) {
             return Output::reply(nak(CMD_SIZE, ERR_SIZE, 0));
         }
         self.image_size = size;
@@ -851,6 +853,21 @@ mod tests {
         assert_eq!(e.phase(), Phase::Greeted);
     }
 
+    /// The C++ engine rejects every size below `IMAGE_MIN_SIZE` (8), not only 0.
+    #[test]
+    fn size_below_vector_words_rejected() {
+        let mut e = engine();
+        hello(&mut e);
+        for size in [1u32, 7] {
+            let out = e.handle_frame(CMD_ID, &size_frame(size));
+            assert_eq!(out.reply, Some(nak_bytes(CMD_SIZE, ERR_SIZE, 0)));
+            assert_eq!(e.phase(), Phase::Greeted);
+        }
+        let out = e.handle_frame(CMD_ID, &size_frame(8));
+        assert_eq!(out.reply, Some(ack_bytes(CMD_SIZE, 0)));
+        assert_eq!(e.phase(), Phase::Sized);
+    }
+
     #[test]
     fn size_at_slot_capacity_accepted() {
         let mut e = engine();
@@ -969,15 +986,19 @@ mod tests {
     }
 
     #[test]
-    fn tiny_image_single_frame_pads_to_8_bytes() {
-        let img = make_image(4);
+    fn short_image_pads_to_write_unit() {
+        let img = make_image(10);
         let mut e = engine();
-        enter_transfer(&mut e, 4);
-        let out = e.handle_frame(CMD_ID, &data_frame(0, &img));
+        enter_transfer(&mut e, 10);
+        assert_eq!(
+            e.handle_frame(CMD_ID, &data_frame(0, &img[..6])),
+            Output::none()
+        );
+        let out = e.handle_frame(CMD_ID, &data_frame(1, &img[6..]));
         assert_eq!(out.effect, Some(Effect::ProgramBlock { index: 0 }));
-        assert_eq!(e.window().len(), 8);
-        assert_eq!(&e.window()[..4], &img[..]);
-        assert_eq!(&e.window()[4..], &[0xFF; 4]);
+        assert_eq!(e.window().len(), 16);
+        assert_eq!(&e.window()[..10], &img[..]);
+        assert_eq!(&e.window()[10..], &[0xFF; 6]);
         e.handle(Event::ProgramDone(true));
         assert_eq!(e.phase(), Phase::Transferred);
     }

@@ -6,6 +6,8 @@ upload workflow. This branch (`version/embassy/ra4m1`) is a from-scratch rewrite
 Rust on the [Embassy](https://github.com/embassy-rs/embassy) async framework, running directly
 against the `ra4m1` PAC (no Embassy HAL exists for RA yet). The original C bootloader (TinyUSB +
 FSP) lives on `version/c-cpp/ra4m1` and is preserved as both prior art and the recovery/reference image.
+The two bootloaders share one memory map and one application contract, so **one application image
+runs under either bootloader** (see [Memory map](#memory-map)).
 
 Full design record: [`docs/plan.md`](docs/plan.md) (locked decisions, workspace layout, milestone
 plan) and [`docs/research/`](docs/research/) (behavior spec + ecosystem findings the plan is
@@ -21,6 +23,14 @@ built on).
 | **M2.5** — Renode emulation validation | **Done** — 12 cases, 4 suites green | [`b994c7e`](../../commit/b994c7e) |
 | **M3** — LGPL-free application HAL | **Done** | [`57fdd8a`](../../commit/57fdd8a) |
 
+**Current state (issue #51).** The bootloader fits the C++ bootloader's 16 KB region and uses its
+memory map: bootloader at `0x0000`–`0x3FFF`, application slot at `0x4000`, metadata record in the
+last flash block. The image-validity check, the state the application is entered in, and the
+enter-bootloader handoff match the C++ bootloader, so an application image built for one runs under
+the other. The lean `bootloader.bin` is TBD-SIZE B of the 16,384 B size gate. The milestone notes
+below are dated records of how the work got here; the sizes they quote were measured against the
+earlier 32 KB / `0x8000` map.
+
 **M0** stood up the Cargo workspace, retired the hardware-bring-up risks as spikes (clocks, OFS
 option bytes, VBTBKR handoff, executor + a custom GPT320 `embassy-time` driver — see
 [`docs/bench/m0-spikes.md`](docs/bench/m0-spikes.md)), and landed the pure `boot-logic` crate
@@ -30,8 +40,8 @@ host tests.
 **M1** brought the CAN bootloader to feature parity with the C original, USB excepted: a
 raw-MMIO flash-LP driver (RAM-resident program/erase, data-flash read gate), a polled-FIFO CAN0
 driver, the boot decision + app-jump sequence, the `can_update` protocol task, the parked-mode LED
-fade, a demo app linked at the new app-slot base (`0x8000`), and a hardened CI (fmt, clippy, host
-tests, size gate, OFS byte-check, release artifacts).
+fade, a demo app linked at the app-slot base (`0x8000` at the time, `0x4000` since issue #51), and
+a hardened CI (fmt, clippy, host tests, size gate, OFS byte-check, release artifacts).
 
 Software gates are all green, and M1 passed its first hardware smoke test (2026-07-17):
 flashed via an ESP-Prog-2 probe running custom `esp-usb-bridge` firmware (CMSIS-DAP over SWD) —
@@ -40,8 +50,9 @@ flashed via an ESP-Prog-2 probe running custom `esp-usb-bridge` firmware (CMSIS-
 with no valid app present, the GPT ch3 PWM LED fade runs, the USB-transceiver rail powers up, the
 data-flash read gate passes, the DFU config block reads clean from data flash (provisioned CAN
 IDs honored), and CAN0 serves at 250 kbit/s with a 500 µs RX poll ticker draining the FIFO.
-`bootloader.bin` is 16,964 B of the 32,768 B size-gate budget, and the OFS0/OFS1/Security-MPU
-option bytes are byte-identical to the stock dump. All 88 host tests pass.
+`bootloader.bin` was 16,964 B at that point (CAN only, against the 32,768 B gate of the time), and
+the OFS0/OFS1/Security-MPU option bytes are byte-identical to the stock dump. All 88 host tests
+passed.
 
 Remaining M1 exit criteria — full end-to-end `can_flash.py` flashing over CAN, double-tap
 re-entry, and a power-loss spot check — need a CAN host adapter on the bench and are tracked in
@@ -54,9 +65,9 @@ implements the RA4M1 USBFS `embassy-usb-driver` from scratch (no prior art — e
 strings sourced from the provisioned config block); U2.3 ([`1b87646`](../../commit/1b87646))
 combines `usb_dfu` + `can_update` + the LED-fade task in parked mode, sharing the flash driver
 behind a `Mutex<NoopRawMutex>` (one erase/program block per acquire, never held across an await,
-so USB and CAN both stay live between blocks). `bootloader.bin` is 31,564 B of the 32,768 B size
-gate (1,204 B headroom) with the full USB stack linked; all 88 host tests, fmt, clippy, and the
-OFS byte-check stay green.
+so USB and CAN both stay live between blocks). `bootloader.bin` was 31,564 B with the full USB
+stack linked (against the 32,768 B gate of the time); all 88 host tests, fmt, clippy, and the OFS
+byte-check stayed green.
 
 M2 passed its first hardware bring-up (2026-07-17, IDU Articulation board via ESP-Prog-2 SWD +
 defmt-RTT): the device enumerates on a real RA4M1 as a DFU device (`2341:0369`, Status OK) with
@@ -75,7 +86,7 @@ criteria above.)
 [`docs/plan-m3-hal.md`](docs/plan-m3-hal.md)) — for *applications* on this chip, not the
 bootloader, replacing the LGPL-3.0 community `ra4-hal`/`ra4m1-ctpac`. It layers on the existing
 `ra4m1-embassy` clocks/PFS/time-driver base, and the bootloader **never** depends on it (verified —
-its 32 KB gate is untouched). A spike ([`docs/research/ra4m1-pac-coverage.md`](docs/research/ra4m1-pac-coverage.md))
+its size gate is untouched). A spike ([`docs/research/ra4m1-pac-coverage.md`](docs/research/ra4m1-pac-coverage.md))
 confirmed every peripheral is fully typed in the `ra4m1` PAC, so all drivers are PAC-based (no raw
 MMIO). Implemented: GPIO, a clock-query API for every domain, GPT timers/PWM (ch1–7; ch0 stays the
 time driver), UART/SCI, SPI, I2C (RIIC), ADC14, and DAC12 — each exposing `embedded-hal` 1.0
@@ -110,19 +121,53 @@ untouched and can rebase onto the shared module later.
 
 ## Memory map
 
-Locked in `docs/plan.md` §1 (supersedes the C-era 16 KB/238 KB split) and enforced by
-`boot-logic::memory_map`'s const-asserts:
+The map is the C++ bootloader's (`src/boot/memory_map.h` on `version/c-cpp/ra4m1`), adopted in
+issue #51 and enforced by `boot-logic::memory_map`'s const-asserts. It replaces the 32 KB /
+`0x8000` map of `docs/plan.md` §1.
 
 | Region | Address range | Size | 2 KB blocks |
 |---|---|---|---|
-| Bootloader | `0x0000_0000`–`0x0000_7FFF` | 32 KB (`BOOT_SIZE`) | 16 |
-| Application slot | `0x0000_8000`–`0x0003_F7FF` | 227,328 B (`APP_SLOT_SIZE`) | 111 |
+| Bootloader | `0x0000_0000`–`0x0000_3FFF` | 16 KB (`BOOT_SIZE`) | 8 |
+| Application slot | `0x0000_4000`–`0x0003_F7FF` | 243,712 B (`APP_SLOT_SIZE`) | 119 |
 | Image metadata block | `0x0003_F800`–`0x0003_FFFF` | 2 KB (`METADATA_ADDR`) | 1 |
 
 OFS0/OFS1 option bytes and the Security-MPU words sit at flash `0x400`–`0x43F` inside the
-bootloader region, byte-identical to stock. Every application (the demo app included) now links
-at `0x8000`, not the stock `0x4000` — an accepted, flagged consequence of the region growing to
-fit the Embassy executor + defmt (`docs/plan.md` §1, item 2).
+bootloader region, byte-identical to stock. Every application (the demo app included) links at
+`0x4000`, which is also the stock Arduino UNO R4 Minima sketch offset.
+
+### One application image for both bootloaders
+
+An application built for the C++ bootloader runs unchanged under this one, and the reverse. Both
+bootloaders keep the same contract:
+
+- **Link address.** The vector table sits at `0x4000`; the image is at most 243,712 B.
+- **Validity.** A 16-byte little-endian record at `0x0003_F800`: magic `0xB007D00D`, `image_size`,
+  `image_crc32`, and `header_crc32` over the first 12 bytes. `image_size` is in [8, 243,712]; the
+  initial SP is 8-byte aligned and inside `(0x2000_0000, 0x2000_8000]`; the reset vector has the
+  Thumb bit set and points inside the image, past the two vector words; the CRC-32 covers
+  `[0x4000, 0x4000 + image_size)`. With no valid record (wrong magic or header CRC) an image whose
+  SP word reads `0x20xx_xxxx` still boots, which is how an SWD-flashed image without a record
+  starts; a record that fails any later check parks the board in the bootloader.
+- **State at entry.** Interrupts disabled (PRIMASK set), every NVIC line masked and unpended,
+  SysTick stopped, VTOR at `0x4000`, MSP loaded from the image's first word. The application
+  enables interrupts itself: `demo-app` and the `ra4m1-hal` examples do it as the first statement
+  of `main`.
+- **Entering the bootloader from the application.** Write `0xB007CAFE` to `VBTBKR[4..8]` under
+  the PRCR unlock, then system-reset. `VBTBKR[0..4]` stays reserved for the double-tap magic
+  `0x07738135`.
+
+Known remaining differences from the C++ bootloader:
+
+- **No update-in-progress marker.** The C++ bootloader writes a marker at offset `0x10` of the
+  metadata block before it erases the app slot, and parks while the marker is set and no record is
+  valid. This bootloader neither writes nor reads it. A metadata block written by the C++
+  bootloader (record plus marker) reads as valid here.
+- **No deferred vector unit.** The C++ bootloader holds the image's first 8 bytes (SP and reset
+  vector) in RAM and programs them only at commit, so a half-written image fails the SP-word
+  fallback. This bootloader programs them with the first block: an update interrupted after that
+  block leaves no record but a plausible SP word, and the fallback boots the partial image.
+- **No CAN idle timeout.** The C++ bootloader resets out of CAN update mode after 20 s without an
+  accepted protocol frame. This bootloader stays in CAN update mode until GO or a reset.
 
 ## Repo layout
 
@@ -139,7 +184,7 @@ crates/
                      examples/ per peripheral; bootloader never depends on it
 bootloader/          the bootloader binary crate: boot decision, drivers (flash-LP,
                      CAN0, USB rail, USBFS), tasks (can_update, usb_dfu, led)
-demo-app/            Embassy app linked at 0x8000: USB-CDC serial (virtual COM port) +
+demo-app/            Embassy app linked at 0x4000: USB-CDC serial (virtual COM port) +
                      RTT heartbeat, used to exercise the DFU/CAN update path
 renode/              Renode emulation harness (M2.5, done): custom C# peripheral
                      models + 4 Robot suites (smoke/analog/serial/bootloader),
@@ -177,7 +222,8 @@ cargo build --release --workspace --exclude boot-logic --exclude bootloader
 # .cargo/config.toml for why the explicit --target is required)
 cargo test -p boot-logic --target "$(rustc -vV | sed -n 's/host: //p')"
 
-# Build, flash, and stream defmt-RTT logs in one command (probe-rs runner, chip R7FA4M1AB)
+# Build, flash, and stream defmt-RTT logs in one command (probe-rs runner, chip R7FA4M1AB).
+# Debug flavor: bring-up only, it does not fit the 16 KB region (see the flavors below).
 cargo run --release -p bootloader --features defmt
 ```
 
@@ -189,16 +235,19 @@ option bytes.
 
 ### Build flavors: lean (default) vs debug (`defmt`)
 
-`defmt` is an optional bootloader feature, **off by default**. Both flavors have the same
-functionality (CAN flashing, USB-DFU, CRC/metadata validation, the full boot decision). Only the
-diagnostic logging differs:
+`defmt` is an optional bootloader feature, **off by default**. The two flavors run the same code
+paths (CAN flashing, USB-DFU, CRC/metadata validation, the full boot decision); the debug flavor
+adds diagnostic logging and no longer fits the bootloader region:
 
 | Flavor | Command | `bootloader.bin` | Logging | Panic |
 |--------|---------|------------------|---------|-------|
-| **Lean** (shipped) | `cargo build --release -p bootloader` | **21,344 B** | none: defmt is absent from the graph | reset (`SCB::sys_reset`) |
-| **Debug** | `cargo build --release -p bootloader --features defmt` | ≈ 31,604 B | `defmt` over RTT | `panic-probe` (log, then reset) |
+| **Lean** (shipped) | `cargo build --release -p bootloader` | **TBD-SIZE B** | none: defmt is absent from the graph | reset (`SCB::sys_reset`) |
+| **Debug** (bring-up only) | `cargo build --release -p bootloader --features defmt` | larger than 16 KB | `defmt` over RTT | `panic-probe` (log, then reset) |
 
-The lean build leaves about 11 KiB of headroom under the 32 KiB (`0x8000`) size gate. The
+Only the lean build fits the 16,384 B (`0x4000`) bootloader region, and only it is size-gated (CI
+and `scripts/build-out.*`). The debug image reaches past `0x4000` into the application slot: use it
+to bring the bootloader up on a board with no application, never to flash one (an erase of the app
+slot would blank the debug image's own code) and never as a release image. The
 `-Tdefmt.x` link argument is emitted from each binary's `build.rs`, not `.cargo/config.toml`,
 because `defmt.x` only exists when the `defmt` crate is in the graph. The bootloader emits it
 only under its `defmt` feature, and `demo-app` (always defmt) emits it unconditionally.
@@ -222,7 +271,9 @@ its Python. The custom C# models compile at runtime — no Renode rebuild.
 ```sh
 # 1. Build the ELFs the suites boot
 cargo build --release --target thumbv7em-none-eabihf -p ra4m1-hal --examples
-cargo build --release --target thumbv7em-none-eabihf -p bootloader --features defmt  # suites read RTT
+cargo build --release --target thumbv7em-none-eabihf -p bootloader   # lean: flash/CAN/VBTBKR cases
+cargo build --release --target thumbv7em-none-eabihf -p bootloader --features defmt \
+  --target-dir target/defmt                                          # debug: the RTT log-line case
 
 # 2. Automated pass/fail (all four Robot suites)
 <renode-install>/renode-test renode/smoke.robot renode/analog.robot renode/serial.robot renode/bootloader.robot
@@ -248,9 +299,9 @@ only — no longer on every branch push or PR:
 - `cargo fmt --all -- --check`
 - `cargo clippy -- -D warnings` (firmware members on the target triple, `boot-logic` on the host)
 - `cargo test -p boot-logic` (host)
-- `cargo build --release` for `thumbv7em-none-eabihf`, then a hard **32,768 B** size gate on
-  `bootloader.bin` and a byte-check of the OFS0/OFS1/Security-MPU option bytes against the stock
-  dump (brick-risk region — any mismatch fails the build)
+- `cargo build --release` for `thumbv7em-none-eabihf`, then a hard **16,384 B** size gate on the
+  lean `bootloader.bin` (the job fails above it) and a byte-check of the OFS0/OFS1/Security-MPU
+  option bytes against the stock dump (brick-risk region — any mismatch fails the build)
 - a **`renode` job** (`needs: firmware-build`) that runs the four Robot suites in the pinned
   `antmicro/renode:1.16.1` container — the hardware-free integration gate (see
   [`renode/README.md`](renode/README.md))
@@ -272,6 +323,7 @@ git push origin embassy-ra4m1-v0.1.0-alpha.2
 
 - [`docs/plan.md`](docs/plan.md) — the implementation plan: locked architectural decisions,
   stack choices, workspace layout, concurrency architecture, and the milestone/unit breakdown.
+  Its 32 KB / `0x8000` memory map was superseded by issue #51.
 - [`docs/plan-m2.5-renode.md`](docs/plan-m2.5-renode.md) — plan for M2.5, hardware-free
   validation of the release ELFs in the Renode emulator.
 - [`docs/plan-m3-hal.md`](docs/plan-m3-hal.md) — plan for M3, a from-scratch MIT/Apache-2.0

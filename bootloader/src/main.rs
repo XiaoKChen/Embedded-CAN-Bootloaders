@@ -252,10 +252,18 @@ fn main() -> ! {
     // update-in-progress marker. Read failures, an interrupted update and
     // every other validation failure fail CLOSED into the parked bootloader
     // (LED blinking, CAN listening) — never a dead board.
-    match image_meta::app_bootable(&CodeFlashReader) {
-        Ok(true) => jump_to_app(board), // SPEC §2 step 5: valid → jump
-        Ok(false) => warn!("boot: no valid app — parking (fail closed)"),
-        Err(_) => warn!("boot: flash read failed during validation — parking (fail closed)"),
+    //
+    // The debug flavor never evaluates the slot: its own code lies at
+    // `APP_BASE` (`memory.x`), and must not be read as an application's
+    // vector table. It always parks.
+    if cfg!(feature = "defmt") {
+        warn!("boot: debug flavor overlaps the app slot — parking, no app is booted");
+    } else {
+        match image_meta::app_bootable(&CodeFlashReader) {
+            Ok(true) => jump_to_app(board), // SPEC §2 step 5: valid → jump
+            Ok(false) => warn!("boot: no valid app — parking (fail closed)"),
+            Err(_) => warn!("boot: flash read failed during validation — parking (fail closed)"),
+        }
     }
     run_update_mode(board, EntryMode::Parked)
 }

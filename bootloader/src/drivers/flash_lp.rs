@@ -194,9 +194,11 @@ const STATUS_EXIT_TIMEOUT: u32 = 1 << 9;
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[non_exhaustive]
 pub enum FlashError {
-    /// R3 guard: erase/program below `APP_BASE` (`0x4000`, the end of the
-    /// 16 KB bootloader region) refused — the bootloader never writes its
-    /// own region.
+    /// R3 guard: erase/program below the end of the region the bootloader
+    /// links into refused — the bootloader never writes its own code. That
+    /// end is `APP_BASE` (`0x4000`) in the shipped image, and
+    /// `__bootloader_flash_end` (`0x8000`, `memory.x`) in the `defmt` debug
+    /// flavor, which therefore cannot update the start of the app slot.
     Protected,
     /// Address/length not aligned to the required unit (8 B program,
     /// 2 KB erase).
@@ -889,16 +891,39 @@ impl FlashLp {
         })
     }
 
+    /// Lowest code-flash address erase/program may touch: the end of the
+    /// region this image links into.
+    #[cfg(not(feature = "defmt"))]
+    fn pe_floor() -> u32 {
+        // The shipped image is bounded to `APP_BASE` by the linker (`memory.x`).
+        APP_BASE
+    }
+
+    /// Lowest code-flash address erase/program may touch: the end of the
+    /// region this image links into. The debug flavor's code runs past
+    /// `APP_BASE`, so the floor is the linker's own end of FLASH rather than
+    /// a second copy of that length.
+    #[cfg(feature = "defmt")]
+    fn pe_floor() -> u32 {
+        extern "C" {
+            /// `ORIGIN(FLASH) + LENGTH(FLASH)`, defined in `memory.x`.
+            static __bootloader_flash_end: u8;
+        }
+        // Only the symbol's address is used; nothing is read through it.
+        // Lossless: a flash address on a 32-bit target.
+        core::ptr::addr_of!(__bootloader_flash_end) as u32
+    }
+
     /// R3 guard: erase/program must stay inside
-    /// `[APP_BASE, CODE_FLASH_SIZE)` — app slot + metadata block; the
-    /// metadata block is the last block, so its end is the flash end
-    /// (const-asserted in `boot_logic::memory_map`).
+    /// `[pe_floor(), CODE_FLASH_SIZE)` — app slot + metadata block in the
+    /// shipped image; the metadata block is the last block, so its end is
+    /// the flash end (const-asserted in `boot_logic::memory_map`).
     fn check_pe_range(addr: u32, len: u32) -> Result<(), FlashError> {
         debug_assert!(
             addr >= APP_BASE,
             "R3 violation: P/E below APP_BASE (bootloader region)"
         );
-        if addr < APP_BASE {
+        if addr < Self::pe_floor() {
             return Err(FlashError::Protected);
         }
         let end = addr.checked_add(len).ok_or(FlashError::OutOfBounds)?;

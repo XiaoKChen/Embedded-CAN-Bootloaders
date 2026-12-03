@@ -27,9 +27,26 @@ built on).
 memory map: bootloader at `0x0000`–`0x3FFF`, application slot at `0x4000`, metadata record in the
 last flash block. The image-validity check, the state the application is entered in, and the
 enter-bootloader handoff match the C++ bootloader, so an application image built for one runs under
-the other. The lean `bootloader.bin` is 13,388 B of the 16,384 B size gate. The milestone notes
-below are dated records of how the work got here; the sizes they quote were measured against the
-earlier 32 KB / `0x8000` map.
+the other. The lean `bootloader.bin` is 13,388 B of the 16,384 B size gate.
+
+**Not yet run on hardware.** To fit 16 KB, issue #51 replaced three things the hardware results
+below were obtained with, and none of the replacements has run on silicon:
+
+- **USB DFU** is served by a hand-written EP0-only USB device stack (`bootloader/src/drivers/usbfs.rs`,
+  `bootloader/src/tasks/usb_dfu.rs`). `embassy-usb` is no longer linked into the bootloader, and
+  the parked-mode LED is a GPIO blink instead of the GPT PWM fade.
+- **Start-up** now makes the battery-backup domain valid and switches the chip from its reset
+  low-voltage operating mode to high-speed mode before it raises the clock (`bootloader/src/board.rs`).
+- **The jump** enters the application with interrupts disabled and in the chip state listed under
+  [One application image for both bootloaders](#one-application-image-for-both-bootloaders).
+
+These paths are covered by the host tests, the CI gates and the Renode suites only; Renode has no
+USBFS model, and emulation does not stand in for silicon on the other two.
+
+The milestone notes below are dated records of how the work got here. Their hardware results
+describe the firmware of their date (the `embassy-usb` DFU stack, the LED-fade task, the
+32 KB / `0x8000` map), not the current image, and the sizes they quote were measured against that
+earlier map.
 
 **M0** stood up the Cargo workspace, retired the hardware-bring-up risks as spikes (clocks, OFS
 option bytes, VBTBKR handoff, executor + a custom GPT320 `embassy-time` driver — see
@@ -58,7 +75,8 @@ Remaining M1 exit criteria — full end-to-end `can_flash.py` flashing over CAN,
 re-entry, and a power-loss spot check — need a CAN host adapter on the bench and are tracked in
 [`docs/bench/m0-spikes.md`](docs/bench/m0-spikes.md) / `docs/plan.md` §6.
 
-**M2** built USB DFU device mode across three units: U2.1 ([`ec6f73c`](../../commit/ec6f73c))
+**M2** (as built in July 2026; issue #51 has since replaced this USB stack and the LED-fade task,
+see *Not yet run on hardware* above) built USB DFU device mode across three units: U2.1 ([`ec6f73c`](../../commit/ec6f73c))
 implements the RA4M1 USBFS `embassy-usb-driver` from scratch (no prior art — even the community
 `ra4-hal` left USB unimplemented); U2.2 ([`1beeaab`](../../commit/1beeaab)) is a hand-rolled DFU
 1.1 class on `embassy-usb` (VID `0x2341`/PID `0x0369`, `@CodeFlash`/`@DataFlash` alt settings,
@@ -80,7 +98,8 @@ the USBFS combined IRQ's SOF rate, and SOF-based suspend/resume ported from Tiny
 slot and commits the CRC/metadata record, and `dfu-util -e` (DFU_DETACH) drives the bootloader's
 `sys_reset` → validate → boot handoff — a DFU-uploaded app boots and runs. (The end-to-end CAN
 `can_flash.py` run still needs its CAN host adapter on the bench — see the M1 remaining exit
-criteria above.)
+criteria above.) Every result in this paragraph is for the `embassy-usb` build of its date. The
+EP0-only DFU stack that replaced it in issue #51 has not enumerated or flashed on hardware.
 
 **M3** delivered the from-scratch, MIT/Apache-2.0 RA4M1 application HAL (`crates/ra4m1-hal`,
 [`docs/plan-m3-hal.md`](docs/plan-m3-hal.md)) — for *applications* on this chip, not the
@@ -116,8 +135,10 @@ feature-gated `usb` module (an `embassy-usb-driver` implementation; the consumin
 enumerate a **USB virtual COM port** and stream a counter line every second. Hardware-confirmed: a
 DFU-uploaded demo app enumerates as `2341:0370` "USB Serial Device (COMx)" and prints over the port.
 The demo app carries **no boot-to-bootloader trigger pin** — manual DFU entry is the stock UNO R4
-Minima **double-tap reset** (bootloader-side, SPEC §2). The bootloader's own DFU `usbfs.rs` is
-untouched and can rebase onto the shared module later.
+Minima **double-tap reset** (bootloader-side, SPEC §2). At that date the bootloader's own DFU
+`usbfs.rs` was left untouched, to be rebased onto the shared module later. That did not happen:
+issue #51 rewrote it as the EP0-only register layer of the bootloader's own device stack, which
+does not use the shared `embassy-usb-driver` module.
 
 ## Memory map
 
@@ -252,9 +273,11 @@ slot would blank the debug image's own code) and never as a release image. The
 because `defmt.x` only exists when the `defmt` crate is in the graph. The bootloader emits it
 only under its `defmt` feature, and `demo-app` (always defmt) emits it unconditionally.
 
-The lean bootloader has been flashed on silicon (UNO R4 Minima via an ESP-Prog SWD probe and
-pyOCD). It boots a valid application, serves a USB-DFU download, and re-enters DFU on a
-double-tap reset.
+An earlier lean build (the `embassy-usb` DFU stack on the 32 KB / `0x8000` map, before issue #51)
+was flashed on silicon (UNO R4 Minima via an ESP-Prog SWD probe and pyOCD). It booted a valid
+application, served a USB-DFU download, and re-entered DFU on a double-tap reset. The current
+lean image has not been flashed on hardware: see *Not yet run on hardware* under
+[Status](#status).
 
 ## Emulation (Renode) — run the suites
 

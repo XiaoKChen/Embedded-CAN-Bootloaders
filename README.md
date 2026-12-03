@@ -158,6 +158,15 @@ OFS0/OFS1 option bytes and the Security-MPU words sit at flash `0x400`–`0x43F`
 bootloader region, byte-identical to stock. Every application (the demo app included) links at
 `0x4000`, which is also the stock Arduino UNO R4 Minima sketch offset.
 
+**Migrating a board that ran the earlier 32 KB Rust bootloader.** Erase the whole chip before
+flashing this one, or at least erase `0x4000`–`0x7FFF` and the metadata block
+(`0x3F800`–`0x3FFFF`). The earlier bootloader occupied `0x0000`–`0x7FFF`. A flashing tool that
+erases only the sectors it writes replaces the first 16 KB with the new 13 KB image and leaves
+the old bootloader's code in `0x4000`–`0x7FFF`, which is now the start of the application slot.
+With no valid metadata record, the stock SP-word fallback reads that leftover code as an
+application vector table and may jump into it. A metadata record left from the old map describes
+an image at `0x8000`, so it must go too.
+
 ### One application image for both bootloaders
 
 An application built for the C++ bootloader runs unchanged under this one, and the reverse. Both

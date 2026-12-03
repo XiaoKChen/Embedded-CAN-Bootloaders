@@ -6,13 +6,15 @@
 # boot-logic host tests structurally cannot reach.
 #
 # Covers:       the first defmt-rtt log line, VBTBKR magic surviving a CPU reset and being
-#               consumed, a CAN HELLO reply, and FACI erase -> program -> read-back.
+#               consumed, a CAN HELLO reply, FACI erase -> program -> read-back, and the
+#               handoff to an application at 0x4000 that is entered with interrupts masked.
 # Not covered:  flash P/E timing and the fetch-stall hazard, CAN bit-timing, HOCO tolerance,
 #               USB PHY/DFU, analog, and the host-side can_flash.py loop (details below).
 # Invariants:   the flash, CAN and VBTBKR cases load the lean (shipped) ELF, which fits the
 #               16 KB bootloader region; only the log-line case loads the `--features defmt`
 #               ELF. That debug image is larger than 16 KB and reaches into the app slot
-#               (0x4000 up), so an ERASE would blank its own code.
+#               (0x4000 up), so an ERASE would blank its own code. The handoff case loads
+#               the lean ELF and the `irq_smoke` example side by side for the same reason.
 # See also:     Ra4m1FlashLp.cs; Ra4m1Can0.cs; bootloader.resc; docs/plan-m2.5-renode.md §2.
 #
 # Boots the REAL bootloader release ELF (the artifact `cargo build --release -p
@@ -33,6 +35,8 @@
 #   - S5 VBTBKR round-trip / boot decn  -> "VBTBKR Magic Survives CPU Reset...".
 #   - M1 CAN HELLO/--info reply          -> "CAN Update HELLO Gets A Reply".
 #   - S3 erase -> program -> read-back    -> "FACI Erase Then Program Reads Back".
+#   - boot of an SWD-flashed app (no record) -> "Bootloader Hands Off To An App That
+#     Needs Interrupts" (issue #51: the jump leaves PRIMASK set, the app clears it).
 #
 # WHAT THIS DOES NOT COVER (stays the HIL bench's job — never a substitute):
 #   - Flash P/E timing and the fetch-stall hazard that makes flash_lp.rs's P/E
@@ -54,6 +58,7 @@
 # repo root and its path must have no spaces/parentheses):
 #   cargo build --release -p bootloader
 #   cargo build --release -p bootloader --features defmt --target-dir target/defmt
+#   cargo build --release -p ra4m1-hal --example irq_smoke
 #   <renode-install>/renode-test renode/bootloader.robot
 
 *** Settings ***
@@ -67,6 +72,10 @@ ${PLATFORM}           @${CURDIR}/ra4m1-uno-r4.repl
 # Lean (shipped) ELF, and the `--features defmt` ELF from `--target-dir target/defmt`.
 ${BOOT_ELF}           @${CURDIR}/../target/thumbv7em-none-eabihf/release/bootloader
 ${BOOT_DEFMT_ELF}     @${CURDIR}/../target/defmt/thumbv7em-none-eabihf/release/bootloader
+# The application of the handoff case: an `ra4m1-hal` example linked at APP_BASE. It needs
+# interrupts for everything it does (an IEL2 wake, then the embassy-time heartbeat) and
+# logs over defmt-rtt, which the lean bootloader does not have.
+${APP_ELF}            @${CURDIR}/../target/thumbv7em-none-eabihf/release/examples/irq_smoke
 
 # Backup-register (VBTBKR) boot-mode handoff words (bootloader/src/main.rs,
 # crates/ra4m1-embassy/src/vbtbkr.rs; VBTBKR array base 0x4001E500).
@@ -88,13 +97,25 @@ ${PROTO_VERSION}      0x01
 ${APP_BASE}           0x4000
 ${APP_BASE_WORD_1}    0x4004
 
+# Metadata block (boot_logic::memory_map::METADATA_ADDR), one 2 KB erase block of
+# 32-bit words. Renode's flash memory starts as zeros, not as erased flash.
+${METADATA_ADDR}      0x3F800
+${METADATA_BYTES}     2048
+
+# Test-only scratch word at an address the chip does not decode, where the handoff
+# case's CPU hook records PRIMASK, tagged so that "hook never ran" (0) reads differently.
+${PROBE_ADDR}         0xF0000000
+${PROBE_TAG}          0xB0070000
+
 *** Keywords ***
 Build Bootloader Machine
     # Mirror renode/bootloader.resc: compile the models, load the base platform,
     # then a fragment binding FACI-LP, CAN0 and the VBTBKR backup memory, load the
     # real ELF (the lean one unless a case asks for the debug flavor), and wire
-    # CAN0 to a CANHub.
-    [Arguments]                     ${elf}=${BOOT_ELF}
+    # CAN0 to a CANHub. An application ELF goes in first: Renode starts the CPU
+    # from the ELF whose symbols were loaded last, which must be the bootloader's.
+    # Returns the address of the application's RTT WrOff word (none without one).
+    [Arguments]                     ${elf}=${BOOT_ELF}    ${app_elf}=${NONE}
     Execute Command                 include ${GPT_MODEL}
     Execute Command                 include ${FACI_MODEL}
     Execute Command                 include ${CAN_MODEL}
@@ -103,14 +124,28 @@ Build Bootloader Machine
     Execute Command                 machine LoadPlatformDescriptionFromString "faci: MTD.Ra4m1FlashLp @ sysbus 0x407EC000"
     Execute Command                 machine LoadPlatformDescriptionFromString "can0: CAN.Ra4m1Can0 @ sysbus 0x40050000"
     Execute Command                 machine LoadPlatformDescriptionFromString "vbtbkr_backup: Memory.ArrayMemory @ sysbus 0x4001E500 { size: 0x200 }"
+    ${app_rtt_wroff}=               Set Variable    ${NONE}
+    IF    $app_elf is not None
+        Execute Command             sysbus LoadELF ${app_elf}
+        # Resolved now: the bootloader ELF, loaded next, replaces the symbol table.
+        ${app_rtt_wroff}=           RTT WrOff Address
+    END
     Execute Command                 sysbus LoadELF ${elf}
     Execute Command                 emulation CreateCANHub "canHub"
     Execute Command                 connector Connect sysbus.can0 canHub
+    [Return]                        ${app_rtt_wroff}
 
 Enter Can Only Update Mode
     # SPEC §2 step 2: the app-requested CAN magic in VBTBKR[4] makes the boot
     # decision enter CAN-only update mode (only can_update spawns — no USB/LED).
     Execute Command                 sysbus WriteDoubleWord ${VBTBKR_CAN_UPDATE} ${CAN_UPDATE_MAGIC}
+
+Blank The Metadata Block
+    # Erased flash: no image record, and nothing else a bootloader may keep in the block.
+    FOR    ${offset}    IN RANGE    0    ${METADATA_BYTES}    4
+        ${addr}=                    Evaluate    hex(${METADATA_ADDR} + ${offset})
+        Execute Command             sysbus WriteDoubleWord ${addr} 0xFFFFFFFF
+    END
 
 Read Dword
     [Arguments]                     ${addr}
@@ -137,11 +172,16 @@ Inject And Settle
     Inject Frame                    ${id}  ${b0}  ${b1}  ${b2}  ${b3}  ${b4}  ${b5}  ${b6}  ${b7}
     Execute Command                 emulation RunFor "${settle}"
 
-Read RTT WrOff
-    # defmt-rtt up-channel 0 bytes-written: _SEGGER_RTT control block + 0x24.
+RTT WrOff Address
+    # defmt-rtt up-channel 0 bytes-written: _SEGGER_RTT control block + 0x24, of
+    # the ELF whose symbols are loaded.
     ${sym}=                         Execute Command    sysbus GetSymbolAddress "_SEGGER_RTT"
     ${base}=                        Convert To Integer    ${sym.strip()}    16
     ${addr}=                        Evaluate    hex(${base} + 0x24)
+    [Return]                        ${addr}
+
+Read RTT WrOff
+    ${addr}=                        RTT WrOff Address
     ${val}=                         Read Dword    ${addr}
     [Return]                        ${val}
 
@@ -224,3 +264,34 @@ FACI Erase Then Program Reads Back
     ...                             programmed low word read back wrong through the FACI model
     Should Be Equal As Integers     ${hi}    0x88776655
     ...                             programmed high word read back wrong through the FACI model
+
+Bootloader Hands Off To An App That Needs Interrupts
+    [Documentation]                 The handoff of issue #51: with an application at
+    ...                             0x4000 and a blank metadata block, the lean bootloader
+    ...                             takes the SP-word fallback and jumps with interrupts
+    ...                             masked (PRIMASK set), as the C++ `boot5` does. The
+    ...                             application enables them itself and then depends on
+    ...                             them: its defmt-rtt heartbeat only advances while the
+    ...                             time driver's interrupt is delivered.
+    ${rtt_wroff}=                   Build Bootloader Machine    app_elf=${APP_ELF}
+    Blank The Metadata Block
+    # Record PRIMASK at the first instruction of the application's reset handler. It
+    # is 0 out of reset, so a 1 also proves the bootloader ran first and made the jump.
+    ${reset_vector}=                Read Dword    ${APP_BASE_WORD_1}
+    ${entry}=                       Evaluate    hex(${reset_vector} & ~1)
+    Execute Command                 machine LoadPlatformDescriptionFromString "handoff_probe: Memory.ArrayMemory @ sysbus ${PROBE_ADDR} { size: 0x4 }"
+    Execute Command                 sysbus.cpu AddHook ${entry} "machine.SystemBus.WriteDoubleWord(${PROBE_ADDR}, ${PROBE_TAG} | int(cpu.PRIMASK.RawValue))"
+    Execute Command                 emulation RunFor "2.5"
+    ${probe}=                       Read Dword    ${PROBE_ADDR}
+    Should Be Equal As Integers     ${probe}    ${${PROBE_TAG} + 1}
+    ...                             the application was not entered with PRIMASK set (probe ${probe}; 0 = never entered)
+    ${vtor}=                        Read Model Uint    sysbus.cpu VectorTableOffset
+    Should Be Equal As Integers     ${vtor}    ${APP_BASE}
+    ...                             VTOR does not point at the application's vector table
+    ${w1}=                          Read Dword    ${rtt_wroff}
+    Should Be True                  ${w1} > 0
+    ...                             the application logged nothing after the jump
+    Execute Command                 emulation RunFor "2.0"
+    ${w2}=                          Read Dword    ${rtt_wroff}
+    Should Be True                  ${w2} > ${w1}
+    ...                             the application's heartbeat stalled: interrupts are not delivered (${w1} -> ${w2})

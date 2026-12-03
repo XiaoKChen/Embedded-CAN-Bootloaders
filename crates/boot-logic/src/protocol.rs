@@ -334,14 +334,8 @@ impl Engine {
         // Session restart from ANY phase, including mid-window and while an
         // effect is outstanding (SPEC §4.2); a stale completion arriving
         // afterwards no longer matches `pending` and is ignored.
+        self.reset_session();
         self.phase = Phase::Greeted;
-        self.pending = None;
-        self.image_size = 0;
-        self.expected_crc = 0;
-        self.committed = 0;
-        self.window_fill = 0;
-        self.expected_seq = 0;
-        self.window_start_seq = 0;
         let slot = APP_SLOT_SIZE.to_le_bytes();
         Output::reply([
             REPLY_MARKER,
@@ -418,10 +412,11 @@ impl Engine {
         }
         self.pending = None;
         if !ok {
-            // Window discarded, phase stays Transfer; host resends the
-            // window from window_start_seq (SPEC §4.4).
-            self.discard_window();
-            return Output::reply(nak(CMD_DATA, ERR_FLASH, self.window_start_seq));
+            // A failed program may have written part of the block, which
+            // cannot be programmed again without an erase: drop the session
+            // so the host restarts from HELLO and ERASE (C++ `handle_data`).
+            self.reset_session();
+            return Output::reply(nak(CMD_DATA, ERR_FLASH, 0));
         }
         // window_target() is still this window's size: committed moves after.
         let programmed = self.window_target();
@@ -477,6 +472,18 @@ impl Engine {
     fn discard_window(&mut self) {
         self.window_fill = 0;
         self.expected_seq = self.window_start_seq;
+    }
+
+    /// Back to [`Phase::Idle`] with nothing outstanding; flash is untouched.
+    fn reset_session(&mut self) {
+        self.phase = Phase::Idle;
+        self.pending = None;
+        self.image_size = 0;
+        self.expected_crc = 0;
+        self.committed = 0;
+        self.window_fill = 0;
+        self.expected_seq = 0;
+        self.window_start_seq = 0;
     }
 }
 
@@ -1052,22 +1059,24 @@ mod tests {
     }
 
     #[test]
-    fn flash_error_discards_window_stays_in_transfer_and_resend_succeeds() {
-        let img = make_image(64);
+    fn program_failure_drops_the_session() {
+        // Second window, so a NAK arg of 0 is not the window-start seq (86).
+        let img = make_image(2 * BLOCK_SIZE as usize);
         let mut e = engine();
-        enter_transfer(&mut e, 64);
-        let out = send_window(&mut e, &img, 0, 0);
-        assert_eq!(out.effect, Some(Effect::ProgramBlock { index: 0 }));
+        enter_transfer(&mut e, img.len() as u32);
+        transfer_first_block(&mut e, &img);
+        let out = send_window(&mut e, &img, 2048, 86);
+        assert_eq!(out.effect, Some(Effect::ProgramBlock { index: 1 }));
         let out = e.handle(Event::ProgramDone(false));
         assert_eq!(out.reply, Some(nak_bytes(CMD_DATA, ERR_FLASH, 0)));
-        assert_eq!(e.phase(), Phase::Transfer);
-        // Host resends the whole window from seq 0.
-        let out = send_window(&mut e, &img, 0, 0);
-        assert_eq!(out.effect, Some(Effect::ProgramBlock { index: 0 }));
-        assert_eq!(&e.window()[..64], &img[..]);
-        let ack = e.handle(Event::ProgramDone(true));
-        assert_eq!(ack.reply, Some(ack_bytes(CMD_DATA, 10))); // 11 frames, seqs 0..=10
-        assert_eq!(e.phase(), Phase::Transferred);
+        assert_eq!(out.effect, None);
+        assert_eq!(e.phase(), Phase::Idle);
+        // The slot is no longer known to be erased: nothing but HELLO is
+        // accepted, and the session restarts from there.
+        let out = e.handle_frame(CMD_ID, &erase_frame());
+        assert_eq!(out.reply, Some(nak_bytes(CMD_ERASE, ERR_STATE, 0)));
+        assert_eq!(hello(&mut e).reply, Some(hello_ack_bytes()));
+        assert_eq!(e.phase(), Phase::Greeted);
     }
 
     // ---- seq wrap over a full 119-block image ----

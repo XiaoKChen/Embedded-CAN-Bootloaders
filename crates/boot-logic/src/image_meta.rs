@@ -4,11 +4,19 @@
 //! written **last** during an update — the commit point. Validation runs the SPEC §3.3 check
 //! order over the [`ImageRead`] seam so this crate never touches hardware.
 //!
+//! Every check matches the C/C++ bootloader's `image_validate.c` (`image_validate`,
+//! `image_check_bounds`, and the SP-word fallback of `boot_decide`), so both bootloaders accept
+//! and reject the same application images (issue #51).
+//!
 //! Owns:        the metadata record layout and the SPEC §3.3 validation order.
 //! Not here:    flash access — the bootloader implements [`ImageRead`] in `flash_read.rs` with
 //!              volatile raw-pointer copies (references to address 0 are UB, SPEC §9.1.7).
+//!              The C++ update-in-progress marker (`METADATA_ADDR + 0x10`) is neither read nor
+//!              written: an interrupted update is not told apart from a missing record.
 //! Invariants:  fail closed, first failure wins; size bounds use the C++-matching app slot
-//!              (243,712 B, issue #51).
+//!              (243,712 B, issue #51). The initial SP is 8-byte aligned and inside
+//!              `(SRAM_BASE, SRAM_END]`; the entry point lies inside the image's own bytes, past
+//!              the two vector words (`[APP_BASE + 8, APP_BASE + image_size)`).
 //! Errors:      [`ImageError`] and [`ReadError`] derive plain `Debug` only; `defmt::Format` is
 //!              attached at the firmware boundary later (deliberate deviation in the plan).
 //! Depends on:  `crc32`, `memory_map`.
@@ -34,6 +42,11 @@ pub const MAX_IMAGE_SIZE: u32 = APP_SLOT_SIZE;
 
 /// Thumb bit of a Cortex-M vector-table entry address.
 const THUMB_BIT: u32 = 1;
+
+/// Required alignment of the initial SP: AAPCS keeps the stack 8-byte aligned
+/// at every public interface, the reset handler's entry included (the C++
+/// `INITIAL_SP_ALIGN`).
+const INITIAL_SP_ALIGN: u32 = 8;
 
 /// Stock fallback check (SPEC §2 step 4, R11): high byte of the initial-SP
 /// word must be `0x20` — i.e. the SP points somewhere into the SRAM region.
@@ -72,10 +85,12 @@ pub enum ImageError {
     HeaderCrc,
     /// Step 3: `image_size` outside `[MIN_IMAGE_SIZE, MAX_IMAGE_SIZE]`.
     Size,
-    /// Step 4: initial SP word not in `(SRAM_BASE, SRAM_END]`.
+    /// Step 4: initial SP word not in `(SRAM_BASE, SRAM_END]`, or not 8-byte
+    /// aligned.
     StackPointer,
     /// Step 5: reset vector missing the Thumb bit, or its address (Thumb bit
-    /// cleared) outside `[APP_BASE, APP_BASE + APP_SLOT_SIZE)`.
+    /// cleared) outside `[APP_BASE + 8, APP_BASE + image_size)` — inside the
+    /// two vector words, or past the bytes the payload CRC covers.
     Entry,
     /// Step 6: CRC over `[APP_BASE, APP_BASE + image_size)` != `image_crc32`.
     PayloadCrc,
@@ -167,15 +182,20 @@ pub fn validate_image<R: ImageRead>(flash: &R) -> Result<MetadataRecord, ImageEr
     let mut vectors = [0u8; 8];
     flash.read(APP_BASE, &mut vectors)?;
     let initial_sp = read_u32_le(&vectors, 0);
-    if initial_sp <= SRAM_BASE || initial_sp > SRAM_END {
+    if initial_sp <= SRAM_BASE
+        || initial_sp > SRAM_END
+        || !initial_sp.is_multiple_of(INITIAL_SP_ALIGN)
+    {
         return Err(ImageError::StackPointer);
     }
     let reset_vector = read_u32_le(&vectors, 4);
     if reset_vector & THUMB_BIT == 0 {
         return Err(ImageError::Entry);
     }
+    // An entry past `image_size` would run flash the payload CRC never
+    // covered; one inside the vector words would execute data.
     let entry_addr = reset_vector & !THUMB_BIT;
-    if !(APP_BASE..APP_BASE + APP_SLOT_SIZE).contains(&entry_addr) {
+    if entry_addr < APP_BASE + MIN_IMAGE_SIZE || entry_addr - APP_BASE >= meta.image_size {
         return Err(ImageError::Entry);
     }
     // 6. Payload CRC — the expensive check runs last, streamed through a
@@ -376,14 +396,19 @@ mod tests {
         assert_eq!(validate_image(&flash), Err(ImageError::Size));
     }
 
+    /// `MIN_IMAGE_SIZE` passes the size check, but an image of only the two
+    /// vector words has no byte an entry point could name (C++
+    /// `image_check_bounds`); the smallest image that validates is 9 bytes.
     #[test]
-    fn size_seven_fails_size_and_eight_passes() {
-        let mut flash = flash_with_valid_image(8);
-        assert!(
-            validate_image(&flash).is_ok(),
-            "MIN_IMAGE_SIZE (8) must validate"
+    fn size_minimum_boundaries() {
+        let payload = valid_payload(9);
+        let mut flash = flash_with_valid_image(9);
+        assert!(validate_image(&flash).is_ok());
+        install_meta(
+            &mut flash,
+            &MetadataRecord::for_image(8, crc32(&payload[..8])),
         );
-        let payload = valid_payload(8);
+        assert_eq!(validate_image(&flash), Err(ImageError::Entry));
         install_meta(
             &mut flash,
             &MetadataRecord::for_image(7, crc32(&payload[..7])),
@@ -425,14 +450,25 @@ mod tests {
             Err(ImageError::StackPointer)
         );
         // Smallest legal SP.
-        assert!(validate_image(&flash_with_vector_words(SRAM_BASE + 4, VALID_ENTRY)).is_ok());
+        assert!(validate_image(&flash_with_vector_words(SRAM_BASE + 8, VALID_ENTRY)).is_ok());
         // SRAM_END is a legal full-descending stack top.
         assert!(validate_image(&flash_with_vector_words(SRAM_END, VALID_ENTRY)).is_ok());
-        // One word past the top: illegal.
+        // One aligned step past the top: illegal.
         assert_eq!(
-            validate_image(&flash_with_vector_words(SRAM_END + 4, VALID_ENTRY)),
+            validate_image(&flash_with_vector_words(SRAM_END + 8, VALID_ENTRY)),
             Err(ImageError::StackPointer)
         );
+    }
+
+    /// Inside SRAM but only word-aligned: the C++ rejects it (`IMAGE_ERR_SP`).
+    #[test]
+    fn sp_not_8_byte_aligned_fails() {
+        for sp in [SRAM_END - 4, SRAM_BASE + 4, SRAM_END - 1] {
+            assert_eq!(
+                validate_image(&flash_with_vector_words(sp, VALID_ENTRY)),
+                Err(ImageError::StackPointer)
+            );
+        }
     }
 
     #[test]
@@ -453,11 +489,31 @@ mod tests {
             )),
             Err(ImageError::Entry)
         );
-        // First legal address (APP_BASE itself, Thumb).
-        assert!(validate_image(&flash_with_vector_words(VALID_SP, APP_BASE | THUMB_BIT)).is_ok());
-        // Last legal address inside the slot.
-        let last_inside = (APP_BASE + APP_SLOT_SIZE - 2) | THUMB_BIT;
+        // Inside the two vector words: would execute data.
+        for inside_vectors in [APP_BASE, APP_BASE + MIN_IMAGE_SIZE - 2] {
+            assert_eq!(
+                validate_image(&flash_with_vector_words(
+                    VALID_SP,
+                    inside_vectors | THUMB_BIT
+                )),
+                Err(ImageError::Entry)
+            );
+        }
+        // First legal address: right after the vector words.
+        let first_inside = (APP_BASE + MIN_IMAGE_SIZE) | THUMB_BIT;
+        assert!(validate_image(&flash_with_vector_words(VALID_SP, first_inside)).is_ok());
+        // Last legal address inside the 1024-byte image.
+        let last_inside = (APP_BASE + 1024 - 2) | THUMB_BIT;
         assert!(validate_image(&flash_with_vector_words(VALID_SP, last_inside)).is_ok());
+        // First address past the image, still inside the slot: flash the
+        // payload CRC never covered.
+        assert_eq!(
+            validate_image(&flash_with_vector_words(
+                VALID_SP,
+                (APP_BASE + 1024) | THUMB_BIT
+            )),
+            Err(ImageError::Entry)
+        );
         // First address past the slot (the metadata block).
         assert_eq!(
             validate_image(&flash_with_vector_words(
@@ -517,6 +573,23 @@ mod tests {
         let mut flash = flash_with_vector_words(VALID_SP, 0xFFFF_FFFF); // entry out of slot
         flash.data[APP_BASE as usize + 512] ^= 0xFF; // payload CRC also broken
         assert_eq!(validate_image(&flash), Err(ImageError::Entry));
+    }
+
+    // --- Metadata block written by the C++ bootloader ----------------------
+
+    /// The C++ bootloader leaves its update-in-progress marker (`magic`,
+    /// `!magic` at block offset 0x10) beside the record it commits at offset
+    /// 0. Only the 16 record bytes are read here, so that block is valid.
+    #[test]
+    fn cpp_written_block_with_marker_validates() {
+        const CPP_PENDING_OFFSET: usize = 0x10;
+        const CPP_PENDING_MAGIC: u32 = 0xB007_F1A5;
+        let mut flash = flash_with_valid_image(1024);
+        let marker = METADATA_ADDR as usize + CPP_PENDING_OFFSET;
+        flash.data[marker..marker + 4].copy_from_slice(&CPP_PENDING_MAGIC.to_le_bytes());
+        flash.data[marker + 4..marker + 8].copy_from_slice(&(!CPP_PENDING_MAGIC).to_le_bytes());
+        assert!(validate_image(&flash).is_ok());
+        assert_eq!(app_bootable(&flash), Ok(true));
     }
 
     // --- Faulty readers propagate, never panic ----------------------------

@@ -20,7 +20,7 @@ built on).
 | **M0** — scaffolding & risk retirement | **Done** | [`6be6739`](../../commit/6be6739) |
 | **M1** — CAN bootloader at parity (minus USB) | **Done** | [`2b0976a`](../../commit/2b0976a) |
 | **M2** — USB DFU | **Done** | [`f9430fc`](../../commit/f9430fc) |
-| **M2.5** — Renode emulation validation | **Done** — 12 cases, 4 suites green | [`b994c7e`](../../commit/b994c7e) |
+| **M2.5** — Renode emulation validation | **Done** — 4 suites green (12 cases then, 13 today) | [`b994c7e`](../../commit/b994c7e) |
 | **M3** — LGPL-free application HAL | **Done** | [`57fdd8a`](../../commit/57fdd8a) |
 
 **Current state (issue #51).** The bootloader fits the C++ bootloader's 16 KB region and uses its
@@ -128,7 +128,9 @@ stock GPT model, so a green run is meaningful. It's headless, deterministic, and
 validates register/protocol *logic* only — flash P/E timing and the RAM-residency fetch-stall hazard,
 CAN bit-timing, USB/DFU, real UART baud/framing, and clock tolerance stay HIL-bench-only, and the
 drivers' ICU event numbers and SCI2 line settings remain BENCH-VERIFY items. Emulation complements,
-never replaces, the bench.
+never replaces, the bench. Issue #51 added a 13th case to the `bootloader` suite: the lean
+bootloader hands off to an application at `0x4000` with interrupts masked, and the application
+runs on the interrupts it enables itself.
 
 **USB-CDC serial (2026-07-20).** The RA4M1 USBFS driver — originally the DFU-only one inside the
 bootloader — was extended with **bulk endpoints** and promoted into `ra4m1-embassy` as a shared,
@@ -245,7 +247,7 @@ demo-app/            Embassy app linked at 0x4000: USB-CDC serial (virtual COM p
                      RTT heartbeat, used to exercise the DFU/CAN update path
 renode/              Renode emulation harness (M2.5, done): custom C# peripheral
                      models + 4 Robot suites (smoke/analog/serial/bootloader),
-                     12 cases green on Renode v1.16.1
+                     13 cases green on Renode v1.16.1
 scripts/             build-out.sh / build-out.ps1 — export .elf/.bin/.hex into out/
 docs/
   plan.md                        implementation plan — locked decisions, milestones
@@ -320,7 +322,7 @@ lean image has not been flashed on hardware: see *Not yet run on hardware* under
 The M2.5 harness in [`renode/`](renode/) boots the real `ra4m1-hal` example ELFs and the bootloader
 ELF in the [Renode](https://github.com/renode/renode) emulator — **no hardware needed** — and proves
 the drivers, the boot flow, and the CAN/flash protocols work against register-level models. It's a
-test-time tool only; Renode is never linked into firmware. **12 cases across 4 suites**
+test-time tool only; Renode is never linked into firmware. **13 cases across 4 suites**
 (`smoke`/`analog`/`serial`/`bootloader`) pass on the pinned Renode **v1.16.1**. Full details, and the
 Windows/WSL local-run recipe, are in [`renode/README.md`](renode/README.md).
 
@@ -336,7 +338,7 @@ cargo build --release --target thumbv7em-none-eabihf -p bootloader --features de
 
 # 2. Automated pass/fail (all four Robot suites)
 <renode-install>/renode-test renode/smoke.robot renode/analog.robot renode/serial.robot renode/bootloader.robot
-#   → all 12 cases ... status OK
+#   → all 13 cases ... status OK
 ```
 
 > **Path caveat:** Renode's monitor can't tokenize paths with spaces/parentheses, so `renode-test`

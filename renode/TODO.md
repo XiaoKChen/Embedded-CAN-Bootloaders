@@ -44,6 +44,9 @@ the same assumptions would pass circularly.
       loop still needs `CreateSocketCANBridge` (Linux-only) — documented in `bootloader.resc`.
 - [x] **VBTBKR survival across reset** — `MappedMemory @ 0x4001_E500` (retained across `cpu Reset`);
       `bootloader.robot` asserts magic survives reset and the boot decision consumes+clears it.
+- [x] **Handoff to the application (issue #51)** — the lean bootloader ELF plus the `irq_smoke`
+      example at 0x4000 with a blank metadata block; `bootloader.robot` asserts the application is
+      entered with PRIMASK set and its heartbeat then advances on the interrupts it enables.
 
 ## Out of scope
 
@@ -60,7 +63,7 @@ the same assumptions would pass circularly.
 - [x] As models land, add each new `.robot` case + C# model under `renode/` — `analog`, `serial`,
       `bootloader` suites + `Ra4m1Dac/Adc/Spi/FlashLp/Can0.cs` + `MockI2CSlave.cs` added.
 
-> **All 12 cases across the 4 suites pass on Renode v1.16.1**, run locally (portable install) and in
+> **All 13 cases across the 4 suites pass on Renode v1.16.1**, run locally (portable install) and in
 > the new CI `renode` job. Every model mirrors driver/PAC assumptions, so ICU event numbers and
 > pin/PSEL maps still need silicon BENCH-VERIFY (the circularity caveat above) — a green run here
 > validates register/protocol logic, not the chip-facts the drivers were coded against.

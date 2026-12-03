@@ -5,7 +5,7 @@
 # §4.1). Layered on `ra4m1-embassy` (the shared chip base: clocks, PFS, the
 # GPT320 embassy-time driver, VBTBKR, the device.x interrupt-vector mechanism).
 #
-# The **bootloader never depends on this crate** (plan §1.2): its 32 KB size
+# The **bootloader never depends on this crate** (plan §1.2): its 16 KB size
 # gate stays safe by construction — HAL bulk cannot enter the bootloader graph.
 # Exercised by `examples/` (per-peripheral smoke tests), not the shipped
 # demo-app.

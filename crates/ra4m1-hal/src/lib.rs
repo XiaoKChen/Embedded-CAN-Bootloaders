@@ -54,7 +54,7 @@
 //! # Layering (do not depend on this from the bootloader)
 //!
 //! The bootloader depends on [`ra4m1_embassy`] and its own register drivers,
-//! **never** on this crate (plan §1.2) — its 32 KB size gate stays safe by
+//! **never** on this crate (plan §1.2) — its 16 KB size gate stays safe by
 //! construction. Apps and this crate's `examples/` depend on the HAL, which
 //! depends on the base, so any app binary has exactly one copy of the
 //! clocks/PFS/time-driver and exactly one `embassy-time` driver.

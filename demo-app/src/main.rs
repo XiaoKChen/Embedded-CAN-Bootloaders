@@ -1,8 +1,10 @@
 //! Demo app: the image the bootloader flashes over CAN/USB-DFU.
 //!
-//! U1.6, docs/plan.md §6. Links at `APP_BASE = 0x8000` (docs/plan.md §1.2); cortex-m-rt places
+//! U1.6, docs/plan.md §6. Links at `APP_BASE = 0x4000`, the app base of the C++ bootloader too
+//! (issue #51), so the same `.bin` runs under either bootloader. cortex-m-rt places
 //! `.vector_table` at the FLASH origin, and the bootloader's jump sequence points VTOR/MSP there
-//! (R12) — the app never touches VTOR itself.
+//! (R12) — the app never touches VTOR itself. Both bootloaders jump with interrupts disabled;
+//! `main` enables them first.
 //!
 //! Owns:        the demo's bench identity: the USB-CDC serial port (own USB PID), the RTT
 //!              heartbeat, the P111 double-blink, and this binary's `IEL1` vector binding.
@@ -10,8 +12,8 @@
 //!              (`ra4m1_embassy::usb`); the image's CRC/metadata record (committed by the
 //!              bootloader's VERIFY/commit flow, never baked into the `.bin`).
 //! Invariants:  the link origin and length in `memory.x` agree with the bootloader's
-//!              `BOOT_SIZE`/`APP_SLOT_SIZE`; the USB PID differs from the bootloader's DFU PID
-//!              (0x0369).
+//!              `BOOT_SIZE`/`APP_SLOT_SIZE`; interrupts are enabled before anything unmasks an
+//!              NVIC line; the USB PID differs from the bootloader's DFU PID (0x0369).
 //! Concurrency: one thread-mode executor with three tasks (LED, heartbeat, CDC); `IEL1` forwards
 //!              the USB interrupt to the driver.
 //! Errors:      spawn failures are init errors and panic; a panic logs over defmt, then resets.
@@ -33,10 +35,12 @@
 //! bootloader/DFU is the stock UNO R4 Minima gesture — **double-tap reset** —
 //! handled entirely bootloader-side (SPEC §2: a reset-button tap arms a
 //! ~500 ms window; a second tap inside it lands in parked/DFU mode). The
-//! programmatic "app requests the bootloader" path (write the CAN-update magic
-//! to VBTBKR, then reset) is a bootloader feature the app can call when needed;
-//! it is omitted here because it needs a free GPIO and D12/P110 is SPI MISO on
-//! this board.
+//! programmatic "app requests the bootloader" path is the same under both
+//! bootloaders: write `0xB007_CAFE` to `VBTBKR[4..8]`
+//! (`ra4m1_embassy::vbtbkr::CAN_UPDATE_WORD_OFFSET`, under the PRCR unlock), then
+//! system-reset; `VBTBKR[0..4]` stays reserved for the double-tap magic. It is
+//! omitted here because it needs a free GPIO and D12/P110 is SPI MISO on this
+//! board.
 //!
 //! # Producing the `.bin` the bootloader flashes
 //!
@@ -48,7 +52,7 @@
 //! # then flash over USB-DFU (dfu-util -a 0 -D demo-app.bin) or CAN.
 //! ```
 //!
-//! The `.bin` is the raw app-slot image starting at `0x8000` — it carries
+//! The `.bin` is the raw app-slot image starting at `0x4000` — it carries
 //! **no** CRC/metadata. The 16-byte metadata record at `0x0003_F800`
 //! (`image_size`/`image_crc32`, SPEC §3.1) is computed and committed by the
 //! bootloader's VERIFY/commit flow during the flash session, never baked into
@@ -118,6 +122,13 @@ static EXECUTOR: StaticCell<Executor> = StaticCell::new();
 
 #[entry]
 fn main() -> ! {
+    // Both bootloaders jump here with interrupts disabled (PRIMASK set), as the C++ `boot5()`
+    // does; the time driver, the USB driver and the executor's wake-ups need them.
+    // SAFETY: first statement of `#[entry]`, so no critical section is active, and the
+    // bootloader's jump left every NVIC line masked and unpended: no handler runs until a
+    // driver unmasks its own line.
+    unsafe { cortex_m::interrupt::enable() };
+
     // SAFETY: sole acquisition of the PAC singletons — called exactly once,
     // from `#[entry]`, before any other peripheral access exists. (The
     // checked `Peripherals::take()` is not compiled in because the PAC's
@@ -132,7 +143,7 @@ fn main() -> ! {
     let usb_driver = usb::Driver::new(p.USBFS);
 
     defmt::info!(
-        "demo-app v{=str} (built {=str}) up at 0x8000 — USB-CDC serial (COM port), \
+        "demo-app v{=str} (built {=str}) up at 0x4000 — USB-CDC serial (COM port), \
          heartbeat on RTT, double-blink on P111",
         VERSION,
         BUILT_AT

@@ -51,12 +51,13 @@
 //! `llvm-nm` (leaf symbols must resolve to `0x2000_xxxx`) independent of how the tasks happen to
 //! call the driver.
 //!
-//! # Preconditions (owned by `ra4m1_embassy::clocks::init_hoco_48mhz`)
+//! # Preconditions (owned by `board::init`)
 //!
-//! - FCLK = 24 MHz ([`FCLK_HZ`]) — notified to the sequencer via `FISR.PCKA`.
+//! - FCLK = 24 MHz ([`FCLK_HZ`], set by `ra4m1_embassy::clocks::init_hoco_48mhz`) — notified
+//!   to the sequencer via `FISR.PCKA`.
 //! - High-speed operating mode (`OPCCR.OPCM = 0`; mandatory for ICLK 48 MHz), so the FPMCR
 //!   sequences below never need the LVPE variants (FSP `r_flash_lp_cf_enter_pe_mode`, the
-//!   `OPCM == 0` branch).
+//!   `OPCM == 0` branch). The part resets into low-voltage mode; `board::init` switches it.
 //!
 //! # What data-flash **P/E** would need (not in v1)
 //!
@@ -194,7 +195,7 @@ const STATUS_EXIT_TIMEOUT: u32 = 1 << 9;
 #[non_exhaustive]
 pub enum FlashError {
     /// R3 guard (tightened, plan §8): erase/program below `APP_BASE`
-    /// (`0x8000`) refused — the bootloader never writes its own region.
+    /// refused — the bootloader never writes its own region.
     Protected,
     /// Address/length not aligned to the required unit (8 B program,
     /// 2 KB erase).
@@ -428,6 +429,25 @@ mod faci {
             ((FISR as *mut u32).write_volatile((old & !super::FISR_PCKA_MASK) | pcka));
         }
     }
+}
+
+/// Invalidate, then enable, the flash cache (FSP `R_BSP_FlashCacheEnable`).
+///
+/// The C++ bootloader's start-up ends its clock init with this, so its
+/// applications start with the cache on. Call it on the way to the
+/// application only: while this bootloader runs, the cache stays in its
+/// reset state, off.
+pub fn enable_flash_cache() {
+    // SAFETY: the cache is off here (reset state; a P/E session restores the
+    // state it found), and the invalidate completes or times out before the
+    // enable, per the accessor docs.
+    unsafe { fcache::start_invalidate() };
+    let mut n = FENTRYR_TIMEOUT_LOOPS;
+    while fcache::read_invalidate() != 0 && n != 0 {
+        n -= 1;
+    }
+    // SAFETY: as above.
+    unsafe { fcache::write_enable(1) };
 }
 
 /// `R_FCACHE` @ `0x4001_C000` (R7FA4M1AB.h `R_FCACHE_BASE`). The flash cache

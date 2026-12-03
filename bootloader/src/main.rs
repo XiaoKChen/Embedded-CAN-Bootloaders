@@ -12,9 +12,10 @@
 //!              power-up (`drivers/usb_rail.rs`); the CAN, USB DFU and LED task bodies
 //!              (`tasks/`); image validation logic (`boot_logic`).
 //! Invariants:  the boot decision and `jump_to_app` run pre-executor and never return into the
-//!              bootloader; the config block is read exactly once (R37); `NoopRawMutex` is sound
-//!              because one thread-mode executor runs everything and no ISR touches the flash
-//!              driver.
+//!              bootloader; the application is entered in the state the C++ bootloader's
+//!              `boot5` leaves (interrupts masked — see `jump_to_app`); the config block is
+//!              read exactly once (R37); `NoopRawMutex` is sound because one thread-mode
+//!              executor runs everything and no ISR touches the flash driver.
 //! Concurrency: one thread-mode executor; the flash driver is shared behind [`FlashMutex`] and
 //!              guards are never held across an await.
 //! Errors:      validation or flash-read failure fails CLOSED into parked mode (never a dead
@@ -61,6 +62,7 @@ mod fmt;
 use boot_logic::dfu_config::{self, DfuConfig};
 use boot_logic::image_meta;
 use boot_logic::memory_map::APP_BASE;
+use cortex_m::peripheral::scb::SystemHandler;
 use cortex_m_rt::entry;
 use embassy_executor::Executor;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
@@ -68,7 +70,7 @@ use embassy_sync::mutex::Mutex;
 use ra4m1_embassy::{clocks, time_driver, vbtbkr};
 use static_cell::StaticCell;
 
-use crate::drivers::flash_lp::FlashLp;
+use crate::drivers::flash_lp::{self, FlashLp};
 use crate::drivers::usb_rail;
 use crate::flash_read::CodeFlashReader;
 use crate::tasks::can_update::{self, EntryMode};
@@ -92,12 +94,14 @@ const CAN_UPDATE_MAGIC: u32 = 0xB007_CAFE;
 /// 48 MHz (`cortex_m::asm::delay` waits at least this many cycles).
 const DOUBLE_TAP_WINDOW_CYCLES: u32 = clocks::ICLK_HZ / 2;
 
-/// PRCR key + PRC1 (low-power/battery-backup unlock) and the bare re-lock
-/// key, for the jump sequence's module-stop writes (SPEC §2.2, R8).
-/// Duplicates `ra4m1_embassy::clocks`' crate-private constants — R01UM0007,
-/// Register Write Protection chapter.
-const PRCR_UNLOCK_LPM: u16 = 0xA502;
-const PRCR_LOCK: u16 = 0xA500;
+/// NVIC enable/pending words the jump sequence clears: all 240 lines the
+/// architecture allows, as the C++ `boot5` loop over CMSIS `NVIC->ICER[8]`
+/// does (the RA4M1 implements 32, in word 0).
+const NVIC_WORDS: usize = 240usize.div_ceil(32);
+
+/// SysTick exception priority at the jump: the lowest of the 16 levels, as
+/// CMSIS `SysTick_Config` leaves it in the C++ bootloader.
+const SYSTICK_PRIORITY_LOWEST: u8 = 0xF0;
 
 /// Thread-mode executor (the only one — nothing here has a hard latency
 /// requirement, docs/plan.md §4). Task memory in embassy-executor 0.10 is a
@@ -166,7 +170,7 @@ fn main() -> ! {
     // every other validation failure fail CLOSED into the parked bootloader
     // (LED blinking, CAN listening) — never a dead board.
     match image_meta::app_bootable(&CodeFlashReader) {
-        Ok(true) => jump_to_app(&board.system), // SPEC §2 step 5: valid → jump
+        Ok(true) => jump_to_app(board), // SPEC §2 step 5: valid → jump
         Ok(false) => warn!("boot: no valid app — parking (fail closed)"),
         Err(_) => warn!("boot: flash read failed during validation — parking (fail closed)"),
     }
@@ -250,10 +254,25 @@ fn load_config(flash: &mut FlashLp) -> DfuConfig {
     }
 }
 
-/// SPEC §2.2 app entry (`boot5`, R12), ported for `APP_BASE = 0x8000`
-/// (plan §1.2 supersedes R5/R12's `0x4000`).
+/// SPEC §2.2 app entry (R12): the C++ bootloader's `boot5`, step for step,
+/// so an application finds the same core and chip state behind either
+/// bootloader.
 ///
-/// Steps the C original performs that need **no code** on this path:
+/// What the application inherits (the contract; `docs/` states it for app
+/// authors):
+///
+/// - interrupts masked (PRIMASK set) — the application enables them;
+/// - `VTOR` = `APP_BASE`, `CONTROL` = 0 (privileged thread mode on MSP, no
+///   FP context), MSP = its first vector word;
+/// - SysTick stopped and not pending, every NVIC line disabled and not
+///   pending;
+/// - HOCO 48 MHz clock tree, high-speed operating mode, UCLK on HOCO, the
+///   flash cache on, the battery-backup domain valid (`board::init` and
+///   below);
+/// - USBFS module-stopped with its pins routed to it, the LED pin an output
+///   driving low, the MSP monitor off.
+///
+/// Steps the C++ original performs that need **no code** on this path:
 ///
 /// - **CAN deinit:** CAN only ever comes up inside the update modes, which
 ///   exit exclusively via `NVIC_SystemReset` after `Can0::deinit`
@@ -263,74 +282,104 @@ fn load_config(flash: &mut FlashLp) -> DfuConfig {
 ///   is still module-stopped and IEL0 masked here — the "stop the
 ///   time-driver counter" requirement holds by construction (see
 ///   `time_driver.rs`'s lifecycle contract). No stop API was needed.
-fn jump_to_app(system: &ra4m1::SYSTEM) -> ! {
+fn jump_to_app(board: board::Board) -> ! {
     info!("boot: valid app — jumping to {=u32:#x}", APP_BASE);
+
+    // IRQs off first, and for good: the application re-enables them itself.
+    cortex_m::interrupt::disable();
 
     // SAFETY: transient PAC/core singleton re-acquisition on the one-way
     // path out of the bootloader; nothing else runs (pre-executor).
     let p = unsafe { ra4m1::Peripherals::steal() };
     let cp = unsafe { cortex_m::Peripherals::steal() };
 
-    // Module-stop USBFS under the PRC1 unlock, C parity (SPEC §2.2). The C
-    // also stopped USBHS, which does not exist on the RA4M1 — there is no
-    // register to write for that half. On this path the rail power-up never
-    // ran, so this usually re-asserts the reset state.
-    // SAFETY: documented PRCR key writes (R01UM0007, Register Write
-    // Protection); MSTPCRB RMW cannot race pre-executor.
-    system.prcr.write(|w| unsafe { w.bits(PRCR_UNLOCK_LPM) });
-    p.MSTP.mstpcrb.modify(|_, w| w.mstpb11()._1());
-    let _ = p.MSTP.mstpcrb.read(); // completion read-back
-                                   // SAFETY: PRCR re-lock (key only).
-    system.prcr.write(|w| unsafe { w.bits(PRCR_LOCK) });
+    // Chip state the C++ bootloader's start-up leaves behind and this one
+    // does not need for itself: the USB pin functions (TinyUSB
+    // `board_init`) and the flash cache (the end of FSP's clock init).
+    board::route_usb_pins(&board.pfs, &board.pmisc);
+    flash_lp::enable_flash_cache();
 
-    // Disable MSP monitoring (stock behavior kept: `R_MPU_SPMON->SP[0].CTL
-    // = 0`, SPEC §2.2).
+    // Module-stop USBFS under the PRC1 unlock. The C++ also stops USBHS,
+    // which does not exist on the RA4M1 — there is no register to write for
+    // that half. On this path the rail power-up never ran, so this
+    // re-asserts the reset state.
+    // SAFETY: documented PRCR key writes (R01UM0007, Register Write
+    // Protection); MSTPCRB RMW cannot race with IRQs off.
+    board
+        .system
+        .prcr
+        .write(|w| unsafe { w.bits(board::PRCR_UNLOCK_LPM) });
+    p.MSTP.mstpcrb.modify(|_, w| w.mstpb11()._1());
+    // SAFETY: PRCR re-lock (key only).
+    board
+        .system
+        .prcr
+        .write(|w| unsafe { w.bits(board::PRCR_LOCK) });
+
+    // Disable MSP monitoring (`R_MPU_SPMON->SP[0].CTL = 0`).
     // SAFETY: whole-register 0 = monitor disabled (R01UM0007, Stack Pointer
     // Monitor); this project never enables it.
     p.SPMON.mspmpuctl.write(|w| unsafe { w.bits(0) });
 
-    // IRQs off + barriers while the interrupt fabric is torn down and
-    // retargeted (SPEC §2.2 order).
-    cortex_m::interrupt::disable();
+    // SysTick stopped, cleared and not pending. This bootloader never starts
+    // it (its time base is GPT320); the C++ one runs it as its millisecond
+    // tick and leaves its exception at the lowest priority
+    // (`SysTick_Config`), so that is set here too.
+    // SAFETY: plain register writes — 0 stops the counter and its interrupt;
+    // the priority byte is the SysTick handler's own.
+    unsafe {
+        cp.SYST.csr.write(0);
+        cp.SYST.rvr.write(0);
+        cp.SYST.cvr.write(0);
+    }
+    cortex_m::peripheral::SCB::clear_pendst();
+    let mut scb = cp.SCB;
+    // SAFETY: interrupts are masked, so no priority-based critical section
+    // can be broken by the change.
+    unsafe { scb.set_priority(SystemHandler::SysTick, SYSTICK_PRIORITY_LOWEST) };
+
+    // NVIC teardown: disable + clear-pending every line before handing the
+    // vector table to the app. Nothing is enabled on this path — the
+    // executor never started — so this re-asserts reset state.
+    // SAFETY: whole-register writes; write-1-to-clear for both registers.
+    for (icer, icpr) in cp.NVIC.icer.iter().zip(&cp.NVIC.icpr).take(NVIC_WORDS) {
+        unsafe {
+            icer.write(u32::MAX);
+            icpr.write(u32::MAX);
+        }
+    }
     cortex_m::asm::dsb();
     cortex_m::asm::isb();
-
-    // SysTick off (stock behavior kept — this bootloader never starts it;
-    // its time base is GPT320, which never ran on this path).
-    // SAFETY: SYST.CSR = 0 disables the counter and its interrupt.
-    unsafe { (*cortex_m::peripheral::SYST::PTR).csr.write(0) };
-
-    // NVIC teardown: disable + clear-pending every implemented line (the
-    // RA4M1's ICU exposes 32, all in word 0) before handing the vector
-    // table to the app. Nothing is enabled on this path — the executor
-    // never started — so this re-asserts reset state, cheaply.
-    // SAFETY: whole-register writes; W1C semantics for both registers.
-    unsafe {
-        cp.NVIC.icer[0].write(u32::MAX);
-        cp.NVIC.icpr[0].write(u32::MAX);
-    }
 
     // VTOR → the app's vector table: the BOOTLOADER sets it, the app need
-    // not (R5 policy, value per plan §1.2).
-    // SAFETY: APP_BASE is 128-byte aligned (32 KB) as VTOR requires; the
-    // barriers order the retarget before the jump.
-    unsafe { (*cortex_m::peripheral::SCB::PTR).vtor.write(APP_BASE) };
+    // not (R5 policy).
+    // SAFETY: APP_BASE is erase-block (2 KB) aligned (const-asserted in
+    // `memory_map`), which covers the vector-table alignment VTOR requires;
+    // the barriers order the retarget before the jump.
+    unsafe { scb.vtor.write(APP_BASE) };
     cortex_m::asm::dsb();
     cortex_m::asm::isb();
 
-    // DEVIATION from SPEC §2.2 ("IRQs left disabled for the app"): PRIMASK
-    // is cleared before the jump. FSP-based apps re-enable interrupts in
-    // SystemInit, but cortex-m-rt/Embassy apps (demo-app) do not — jumping
-    // masked would leave the app's time-driver ISR dead and its executor
-    // spinning on WFE. Safe here: every NVIC line is disabled and
-    // pending-cleared and SysTick is off, so nothing can preempt the app's
-    // startup before it configures its own sources.
-    // SAFETY: no enabled interrupt sources exist (torn down above).
-    unsafe { cortex_m::interrupt::enable() };
-
-    // MSP ← [APP_BASE], PC ← [APP_BASE + 4] (Thumb), never returns.
     // SAFETY: validation proved the SP word points into SRAM and the reset
     // vector is a Thumb address inside the app slot (SPEC §3.3 steps 4–5;
-    // the stock fallback checks the SP word's SRAM high byte).
-    unsafe { cortex_m::asm::bootload(APP_BASE as *const u32) }
+    // the stock fallback checks the SP word's SRAM high byte). Both vector
+    // words are in registers before MSP moves, and CONTROL, MSP and the
+    // branch are one asm block, so nothing uses the old stack in between.
+    // CONTROL = 0 selects MSP in privileged thread mode and clears FPCA (no
+    // lazy FP context carried into the app).
+    unsafe {
+        let vectors = APP_BASE as *const u32;
+        let initial_sp = vectors.read_volatile();
+        let reset_vector = vectors.add(1).read_volatile();
+        core::arch::asm!(
+            "msr CONTROL, {zero}",
+            "isb",
+            "msr MSP, {sp}",
+            "bx {entry}",
+            zero = in(reg) 0u32,
+            sp = in(reg) initial_sp,
+            entry = in(reg) reset_vector,
+            options(noreturn, nomem, nostack),
+        )
+    }
 }

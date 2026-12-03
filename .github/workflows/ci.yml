@@ -1,3 +1,20 @@
+# CI for the Embassy RA4M1 bootloader: format, lint, host tests, firmware build, Renode, release.
+#
+# Runs on `embassy-ra4m1-v*` tags and on manual dispatch. Builds the lean bootloader and the demo
+# app, fails the job when `bootloader.bin` exceeds the 16,384 B bootloader region or its option
+# bytes differ from the stock dump, runs the Renode robot suites, and publishes a GitHub release
+# for a tag.
+#
+# Owns:        the bootloader size gate (`SIZE_GATE_BYTES`), the expected option bytes
+#              (`EXPECTED_OFS_HEX`), and the release tag and title scheme.
+# Not here:    the local artifact export, which applies the same gate (scripts/build-out.sh,
+#              scripts/build-out.ps1).
+# Invariants:  `release` needs `firmware-build`, so an image over the gate or with wrong option
+#              bytes is never released. Only the lean (default-features) bootloader is gated:
+#              the `--features defmt` flavor is a debug build that does not fit 16 KB.
+# See also:    crates/boot-logic/src/memory_map.rs (`BOOT_SIZE`); bootloader/memory.x;
+#              renode/README.md.
+
 name: CI
 
 on:
@@ -14,8 +31,9 @@ env:
   # Private first-party repos in the dependency graph, each with a DEPLOY_KEY_<NAME> secret
   # on this repo (Embedded-Embassy/scripts ci-library.yml).
   PRIVATE_DEPS: "Embedded-Embassy/ra4m1-embassy"
-  # docs/plan.md §1: bootloader `.bin` hard size gate.
-  SIZE_GATE_BYTES: 32768
+  # Bootloader `.bin` hard size gate: the 16 KB region shared with the C++ bootloader
+  # (boot_logic::memory_map::BOOT_SIZE, issue #51). The app slot starts right after it.
+  SIZE_GATE_BYTES: 16384
   # docs/plan.md §1.5 / bootloader/src/ofs.rs: OFS0/OFS1/Security-MPU words,
   # byte-identical to the stock Arduino bootloader dump at flash 0x400..0x43F.
   EXPECTED_OFS_HEX: >-
@@ -223,7 +241,7 @@ jobs:
           done
           ls -la dist
 
-      - name: Size gate — bootloader.bin <= 32,768 B (docs/plan.md §1)
+      - name: Size gate — bootloader.bin <= 16,384 B (BOOT_SIZE, issue #51)
         run: |
           size="$(stat -c%s dist/bootloader.bin)"
           headroom=$(( SIZE_GATE_BYTES - size ))

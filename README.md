@@ -27,7 +27,7 @@ built on).
 memory map: bootloader at `0x0000`–`0x3FFF`, application slot at `0x4000`, metadata record in the
 last flash block. The image-validity check, the state the application is entered in, and the
 enter-bootloader handoff match the C++ bootloader, so an application image built for one runs under
-the other. The lean `bootloader.bin` is TBD-SIZE B of the 16,384 B size gate. The milestone notes
+the other. The lean `bootloader.bin` is 13,388 B of the 16,384 B size gate. The milestone notes
 below are dated records of how the work got here; the sizes they quote were measured against the
 earlier 32 KB / `0x8000` map.
 
@@ -241,7 +241,7 @@ adds diagnostic logging and no longer fits the bootloader region:
 
 | Flavor | Command | `bootloader.bin` | Logging | Panic |
 |--------|---------|------------------|---------|-------|
-| **Lean** (shipped) | `cargo build --release -p bootloader` | **TBD-SIZE B** | none: defmt is absent from the graph | reset (`SCB::sys_reset`) |
+| **Lean** (shipped) | `cargo build --release -p bootloader` | **13,388 B** | none: defmt is absent from the graph | reset (`SCB::sys_reset`) |
 | **Debug** (bring-up only) | `cargo build --release -p bootloader --features defmt` | larger than 16 KB | `defmt` over RTT | `panic-probe` (log, then reset) |
 
 Only the lean build fits the 16,384 B (`0x4000`) bootloader region, and only it is size-gated (CI

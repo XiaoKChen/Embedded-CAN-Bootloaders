@@ -7,8 +7,8 @@
 //! Owns:        the metadata record layout and the SPEC §3.3 validation order.
 //! Not here:    flash access — the bootloader implements [`ImageRead`] in `flash_read.rs` with
 //!              volatile raw-pointer copies (references to address 0 are UB, SPEC §9.1.7).
-//! Invariants:  fail closed, first failure wins; size bounds use the plan §1.2 slot (227,328 B),
-//!              superseding SPEC §1.1 / R20 values.
+//! Invariants:  fail closed, first failure wins; size bounds use the C++-matching app slot
+//!              (243,712 B, issue #51).
 //! Errors:      [`ImageError`] and [`ReadError`] derive plain `Debug` only; `defmt::Format` is
 //!              attached at the firmware boundary later (deliberate deviation in the plan).
 //! Depends on:  `crc32`, `memory_map`.
@@ -29,7 +29,7 @@ const HEADER_CRC_COVERAGE: usize = 12;
 /// Minimum valid `image_size`: the SP + entry words (SPEC §3.3 step 3).
 pub const MIN_IMAGE_SIZE: u32 = 8;
 
-/// Maximum valid `image_size`: the full app slot (plan §1.2; supersedes R20).
+/// Maximum valid `image_size`: the full app slot.
 pub const MAX_IMAGE_SIZE: u32 = APP_SLOT_SIZE;
 
 /// Thumb bit of a Cortex-M vector-table entry address.
@@ -327,7 +327,7 @@ mod tests {
 
     #[test]
     fn encode_parse_roundtrip() {
-        let record = MetadataRecord::for_image(227_328, 0x0BAD_F00D);
+        let record = MetadataRecord::for_image(APP_SLOT_SIZE, 0x0BAD_F00D);
         assert_eq!(MetadataRecord::parse(&record.to_bytes()), record);
     }
 

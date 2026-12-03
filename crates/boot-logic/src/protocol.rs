@@ -39,6 +39,14 @@
 //! corrupt the in-flight operation, and a completion that matches no
 //! outstanding effect is ignored — the machine can never wedge.
 //!
+//! # Retries (C++ `can_update_handle_frame`)
+//!
+//! The host resends a command whose ACK it did not see, and treats any NAK as fatal. An exact
+//! repeat of the previous command is therefore re-ACKed without acting again: SIZE with the
+//! same size while `Sized`, ERASE while `Transfer` holds no data yet, the final DATA window
+//! while `Transferred` (only its last frame is answered), and VERIFY with the committed CRC
+//! while `Verified`.
+//!
 //! # Deferred vector unit and the VERIFY commit (C++ `handle_data`, `handle_verify`)
 //!
 //! The image's first 8 bytes — initial SP and reset vector — are never programmed with block 0:
@@ -257,7 +265,8 @@ pub struct Engine {
     window_fill: usize,
     /// Seq the next DATA frame must carry.
     expected_seq: u8,
-    /// Seq of the current window's first frame — the `ERR_SEQ` rewind target.
+    /// Seq of the current window's first frame — the `ERR_SEQ` rewind
+    /// target; in `Transferred`, still the last window's first seq.
     window_start_seq: u8,
     /// The image's vector unit, held from block 0 until the commit.
     vector_unit: [u8; VECTOR_UNIT_LEN],
@@ -314,8 +323,9 @@ impl Engine {
     ///
     /// DATA carries payload, so it has no padding to check, and its command
     /// byte (`0x03`) is also how a 3-byte ISO-TP single frame starts. It is
-    /// accepted only while a transfer is in progress; anywhere else it can
-    /// only be app traffic sharing the command ID.
+    /// accepted only while a transfer is in progress, or as the resend of
+    /// its last window; anywhere else it can only be app traffic sharing
+    /// the command ID.
     ///
     /// [`Engine::handle`] ignores every other frame — answering it would
     /// only put noise on the reply ID. The task uses this to tell protocol
@@ -331,7 +341,10 @@ impl Engine {
         let Some(&mask) = FILL_MASKS.get(usize::from(cmd.wrapping_sub(CMD_HELLO))) else {
             return false;
         };
-        if cmd == CMD_DATA && self.phase != Phase::Transfer {
+        if cmd == CMD_DATA
+            && !(self.phase == Phase::Transfer
+                || self.phase == Phase::Transferred && self.in_last_window(frame[1]))
+        {
             return false;
         }
         frame
@@ -379,20 +392,53 @@ impl Engine {
             // more frames; guarded so misuse can't corrupt the in-flight op.
             return Output::reply(nak(cmd, ERR_STATE, 0));
         }
+        // Every command is valid in exactly one phase, or is an exact
+        // repeat of the previous command whose ACK the host did not see.
         match (cmd, self.phase) {
             (CMD_SIZE, Phase::Greeted) => self.on_size(frame),
+            (CMD_SIZE, Phase::Sized) if le_u32(frame, 2) == self.image_size => {
+                Output::reply(ack(CMD_SIZE, 0))
+            }
             (CMD_ERASE, Phase::Sized) => {
                 self.pending = Some(PendingOp::Erase);
                 Output::effect(Effect::EraseAll)
             }
+            (CMD_ERASE, Phase::Transfer) if self.committed == 0 && self.window_fill == 0 => {
+                Output::reply(ack(CMD_ERASE, 0))
+            }
             (CMD_DATA, Phase::Transfer) => self.on_data(frame),
+            // `accepts_frame` admits only the last window's seqs here: the
+            // host resends that window when its ACK was lost. Nothing is
+            // programmed again; its final frame is re-ACKed.
+            (CMD_DATA, Phase::Transferred) => {
+                if frame[1].wrapping_add(1) == self.expected_seq {
+                    Output::reply(ack(CMD_DATA, frame[1]))
+                } else {
+                    Output::none()
+                }
+            }
             (CMD_VERIFY, Phase::Transferred) => self.on_verify(frame),
+            // `Verified` is reached only by committing `expected_crc`.
+            (CMD_VERIFY, Phase::Verified) if le_u32(frame, 2) == self.expected_crc => {
+                Output::reply(ack(CMD_VERIFY, 0))
+            }
             (CMD_GO, Phase::Verified) => Output {
                 reply: Some(ack(CMD_GO, 0)),
                 effect: Some(Effect::Reset),
             },
             _ => Output::reply(nak(cmd, ERR_STATE, 0)),
         }
+    }
+
+    /// True for a seq of the last DATA window. `Transferred` keeps
+    /// `window_start_seq` at that window's first seq and `expected_seq` one
+    /// past its final seq.
+    fn in_last_window(&self, seq: u8) -> bool {
+        seq.wrapping_sub(self.window_start_seq)
+            <= self
+                .expected_seq
+                .wrapping_sub(1)
+                .wrapping_sub(self.window_start_seq)
     }
 
     fn on_hello(&mut self, frame: &[u8; 8]) -> Output {
@@ -517,9 +563,11 @@ impl Engine {
         // Lossless: programmed ≤ BLOCK_SIZE (2048).
         self.committed += programmed as u32;
         self.window_fill = 0;
-        self.window_start_seq = self.expected_seq;
         if self.committed == self.image_size {
+            // `window_start_seq` stays: it bounds the resend of this window.
             self.phase = Phase::Transferred;
+        } else {
+            self.window_start_seq = self.expected_seq;
         }
         Output::reply(ack(CMD_DATA, self.expected_seq.wrapping_sub(1)))
     }
@@ -950,6 +998,122 @@ mod tests {
         assert!(e.accepts_frame(CMD_ID, &data_frame(0, &[1, 2, 3, 4, 5, 6])));
     }
 
+    // ---- retries: the ACK was lost and the host repeats the command ----
+
+    #[test]
+    fn repeated_size_is_reacked_only_with_the_same_size() {
+        let mut e = engine_in_phase(Phase::Sized);
+        let out = e.handle_frame(CMD_ID, &size_frame(16));
+        assert_eq!(out, Output::reply(ack(CMD_SIZE, 0)));
+        // A different size is a new command in the wrong phase.
+        let out = e.handle_frame(CMD_ID, &size_frame(24));
+        assert_eq!(out, Output::reply(nak(CMD_SIZE, ERR_STATE, 0)));
+        assert_eq!(e.phase(), Phase::Sized);
+        // The session goes on with the size first declared.
+        e.handle_frame(CMD_ID, &erase_frame());
+        e.handle(Event::EraseDone(true));
+        transfer_image(&mut e, &make_image(16));
+        assert_eq!(e.phase(), Phase::Transferred);
+    }
+
+    #[test]
+    fn repeated_erase_is_reacked_until_data_arrives() {
+        let mut e = engine_in_phase(Phase::Transfer);
+        let out = e.handle_frame(CMD_ID, &erase_frame());
+        assert_eq!(
+            out,
+            Output::reply(ack(CMD_ERASE, 0)),
+            "nothing erased again"
+        );
+        assert_eq!(e.phase(), Phase::Transfer);
+        // Once a DATA frame is buffered, ERASE is out of order.
+        let img = make_image(16);
+        assert_eq!(
+            e.handle_frame(CMD_ID, &data_frame(0, &img[..6])),
+            Output::none()
+        );
+        let out = e.handle_frame(CMD_ID, &erase_frame());
+        assert_eq!(out, Output::reply(nak(CMD_ERASE, ERR_STATE, 0)));
+        // A rewind empties the window again: back to "no data yet".
+        let out = e.handle_frame(CMD_ID, &data_frame(7, &img[..6]));
+        assert_eq!(out, Output::reply(nak(CMD_DATA, ERR_SEQ, 0)));
+        let out = e.handle_frame(CMD_ID, &erase_frame());
+        assert_eq!(out, Output::reply(ack(CMD_ERASE, 0)));
+    }
+
+    #[test]
+    fn repeated_erase_after_a_programmed_block_is_refused() {
+        let img = make_image(BLOCK_SIZE as usize + 16);
+        let mut e = engine();
+        enter_transfer(&mut e, img.len() as u32);
+        send_window(&mut e, &img, 0, 0);
+        e.handle(Event::ProgramDone(true));
+        let out = e.handle_frame(CMD_ID, &erase_frame());
+        assert_eq!(out, Output::reply(nak(CMD_ERASE, ERR_STATE, 0)));
+    }
+
+    /// The final window is resent when its ACK was lost: nothing is
+    /// programmed again, and only its last frame is answered.
+    #[test]
+    fn resent_final_window_is_reacked_on_its_last_frame() {
+        // Two windows: seqs 0..=85 (342 frames, mod 256), then 86..=88.
+        let img = make_image(BLOCK_SIZE as usize + 16);
+        let mut e = engine();
+        enter_transfer(&mut e, img.len() as u32);
+        transfer_image(&mut e, &img);
+        assert_eq!(e.phase(), Phase::Transferred);
+        for seq in [86u8, 87] {
+            let frame = data_frame(seq, &[0; 6]);
+            assert!(e.accepts_frame(CMD_ID, &frame));
+            assert_eq!(e.handle_frame(CMD_ID, &frame), Output::none());
+        }
+        let out = e.handle_frame(CMD_ID, &data_frame(88, &[0; 6]));
+        assert_eq!(out, Output::reply(ack(CMD_DATA, 88)));
+        assert_eq!(e.phase(), Phase::Transferred);
+        // Seqs outside that window are app traffic.
+        for seq in [85u8, 89, 0] {
+            assert_ignored(&mut e, &data_frame(seq, &[0; 6]));
+        }
+        // VERIFY still works after the resend.
+        let out = e.handle_frame(CMD_ID, &verify_frame(1));
+        assert_eq!(
+            out.effect,
+            Some(Effect::ComputeCrc {
+                len: img.len() as u32
+            })
+        );
+    }
+
+    /// The last window's seqs may wrap past 255.
+    #[test]
+    fn resent_final_window_wraps_mod_256() {
+        // A full block is 342 frames, so block 2 (the third) starts at seq
+        // 684 % 256 = 172 and ends at 172 + 341 = 513 % 256 = 1.
+        let img = make_image(3 * BLOCK_SIZE as usize);
+        let mut e = engine();
+        enter_transfer(&mut e, img.len() as u32);
+        transfer_image(&mut e, &img);
+        assert!(e.accepts_frame(CMD_ID, &data_frame(172, &[0; 6])));
+        assert!(e.accepts_frame(CMD_ID, &data_frame(255, &[0; 6])));
+        assert!(e.accepts_frame(CMD_ID, &data_frame(0, &[0; 6])));
+        assert!(!e.accepts_frame(CMD_ID, &data_frame(171, &[0; 6])));
+        assert!(!e.accepts_frame(CMD_ID, &data_frame(2, &[0; 6])));
+        let out = e.handle_frame(CMD_ID, &data_frame(1, &[0; 6]));
+        assert_eq!(out, Output::reply(ack(CMD_DATA, 1)));
+    }
+
+    #[test]
+    fn repeated_verify_is_reacked_only_with_the_committed_crc() {
+        let mut e = engine_in_phase(Phase::Verified); // committed 0x1234_5678
+        let out = e.handle_frame(CMD_ID, &verify_frame(0x1234_5678));
+        assert_eq!(out, Output::reply(ack(CMD_VERIFY, 0)), "no second commit");
+        let out = e.handle_frame(CMD_ID, &verify_frame(0x1234_5679));
+        assert_eq!(out, Output::reply(nak(CMD_VERIFY, ERR_STATE, 0)));
+        assert_eq!(e.phase(), Phase::Verified);
+        let out = e.handle_frame(CMD_ID, &go_frame());
+        assert_eq!(out.effect, Some(Effect::Reset));
+    }
+
     #[test]
     fn unknown_commands_are_ignored() {
         let mut e = engine();
@@ -975,7 +1139,8 @@ mod tests {
         // (frame, set of phases where it is accepted)
         let cases: [([u8; 8], &[Phase]); 5] = [
             (size_frame(100), &[Phase::Greeted]),
-            (erase_frame(), &[Phase::Sized]),
+            // An empty Transfer re-ACKs ERASE (retries, tested below).
+            (erase_frame(), &[Phase::Sized, Phase::Transfer]),
             (data_frame(0, &[0; 6]), &[Phase::Transfer]),
             (verify_frame(0), &[Phase::Transferred]),
             (go_frame(), &[Phase::Verified]),

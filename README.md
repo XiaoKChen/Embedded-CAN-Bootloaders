@@ -291,11 +291,12 @@ driver *logic* only — see the honesty boundaries in [`renode/README.md`](renod
 
 ## CI
 
-`.github/workflows/ci.yml` runs on **`embassy-ra4m1-v*` tag pushes (releases)** and manual `workflow_dispatch`
-only — no longer on every branch push or PR:
+`.github/workflows/ci.yml` runs on pushes to `version/embassy/ra4m1`, on pull requests that target
+it, on **`embassy-ra4m1-v*` tag pushes (releases)** and on manual `workflow_dispatch`:
 
 - every job that runs cargo first wires the `DEPLOY_KEY_RA4M1_EMBASSY` deploy key so cargo can
-  fetch the private `ra4m1-embassy` git dependency
+  fetch the private `ra4m1-embassy` git dependency (a pull request from a fork gets no secrets, so
+  its run fails at this step)
 - `cargo fmt --all -- --check`
 - `cargo clippy -- -D warnings` (firmware members on the target triple, `boot-logic` on the host)
 - `cargo test -p boot-logic` (host)
@@ -308,7 +309,7 @@ only — no longer on every branch push or PR:
 - Build artifacts (`.bin`/`.elf`/`.hex`) are uploaded
 
 Pushing an `embassy-ra4m1-v*` tag additionally publishes a GitHub Release with those artifacts and
-auto-generated notes. The tags carry a variant prefix because other branches of this repo release
+auto-generated notes, once every job above has passed. The tags carry a variant prefix because other branches of this repo release
 other bootloaders; the release is titled after this branch: `embassy-ra4m1-v0.1.0-alpha.2` →
 `embassy/ra4m1 v0.1.0-alpha.2` (the repo-wide `<lang>/<target> vX.Y.Z` naming), and a `-alpha`/`-beta`/`-rc` suffix marks the release as a pre-release. To cut one:
 

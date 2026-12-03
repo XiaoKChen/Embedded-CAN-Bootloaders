@@ -6,14 +6,11 @@
 //!
 //! Concurrency:  one thread-mode Embassy executor; no interrupts beyond the time driver's.
 //! Depends on:   `ra4m1_hal` and the shared `ra4m1_embassy` base (clocks, time driver).
-//! See also:     `src/gpt.rs`; `bootloader/src/tasks/led.rs` (same pin, same recipe).
-//!
-//! channel-0 reservation holds: the app PWM and the time base coexist).
+//! See also:     `src/gpt.rs`.
 //!
 //! Run on silicon: `cargo run --example pwm --release` (probe-rs runner from
 //! `.cargo/config.toml`; links at the app base 0x4000 via this crate's
-//! `memory.x`). Cross-reference: the bootloader's `led.rs` fades the same pin
-//! with the same GPT recipe.
+//! `memory.x`).
 
 #![no_std]
 #![no_main]

@@ -12,8 +12,11 @@
 //!              [`Effect`] and feeds the completion back.
 //! Invariants:  the machine can never wedge: a completion matching no outstanding effect is
 //!              ignored, and a frame arriving mid-effect is NAKed `ERR_STATE` rather than
-//!              corrupting the in-flight operation.
-//! Errors:      reported on the wire as NAK codes (`ERR_*`), never as `Result`.
+//!              corrupting the in-flight operation. Only protocol frames are answered
+//!              ([`Engine::accepts_frame`]); anything else on the command ID is app traffic
+//!              and draws no reply.
+//! Errors:      reported on the wire as NAK codes (`ERR_*`), never as `Result`; a frame that
+//!              is not a protocol frame gets no reply at all.
 //! Depends on:  `dfu_config` (name field width), `image_meta` (image size bounds).
 //! See also:    `image_meta.rs`, `crc32.rs`.
 //!
@@ -84,8 +87,20 @@ pub const ERR_FLASH: u8 = 0x02;
 pub const ERR_CRC: u8 = 0x03;
 /// SIZE below the two vector words (8 B) or above the app-slot capacity.
 pub const ERR_SIZE: u8 = 0x04;
-/// Out-of-order/unknown command, bad HELLO version, or DLC ≠ 8.
+/// Out-of-order command or bad HELLO version.
 pub const ERR_STATE: u8 = 0x05;
+
+/// Bit n set: byte n of an accepted frame must be [`FILL`]. Indexed by
+/// command byte − [`CMD_HELLO`] (the C++ `k_fill_mask`).
+const FILL_MASKS: [u8; 7] = [
+    0xFC, // HELLO:  bytes 2..7 (byte 1 = version)
+    0xFE, // ERASE:  bytes 1..7
+    0x00, // DATA:   payload, nothing to check
+    0xC2, // SIZE:   bytes 1, 6, 7 (bytes 2..5 = size)
+    0xC2, // VERIFY: bytes 1, 6, 7 (bytes 2..5 = CRC32)
+    0xFE, // GO:     bytes 1..7
+    0xFE, // INFO:   bytes 1..7
+];
 
 /// Image payload bytes carried per DATA frame (bytes 2..8, SPEC §4.4).
 pub const DATA_BYTES_PER_FRAME: usize = 6;
@@ -171,7 +186,7 @@ pub enum Effect {
 #[derive(Debug, Clone, Copy)]
 pub enum Event<'a> {
     /// A received CAN frame: 11-bit `id` and its payload (`data.len()` =
-    /// DLC). Foreign IDs are ignored; DLC ≠ 8 NAKs `ERR_STATE` (SPEC §4.3).
+    /// DLC). Frames [`Engine::accepts_frame`] rejects are ignored.
     Frame {
         /// Received 11-bit CAN ID.
         id: u16,
@@ -194,7 +209,8 @@ pub enum Event<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Output {
     /// Reply frame payload (always DLC 8) or `None` — mid-window DATA frames
-    /// and foreign-ID frames produce no reply (SPEC §4.4, §4.3).
+    /// and frames that are not protocol frames produce no reply (SPEC §4.4,
+    /// [`Engine::accepts_frame`]).
     pub reply: Option<[u8; 8]>,
     /// Side effect to perform, or `None`.
     pub effect: Option<Effect>,
@@ -291,9 +307,42 @@ impl Engine {
         &self.vector_unit
     }
 
-    /// Advance the machine by one event. Never panics on any input; unknown
-    /// or ill-timed inputs produce an `ERR_STATE` NAK or are ignored per
-    /// SPEC §4.3's frame-handling rules.
+    /// True when a received frame is an update-protocol frame for this
+    /// engine (the C++ `can_update_accepts_frame`): on the command ID, DLC 8,
+    /// command byte HELLO..=INFO, and every unused byte `0xFF` (HELLO bytes
+    /// 2..7; SIZE/VERIFY bytes 1, 6, 7; ERASE/GO/INFO bytes 1..7).
+    ///
+    /// DATA carries payload, so it has no padding to check, and its command
+    /// byte (`0x03`) is also how a 3-byte ISO-TP single frame starts. It is
+    /// accepted only while a transfer is in progress; anywhere else it can
+    /// only be app traffic sharing the command ID.
+    ///
+    /// [`Engine::handle`] ignores every other frame — answering it would
+    /// only put noise on the reply ID. The task uses this to tell protocol
+    /// activity from app traffic.
+    pub fn accepts_frame(&self, id: u16, data: &[u8]) -> bool {
+        if id != self.cmd_id {
+            return false;
+        }
+        let Ok(frame) = <&[u8; 8]>::try_from(data) else {
+            return false;
+        };
+        let cmd = frame[0];
+        let Some(&mask) = FILL_MASKS.get(usize::from(cmd.wrapping_sub(CMD_HELLO))) else {
+            return false;
+        };
+        if cmd == CMD_DATA && self.phase != Phase::Transfer {
+            return false;
+        }
+        frame
+            .iter()
+            .enumerate()
+            .all(|(i, &byte)| mask >> i & 1 == 0 || byte == FILL)
+    }
+
+    /// Advance the machine by one event. Never panics on any input; frames
+    /// that are not protocol frames are ignored ([`Engine::accepts_frame`]),
+    /// ill-timed commands produce an `ERR_STATE` NAK.
     pub fn handle(&mut self, event: Event<'_>) -> Output {
         match event {
             Event::Frame { id, data } => self.on_frame(id, data),
@@ -310,14 +359,13 @@ impl Engine {
     }
 
     fn on_frame(&mut self, id: u16, data: &[u8]) -> Output {
-        // Foreign IDs: silence — not our conversation (SPEC §4.3).
-        if id != self.cmd_id {
+        // Not a protocol frame (other ID, app traffic, our own reply
+        // marker): silence.
+        if !self.accepts_frame(id, data) {
             return Output::none();
         }
         let Ok(frame) = <&[u8; 8]>::try_from(data) else {
-            // DLC ≠ 8 on our ID: NAK ERR_STATE echoing byte0 (SPEC §4.3).
-            let echo = data.first().copied().unwrap_or(0x00);
-            return Output::reply(nak(echo, ERR_STATE, 0));
+            return Output::none();
         };
         let cmd = frame[0];
         if cmd == CMD_INFO {
@@ -829,21 +877,95 @@ mod tests {
         assert_eq!(e.phase(), Phase::Transfer);
     }
 
+    /// Asserts the frame is not a protocol frame: no reply, no effect, no
+    /// state change, and not counted as protocol activity.
+    fn assert_ignored(e: &mut Engine, data: &[u8]) {
+        let phase = e.phase();
+        assert!(!e.accepts_frame(CMD_ID, data), "accepted {data:02x?}");
+        assert_eq!(e.handle_frame(CMD_ID, data), Output::none(), "{data:02x?}");
+        assert_eq!(e.phase(), phase);
+    }
+
     #[test]
-    fn dlc_not_8_naks_err_state_echoing_byte0() {
+    fn dlc_not_8_is_ignored() {
         let mut e = engine();
-        let out = e.handle_frame(CMD_ID, &[CMD_HELLO, PROTOCOL_VERSION]);
-        assert_eq!(out.reply, Some(nak_bytes(CMD_HELLO, ERR_STATE, 0)));
-        // Empty payload echoes 0x00.
-        let out = e.handle_frame(CMD_ID, &[]);
-        assert_eq!(out.reply, Some(nak_bytes(0x00, ERR_STATE, 0)));
-        // 7 and 9 bytes are equally rejected.
-        let seven = [CMD_DATA, 0, 1, 2, 3, 4, 5];
-        for data in [&seven[..], &[0x03u8; 9][..]] {
-            let out = e.handle_frame(CMD_ID, data);
-            assert_eq!(out.reply, Some(nak_bytes(0x03, ERR_STATE, 0)));
+        // A HELLO cut short, an empty frame, 7 and 9 bytes.
+        assert_ignored(&mut e, &[CMD_HELLO, PROTOCOL_VERSION]);
+        assert_ignored(&mut e, &[]);
+        assert_ignored(&mut e, &hello_frame()[..7]);
+        let mut nine = [F; 9];
+        nine[..2].copy_from_slice(&[CMD_HELLO, PROTOCOL_VERSION]);
+        assert_ignored(&mut e, &nine);
+        // The same bytes as a whole frame are a HELLO.
+        assert!(e.accepts_frame(CMD_ID, &hello_frame()));
+    }
+
+    /// Every unused byte of a command must be `0xFF`; the C++ fill masks,
+    /// byte by byte. A frame padded any other way is app traffic sharing
+    /// the command ID (ISO-TP, the master's polls) and gets no reply.
+    #[test]
+    fn wrong_fill_bytes_are_ignored() {
+        // (frame, indexes that carry data and so are not checked)
+        let cases: [([u8; 8], &[usize]); 6] = [
+            (hello_frame(), &[1]),
+            (size_frame(16), &[2, 3, 4, 5]),
+            (erase_frame(), &[]),
+            (verify_frame(0x1234_5678), &[2, 3, 4, 5]),
+            (go_frame(), &[]),
+            ([CMD_INFO, F, F, F, F, F, F, F], &[]),
+        ];
+        for (frame, data_bytes) in cases {
+            // In the phase where the command is expected, so that only the
+            // padding can be what rejects it.
+            let phase = match frame[0] {
+                CMD_SIZE => Phase::Greeted,
+                CMD_ERASE => Phase::Sized,
+                CMD_VERIFY => Phase::Transferred,
+                CMD_GO => Phase::Verified,
+                _ => Phase::Idle,
+            };
+            let mut e = engine_in_phase(phase);
+            assert!(e.accepts_frame(CMD_ID, &frame), "{frame:02x?}");
+            for i in 1..8 {
+                let mut bad = frame;
+                bad[i] ^= 0x01;
+                if data_bytes.contains(&i) {
+                    assert!(e.accepts_frame(CMD_ID, &bad), "{bad:02x?}");
+                } else {
+                    assert_ignored(&mut e, &bad);
+                }
+            }
         }
-        assert_eq!(e.phase(), Phase::Idle);
+    }
+
+    /// A `0x03`-led frame outside a transfer is a 3-byte ISO-TP single frame
+    /// from the app protocol, not DATA.
+    #[test]
+    fn data_outside_transfer_is_ignored() {
+        for phase in [Phase::Idle, Phase::Greeted, Phase::Sized, Phase::Verified] {
+            let mut e = engine_in_phase(phase);
+            assert_ignored(&mut e, &data_frame(0, &[0x22, 0xF1, 0x90, 0, 0, 0]));
+        }
+        let e = engine_in_phase(Phase::Transfer);
+        assert!(e.accepts_frame(CMD_ID, &data_frame(0, &[1, 2, 3, 4, 5, 6])));
+    }
+
+    #[test]
+    fn unknown_commands_are_ignored() {
+        let mut e = engine();
+        hello(&mut e);
+        for cmd in [0x00u8, 0x08, 0x42, 0xFF] {
+            assert_ignored(&mut e, &[cmd, F, F, F, F, F, F, F]);
+        }
+        // Our own reply marker echoed back on the command ID.
+        assert_ignored(&mut e, &hello_ack_bytes());
+    }
+
+    #[test]
+    fn foreign_id_is_not_accepted() {
+        let e = engine();
+        assert!(!e.accepts_frame(0x79F, &hello_frame()));
+        assert!(e.accepts_frame(CMD_ID, &hello_frame()));
     }
 
     // ---- phase-order enforcement ----
@@ -873,12 +995,16 @@ mod tests {
                 }
                 let mut e = engine_in_phase(phase);
                 let out = e.handle_frame(CMD_ID, frame);
+                // DATA outside a transfer is not a protocol frame at all.
+                let expected = if frame[0] == CMD_DATA {
+                    None
+                } else {
+                    Some(nak_bytes(frame[0], ERR_STATE, 0))
+                };
                 assert_eq!(
-                    out.reply,
-                    Some(nak_bytes(frame[0], ERR_STATE, 0)),
+                    out.reply, expected,
                     "cmd {:#04x} in phase {:?}",
-                    frame[0],
-                    phase
+                    frame[0], phase
                 );
                 assert_eq!(out.effect, None);
                 assert_eq!(e.phase(), phase, "phase must not move on a NAK");
@@ -914,18 +1040,6 @@ mod tests {
         e.handle(Event::CommitDone(true));
         assert_eq!(e.phase(), Phase::Verified);
         e
-    }
-
-    #[test]
-    fn unknown_commands_nak_err_state() {
-        let mut e = engine();
-        hello(&mut e);
-        for cmd in [0x00u8, 0x08, 0x42, 0xFF] {
-            let out = e.handle_frame(CMD_ID, &[cmd, F, F, F, F, F, F, F]);
-            assert_eq!(out.reply, Some(nak_bytes(cmd, ERR_STATE, 0)));
-            assert_eq!(out.effect, None);
-        }
-        assert_eq!(e.phase(), Phase::Greeted);
     }
 
     // ---- SIZE bounds ----
@@ -1516,8 +1630,9 @@ mod tests {
         hello(&mut e);
         e.handle_frame(CMD_ID, &size_frame(16));
         e.handle_frame(CMD_ID, &erase_frame());
-        let out = e.handle_frame(CMD_ID, &data_frame(0, &[0; 6]));
-        assert_eq!(out.reply, Some(nak_bytes(CMD_DATA, ERR_STATE, 0)));
+        let out = e.handle_frame(CMD_ID, &erase_frame());
+        assert_eq!(out.reply, Some(nak_bytes(CMD_ERASE, ERR_STATE, 0)));
+        assert_eq!(out.effect, None, "the erase in flight is not restarted");
         let out = e.handle_frame(CMD_ID, &[CMD_INFO, F, F, F, F, F, F, F]);
         assert_eq!(out.effect, Some(Effect::SendInfo));
         assert_eq!(

@@ -85,7 +85,7 @@ pub const DATA_BYTES_PER_FRAME: usize = 6;
 /// Frames in the INFO reply: 1 header + 4 name frames (SPEC §4.7).
 pub const INFO_REPLY_FRAMES: usize = 5;
 
-/// App-slot capacity in bytes: 111 × 2 KB (docs/plan.md §1.2, supersedes R20).
+/// App-slot capacity in bytes: 119 × 2 KB, the C++ bootloader's slot (`memory_map`).
 pub(crate) use crate::memory_map::APP_SLOT_SIZE;
 /// Flash erase-block size = one protocol window (SPEC §4.4).
 pub(crate) use crate::memory_map::FLASH_BLOCK_SIZE as BLOCK_SIZE;
@@ -126,10 +126,10 @@ pub enum Effect {
     /// fail-closed ordering of SPEC §4.5. Answer with [`Event::EraseDone`].
     EraseAll,
     /// Program [`Engine::window`]'s bytes at app-slot block `index`
-    /// (0..=110; address = APP_BASE + index × 2048) and read-back verify.
+    /// (0..=118; address = APP_BASE + index × 2048) and read-back verify.
     /// Answer with [`Event::ProgramDone`].
     ProgramBlock {
-        /// App-slot block index, 0..=110.
+        /// App-slot block index, 0..=118.
         index: u32,
     },
     /// Compute CRC-32 over flash `[APP_BASE, APP_BASE + len)` and answer
@@ -639,8 +639,8 @@ mod tests {
     }
 
     fn hello_ack_bytes() -> [u8; 8] {
-        // APP_SLOT_SIZE 0x0003_7800 LE = 00 78 03 00 (docs/plan.md §1.2).
-        [0x79, 0x01, 0x00, 0x01, 0x00, 0x78, 0x03, 0x00]
+        // APP_SLOT_SIZE 0x0003_B800 LE = 00 B8 03 00 (`memory_map`).
+        [0x79, 0x01, 0x00, 0x01, 0x00, 0xB8, 0x03, 0x00]
     }
 
     fn make_image(len: usize) -> Vec<u8> {
@@ -855,7 +855,7 @@ mod tests {
     fn size_at_slot_capacity_accepted() {
         let mut e = engine();
         hello(&mut e);
-        let out = e.handle_frame(CMD_ID, &size_frame(227_328));
+        let out = e.handle_frame(CMD_ID, &size_frame(243_712));
         assert_eq!(out.reply, Some(ack_bytes(CMD_SIZE, 0)));
         assert_eq!(e.phase(), Phase::Sized);
     }
@@ -864,7 +864,7 @@ mod tests {
     fn size_above_slot_capacity_rejected() {
         let mut e = engine();
         hello(&mut e);
-        for size in [227_329u32, 0x0003_B800, u32::MAX] {
+        for size in [243_713u32, 0x0004_0000, u32::MAX] {
             let out = e.handle_frame(CMD_ID, &size_frame(size));
             assert_eq!(out.reply, Some(nak_bytes(CMD_SIZE, ERR_SIZE, 0)));
             assert_eq!(e.phase(), Phase::Greeted);
@@ -1049,16 +1049,16 @@ mod tests {
         assert_eq!(e.phase(), Phase::Transferred);
     }
 
-    // ---- seq wrap over a full 111-block image ----
+    // ---- seq wrap over a full 119-block image ----
 
     #[test]
-    fn seq_wrap_geometry_full_111_block_image() {
-        let img = make_image(APP_SLOT_SIZE as usize); // 227,328 B = 111 blocks
+    fn seq_wrap_geometry_full_119_block_image() {
+        let img = make_image(APP_SLOT_SIZE as usize); // 243,712 B = 119 blocks
         let mut e = engine();
         enter_transfer(&mut e, APP_SLOT_SIZE);
         let mut start_seqs = Vec::new();
         let mut seq = 0u8;
-        for block in 0..111u32 {
+        for block in 0..119u32 {
             start_seqs.push(seq);
             // Window-start seq must be 86·k mod 256 (SPEC §4.4).
             assert_eq!(seq, (86u32 * block % 256) as u8, "block {block}");
@@ -1070,12 +1070,12 @@ mod tests {
             assert_eq!(ack.reply, Some(ack_bytes(CMD_DATA, seq.wrapping_sub(1))));
         }
         assert_eq!(e.phase(), Phase::Transferred);
-        // No ambiguity: 111 window-start seqs are pairwise distinct because
-        // 86·k mod 256 has period 128 and 111 < 128.
+        // No ambiguity: 119 window-start seqs are pairwise distinct because
+        // 86·k mod 256 has period 128 and 119 < 128.
         let mut sorted = start_seqs.clone();
         sorted.sort_unstable();
         sorted.dedup();
-        assert_eq!(sorted.len(), 111, "window-start seqs must be unique");
+        assert_eq!(sorted.len(), 119, "window-start seqs must be unique");
     }
 
     // ---- VERIFY / metadata / GO ----

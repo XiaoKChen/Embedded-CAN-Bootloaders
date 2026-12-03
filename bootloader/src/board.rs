@@ -47,11 +47,6 @@ const PRCR_UNLOCK_CLOCKS_AND_LPM: u16 = 0xA503;
 pub const PRCR_UNLOCK_LPM: u16 = 0xA502;
 pub const PRCR_LOCK: u16 = 0xA500;
 
-/// Polls before a start-up handshake is given up. A hang guard only: FSP
-/// waits on these flags with no limit, and each settles within microseconds.
-/// At the reset clock (about 500 kHz) the limit is reached after seconds.
-const STARTUP_SPIN_LIMIT: u32 = 1_000_000;
-
 /// Everything `main` needs after bring-up, split once at boot.
 pub struct Board {
     /// SYSTEM block: VBTBKR handoff words, reset/clock status registers.
@@ -141,13 +136,13 @@ fn prepare_for_48mhz(system: &ra4m1::SYSTEM) {
     system.prcr.write(|w| unsafe { w.bits(PRCR_LOCK) });
 }
 
-/// Spin until `settled` holds, [`STARTUP_SPIN_LIMIT`] polls at most.
+/// Spin until `settled` holds, without a limit, as FSP's start-up waits on
+/// the same flags. Going on after a timeout would be worse than waiting: the
+/// part would run at 48 MHz in the wrong operating mode, or use the backup
+/// domain before it is valid. Nothing resets a wait that never ends: the
+/// option bytes keep both watchdogs off (`ofs.rs`).
 fn spin_until(mut settled: impl FnMut() -> bool) {
-    for _ in 0..STARTUP_SPIN_LIMIT {
-        if settled() {
-            return;
-        }
-    }
+    while !settled() {}
 }
 
 /// Hand the USB FS pins to the USBFS peripheral, as the C++ bootloader's

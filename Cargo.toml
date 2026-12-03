@@ -64,7 +64,7 @@ heapless = "0.9"
 static_cell = "2"
 
 # -----------------------------------------------------------------------------
-# Release profile (docs/plan.md §2): opt-level "z" for the 32 KB gate, debug
+# Release profile (docs/plan.md §2): opt-level "z" for the 16 KB gate, debug
 # symbols kept (out of flash) for probe-rs/defmt.
 # -----------------------------------------------------------------------------
 [profile.release]

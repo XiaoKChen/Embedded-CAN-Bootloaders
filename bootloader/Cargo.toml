@@ -18,11 +18,15 @@ license.workspace = true
 [features]
 # Default build is the LEAN/shipped flavor: no defmt anywhere in the graph, so
 # the binary links without a defmt global logger and drops the RTT/logging
-# footprint (size gate ≤ 32 KiB). `--features defmt` restores the debug flavor:
-# it re-enables defmt in this crate, `boot-logic`, `ra4m1-embassy`, and every
-# embassy dep that exposes a defmt feature. Adding a defmt-capable dep? Add its
-# `<dep>/defmt` here too, or the lean build wins by omission but the debug build
-# silently loses that dep's logs.
+# footprint. It must fit the 16 KB below the app slot (0x0000..0x3FFF): the
+# linker refuses a larger image (`memory.x`), and CI gates the .bin size.
+# `--features defmt` restores the debug flavor: it re-enables defmt in this
+# crate, `boot-logic`, `ra4m1-embassy`, and every embassy dep that exposes a
+# defmt feature. The debug flavor does NOT fit 16 KB: it links into a 32 KB
+# region that overlaps the app slot (`memory.x`, `build.rs`), so it is a
+# bench-only image, never a shippable layout. Adding a defmt-capable dep? Add
+# its `<dep>/defmt` here too, or the lean build wins by omission but the debug
+# build silently loses that dep's logs.
 default = []
 defmt = [
     "dep:defmt",

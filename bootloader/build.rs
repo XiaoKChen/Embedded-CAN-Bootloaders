@@ -2,11 +2,12 @@
 //!
 //! Copies `memory.x` into `OUT_DIR` and adds it to the linker search path so `link.x` (from
 //! `cortex-m-rt`, pulled in via `.cargo/config.toml`'s `-Tlink.x`) can `INCLUDE` it, and emits
-//! `-Tdefmt.x` only when the `defmt` feature is on.
+//! the link arguments that depend on the `defmt` feature.
 //!
-//! Owns:      the link arguments that cannot live in `.cargo/config.toml` (the feature-gated
-//!            `-Tdefmt.x`).
-//! Not here:  the flash/RAM partition itself (`memory.x`).
+//! Owns:      the link arguments that cannot live in `.cargo/config.toml`: the feature-gated
+//!            `-Tdefmt.x`, and the `__debug_flavor_flash` symbol that selects the debug
+//!            flavor's larger FLASH region.
+//! Not here:  the flash/RAM partition itself, including both region lengths (`memory.x`).
 //! See also:  `memory.x`; `Cargo.toml` (`defmt` feature).
 
 use std::env;
@@ -31,6 +32,10 @@ fn main() {
     // config can't be feature-gated; a build script can (`CARGO_FEATURE_DEFMT`).
     if env::var_os("CARGO_FEATURE_DEFMT").is_some() {
         println!("cargo:rustc-link-arg=-Tdefmt.x");
+        // The logging build does not fit the shipped 16 KB region; `memory.x`
+        // widens FLASH when this symbol is defined (bench-only layout, see
+        // its header).
+        println!("cargo:rustc-link-arg=--defsym=__debug_flavor_flash=1");
     }
 
     println!("cargo:rerun-if-changed=memory.x");

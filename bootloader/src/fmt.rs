@@ -4,7 +4,7 @@
 //! no-op that still consumes its arguments when it is off. The rest of the crate logs with plain
 //! `info!`/`warn!`/… call sites without a hard dependency on `defmt`, so the lean (default)
 //! bootloader builds with `defmt` fully absent from the graph — it must stay linkable without
-//! it for the 32 KiB flash budget (rules/rust.md: logging is otherwise `defmt`). Mirrors
+//! it for the 16 KB flash budget (rules/rust.md: logging is otherwise `defmt`). Mirrors
 //! `ra4m1-embassy`'s shim.
 //!
 //! Owns:        the `trace!`/`debug!`/`info!`/`warn!`/`error!` macros used crate-wide.

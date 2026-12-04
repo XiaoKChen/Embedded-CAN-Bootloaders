@@ -278,8 +278,8 @@ pub async fn run(
     };
     let mut buf = [0u8; TRANSFER_SIZE];
 
-    // Attach without waiting for a VBUS edge: the interrupt that reports one
-    // is armed by `enable` itself.
+    // Attaches now if VBUS is present; the interrupt handler follows VBUS
+    // from here on.
     usb.enable();
     info!(
         "usb_dfu: enumerating (VID {=u16:#x} PID {=u16:#x})",
@@ -314,15 +314,13 @@ pub async fn run(
                 }
             }
             Event::Reset => device.dfu.bus_reset(&mut device.storage),
-            Event::PowerDetected => usb.enable(),
-            Event::PowerRemoved => {
-                usb.disable();
-                // A download cut off by unplug never completes.
-                device.storage.release_flash();
-                // C++ parity: `tud_umount_cb`.
-                led::set_blink_interval(led::BLINK_NOT_MOUNTED_MS);
-            }
-            // C++ parity: `tud_suspend_cb` / `tud_resume_cb`.
+            // A download cut off by unplug never completes. No LED change:
+            // the C++ stack gets no event for VBUS removal (TinyUSB's RUSB2
+            // driver only drops the pull-up), so its LED follows the suspend
+            // and the mount that come after.
+            Event::PowerRemoved => device.storage.release_flash(),
+            // C++ parity: `tud_suspend_cb` / `tud_resume_cb`, which TinyUSB
+            // calls only between a SETUP and the next bus reset.
             Event::Suspend if device.dfu.connected() => {
                 led::set_blink_interval(led::BLINK_SUSPENDED_MS);
             }

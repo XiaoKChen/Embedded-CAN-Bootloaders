@@ -13,8 +13,9 @@
 //!              flash sequencer); they are acquired inside those drivers under their own
 //!              documented ownership rules (`drivers/`).
 //! Invariants:  `init()` runs exactly once, from `main`, before any other peripheral access.
-//!              It leaves the backup domain, the operating mode, the clocks and the LED pin as
-//!              the C++ bootloader's start-up does (FSP `SystemInit` + TinyUSB `board_init`),
+//!              It leaves the backup domain, the operating mode, the clocks, the LED pin and
+//!              the USB pin functions as the C++ bootloader's start-up does (FSP `SystemInit` +
+//!              TinyUSB `board_init`),
 //!              so both bootloaders hand an application the same state. The part is in
 //!              high-speed operating mode before ICLK exceeds the low-voltage mode's limit.
 //! Depends on:  `ra4m1_embassy` (clocks, pin-function helpers) and the `ra4m1` PAC.
@@ -64,7 +65,8 @@ pub struct Board {
 }
 
 /// Bring the board up: clocks to HOCO 48 MHz, the USB clock on HOCO, the LED
-/// pin an output driving low. Call exactly once from `main`.
+/// pin an output driving low, the USB FS pins on USBFS. Call exactly once
+/// from `main`.
 pub fn init() -> Board {
     // SAFETY: sole acquisition of the PAC singletons — called exactly once,
     // from `#[entry]`, before any other peripheral access exists. (The
@@ -86,6 +88,14 @@ pub fn init() -> Board {
     // `board_init` leaves it (TinyUSB `hw/bsp/ra/family.c`). It stays off in
     // CAN-only mode and across an app jump; the parked-mode task blinks it.
     pfs::set_gpio_output(&p.PFS, &p.PMISC, LED_PORT, LED_PIN, false);
+
+    // The USB FS pins to USBFS on every boot path, as `board_init` does
+    // (TinyUSB `boards/uno_r4/board.h`, `board_pin_cfg`): the USB DFU device
+    // detects VBUS on P407, and an application inherits the same pin
+    // functions at the jump.
+    for (port, pin) in USB_PINS {
+        pfs::set_peripheral_function(&p.PFS, &p.PMISC, port, pin, PSEL_USB_FS);
+    }
 
     Board {
         system: p.SYSTEM,
@@ -143,14 +153,4 @@ fn prepare_for_48mhz(system: &ra4m1::SYSTEM) {
 /// option bytes keep both watchdogs off (`ofs.rs`).
 fn spin_until(mut settled: impl FnMut() -> bool) {
     while !settled() {}
-}
-
-/// Hand the USB FS pins to the USBFS peripheral, as the C++ bootloader's
-/// `board_init` does on every boot. Called on the way to the application
-/// only, so that it inherits the same pin functions; this bootloader's own
-/// USB device runs with the pins in their reset state.
-pub fn route_usb_pins(pfs_reg: &ra4m1::PFS, pmisc: &ra4m1::PMISC) {
-    for (port, pin) in USB_PINS {
-        pfs::set_peripheral_function(pfs_reg, pmisc, port, pin, PSEL_USB_FS);
-    }
 }

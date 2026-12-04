@@ -411,9 +411,8 @@ fn jump_to_app(board: board::Board) -> ! {
     let cp = unsafe { cortex_m::Peripherals::steal() };
 
     // Chip state the C++ bootloader's start-up leaves behind and this one
-    // does not need for itself: the USB pin functions (TinyUSB
-    // `board_init`) and the flash cache (the end of FSP's clock init).
-    board::route_usb_pins(&board.pfs, &board.pmisc);
+    // does not need for itself: the flash cache (the end of FSP's clock
+    // init). The USB pin functions are already set (`board::init`).
     flash_lp::enable_flash_cache();
 
     // Module-stop USBFS under the PRC1 unlock. The C++ also stops USBHS,

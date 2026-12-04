@@ -13,9 +13,12 @@
 //!              the USB clock, SCKE ordering and the USB LDO (`usb_rail.rs`); every pipe other
 //!              than the DCP (not built: the C++ bootloader's descriptors declare no endpoint
 //!              either).
-//! Invariants:  `usb_rail::power_up_transceiver_rail` runs before [`Usbfs::enable`]; this driver
-//!              never touches MSTPCRB or VDCEN. INTSTS0/BRDYSTS/BEMPSTS are write-0-to-clear
-//!              (see below). One task owns the [`Usbfs`] and awaits one of its futures at a time.
+//! Invariants:  `usb_rail::power_up_transceiver_rail` runs before [`Usbfs::enable`], and
+//!              `board::init` has routed P407 to USB_VBUS (VBUS detection reads that pin); this
+//!              driver never touches MSTPCRB or VDCEN. [`Usbfs::enable`] runs once: after it the
+//!              interrupt sources and the NVIC line stay armed for good, and only the D+
+//!              pull-up follows VBUS. INTSTS0/BRDYSTS/BEMPSTS are write-0-to-clear (see below).
+//!              One task owns the [`Usbfs`] and awaits one of its futures at a time.
 //! Concurrency: the ISR stays minimal (rules/embassy.md): it acknowledges the status bits,
 //!              records them in `STATE.flags` (a lock-free `AtomicU16`) and wakes the one
 //!              waiting task; FIFO data moves in the async methods. Waker storage uses
@@ -30,8 +33,8 @@
 //!
 //! | TinyUSB routine | Here | R01UM0007 §28 registers |
 //! |---|---|---|
-//! | `dcd_init` (FS path) + `dcd_connect` | [`Usbfs::enable`] | SYSCFG, PHYSLEW, DPUSR0R_FS, DCPMAXP, INTENB0, BRDYENB/BEMPENB |
-//! | `dcd_disconnect` | [`Usbfs::disable`] | SYSCFG.DPRPU |
+//! | `dcd_init` (FS path) | [`Usbfs::enable`] | SYSCFG, PHYSLEW, DPUSR0R_FS, DCPMAXP, INTENB0, BRDYENB/BEMPENB |
+//! | `dcd_connect` / `dcd_disconnect` | [`follow_vbus`] | INTSTS0.VBSTS, SYSCFG.DPRPU |
 //! | `dcd_int_handler` | [`on_interrupt`] | INTSTS0, BRDYSTS, BEMPSTS |
 //! | `process_setup_packet` | [`Usbfs::next_event`] | USBREQ/VAL/INDX/LENG, CFIFOCTR, INTSTS0.VALID |
 //! | `pipe0_xfer_in`/`process_pipe0_xfer` | [`Usbfs::data_in`] | CFIFOSEL, CFIFO, CFIFOCTR, DCPCTR |
@@ -160,17 +163,25 @@ const HANDSHAKE_SPINS: u32 = 10_000;
 // ---------------------------------------------------------------------------
 
 // Bus events, lowest bit first in the order [`Usbfs::next_event`] reports
-// them: a reset supersedes everything queued before it.
-const F_RESET: u16 = 1 << 0;
-const F_RESUME: u16 = 1 << 1;
-const F_SUSPEND: u16 = 1 << 2;
-const F_VBUS_ON: u16 = 1 << 3;
-const F_VBUS_OFF: u16 = 1 << 4;
-const F_BUS_EVENTS: u16 = F_RESET | F_RESUME | F_SUSPEND | F_VBUS_ON | F_VBUS_OFF;
+// them. A bit set cannot say when its event arrived, so [`on_interrupt`]
+// keeps the set consistent with the order of arrival instead:
+//
+// - of suspend and resume only the later one stays latched;
+// - a bus reset drops the control-pipe events latched before it, and
+//   suspend/resume are not latched behind a pending reset (TinyUSB skips them
+//   once a reset disconnected the device) — so a suspend or resume still
+//   latched came before the reset, a SETUP still latched came after it;
+// - VBUS coming back drops a latched VBUS-off.
+const F_RESUME: u16 = 1 << 0;
+const F_SUSPEND: u16 = 1 << 1;
+const F_RESET: u16 = 1 << 2;
+const F_VBUS_OFF: u16 = 1 << 3;
+const F_BUS_EVENTS: u16 = F_RESUME | F_SUSPEND | F_RESET | F_VBUS_OFF;
 // Control-pipe (EP0/DCP) events.
 const F_SETUP: u16 = 1 << 5; // SETUP packet received
 const F_EP0_BRDY: u16 = 1 << 6; // DCP OUT data received
 const F_EP0_BEMP: u16 = 1 << 7; // DCP IN packet sent
+const F_EP0: u16 = F_SETUP | F_EP0_BRDY | F_EP0_BEMP;
 
 /// What ends a data stage early: the host started a new control transfer, or
 /// reset the bus. Both stay latched for [`Usbfs::next_event`].
@@ -217,8 +228,9 @@ impl WakerCell {
 struct State {
     /// The one task serving USB (it awaits one [`Usbfs`] future at a time).
     waker: WakerCell,
-    /// Pending `F_*` event flags, set by [`on_interrupt`] and consumed by the
-    /// async methods. Lock-free: the RA4M1 (Cortex-M4) has native atomics.
+    /// Pending `F_*` event flags, maintained by [`on_interrupt`] and consumed
+    /// by the async methods. Lock-free: the RA4M1 (Cortex-M4) has native
+    /// atomics. The task only ever clears bits, atomically.
     flags: AtomicU16,
 }
 
@@ -263,17 +275,31 @@ fn on_interrupt() {
     usb.intsts0
         .write(|w| unsafe { w.bits(!handled | INTSTS0_VALID) });
 
-    let mut flags = 0u16;
+    // The task cannot run inside this handler, so a plain load … store pair
+    // updates the set in the order the events are decoded (TinyUSB's).
+    let before = STATE.flags.load(Ordering::Acquire);
+    let mut flags = before;
+    // TinyUSB's device core skips suspend/resume once a bus reset has
+    // disconnected the device (usbd.c `dcd_event_handler`).
+    let resumed = |flags: u16| {
+        if flags & F_RESET != 0 {
+            flags
+        } else {
+            (flags & !F_SUSPEND) | F_RESUME
+        }
+    };
 
     if is0 & INTSTS0_VBINT != 0 {
-        flags |= if is0 & INTSTS0_VBSTS != 0 {
-            F_VBUS_ON
+        // The pull-up follows the live VBUS level, here in the handler (the
+        // `dcd_int_handler` VBINT arm).
+        if follow_vbus(usb) {
+            flags &= !F_VBUS_OFF;
         } else {
-            F_VBUS_OFF
-        };
+            flags |= F_VBUS_OFF;
+        }
     }
     if is0 & INTSTS0_RESM != 0 {
-        flags |= F_RESUME;
+        flags = resumed(flags);
         // Bus activity is back — disarm the SOF-based suspend-exit probe
         // (TinyUSB `dcd_int_handler` RESM path, dcd_rusb2.c ~L953-955). This
         // stack never requests class SOF, so SOFE is only ever the probe armed
@@ -282,21 +308,27 @@ fn on_interrupt() {
         usb.intenb0.modify(|_, w| w.sofe()._0());
     }
     // SOF received while the suspend-exit probe is armed. The RUSB2 leaves the
-    // suspended state on the first SOF ("USBD will exit suspended mode when SOF
-    // event is received", dcd_rusb2.c ~L959-966); one SOF is enough, so disarm
-    // the probe. SOFR is already W0C-acknowledged in the INTSTS0 write above.
+    // suspended state on the first SOF, and TinyUSB's device core turns that
+    // SOF into the resume event ("USBD will exit suspended mode when SOF
+    // event is received", dcd_rusb2.c ~L959-966; usbd.c `dcd_event_handler`,
+    // DCD_EVENT_SOF). One SOF is enough, so disarm the probe. SOFR is already
+    // W0C-acknowledged in the INTSTS0 write above.
     if is0 & INTSTS0_SOFR != 0 && usb.intenb0.read().sofe().is_1() {
+        flags = resumed(flags);
         usb.intenb0.modify(|_, w| w.sofe()._0());
     }
     if is0 & INTSTS0_DVST != 0 {
         match is0 & INTSTS0_DVSQ {
-            DVSQ_DEF => flags |= F_RESET,
+            // A bus reset voids the control transfer in progress.
+            DVSQ_DEF => flags = (flags & !F_EP0) | F_RESET,
             // Addressed state: hardware latched USBADDR at the SET_ADDRESS
             // status stage — nothing for software to do.
             DVSQ_ADDR => {}
             // Suspend variants are DVSQ >= SUSP0 with bit4 (default) clear.
             s if s >= DVSQ_SUSP0 => {
-                flags |= F_SUSPEND;
+                if flags & F_RESET == 0 {
+                    flags = (flags & !F_RESUME) | F_SUSPEND;
+                }
                 // Arm the SOF-based suspend-exit probe (TinyUSB
                 // `dcd_int_handler` SUSPEND path, dcd_rusb2.c ~L984-987).
                 // ROOT CAUSE of the "ISR goes silent after the first
@@ -338,8 +370,8 @@ fn on_interrupt() {
         }
     }
 
-    if flags != 0 {
-        STATE.flags.fetch_or(flags, Ordering::AcqRel);
+    STATE.flags.store(flags, Ordering::Release);
+    if flags & !before != 0 {
         STATE.waker.wake();
     }
 }
@@ -389,6 +421,19 @@ fn dcpctr_write(val: u16) {
     regs().dcpctr.write(|w| unsafe { w.bits(val) });
 }
 
+/// The D+ pull-up follows VBUS: TinyUSB's `dcd_connect` when VBUS is present,
+/// `dcd_disconnect` when it is not. Nothing but SYSCFG.DPRPU changes — the
+/// interrupt sources and the NVIC line stay armed, so the next VBUS change is
+/// seen. Returns whether VBUS is present.
+///
+/// Called from [`on_interrupt`], and from [`Usbfs::enable`] with interrupts
+/// masked: the SYSCFG read-modify-write must not be interleaved.
+fn follow_vbus(usb: &ra4m1::usbfs::RegisterBlock) -> bool {
+    let present = usb.intsts0.read().bits() & INTSTS0_VBSTS != 0;
+    usb.syscfg.modify(|_, w| w.dprpu().bit(present));
+    present
+}
+
 /// Full-speed PHY cross-point + transceiver settings from the proven FS
 /// recipe (TinyUSB `dcd_init`). PHYSLEW (0x4009_00F0) and DPUSR0R_FS
 /// (0x4009_0400) sit outside the `ra4m1` PAC's USBFS register block, so this
@@ -432,9 +477,8 @@ pub enum Event {
     Suspend,
     /// Bus activity after a suspend.
     Resume,
-    /// VBUS appeared.
-    PowerDetected,
-    /// VBUS went away.
+    /// VBUS went away; the controller has already detached from the bus, and
+    /// attaches again by itself when VBUS returns.
     PowerRemoved,
     /// A SETUP packet: the 8 request bytes (USB 2.0 §9.3), acknowledged in
     /// the controller. Answer it with [`Usbfs::data_in`], or
@@ -463,8 +507,9 @@ impl Usbfs {
         Self { _usb: usb }
     }
 
-    /// Bring the device controller up and attach to the bus. Faithful port of
-    /// TinyUSB `dcd_init` (FS path) + `dcd_connect`; idempotent.
+    /// Bring the device controller up, and attach to the bus if VBUS is
+    /// present. Port of TinyUSB `dcd_init` (FS path). Call once: from here on
+    /// the interrupt handler attaches and detaches as VBUS comes and goes.
     pub fn enable(&mut self) {
         let usb = regs();
 
@@ -491,7 +536,8 @@ impl Usbfs {
         // Enable the interrupt sources the ISR handles (INTENB0), plus the
         // DCP's BRDY/BEMP so control data/completion interrupts fire.
         // SAFETY: INTSTS0 whole-register clear (W0C: 0 everywhere) before
-        // arming, so no stale event fires on enable.
+        // arming, so no stale event fires on enable. The NVIC line is still
+        // masked: this runs once, and nothing can be latched yet to lose.
         usb.intsts0.write(|w| unsafe { w.bits(0) });
         usb.intenb0.write(|w| {
             w.vbse()
@@ -525,25 +571,19 @@ impl Usbfs {
             cortex_m::peripheral::NVIC::unmask(USB_IRQ);
         }
 
-        // Connect: assert the D+ pull-up so the host sees us (dcd_connect).
-        usb.syscfg.modify(|_, w| w.dprpu()._1());
-        debug!("usbfs: device enabled, D+ pull-up on, USB INT on IEL1");
-    }
-
-    /// Detach from the bus and stop the controller's interrupts
-    /// (`dcd_disconnect` + the reverse of `dcd_init`). Leaves MSTPCRB/VDCEN to
-    /// the rail owner.
-    pub fn disable(&mut self) {
-        let usb = regs();
-        usb.syscfg.modify(|_, w| w.dprpu()._0().usbe()._0());
-        // SAFETY: mask all USBFS interrupt sources before returning.
-        usb.intenb0.write(|w| unsafe { w.bits(0) });
-        cortex_m::peripheral::NVIC::mask(USB_IRQ);
-        debug!("usbfs: device disabled");
+        // `dcd_init`'s tail: connect now if VBUS is already there. Later
+        // changes arrive as VBINT. Masked against the handler, which writes
+        // the same SYSCFG bit.
+        let attached = cortex_m::interrupt::free(|_| follow_vbus(usb));
+        debug!(
+            "usbfs: device enabled, USB INT on IEL1, VBUS {=bool}",
+            attached
+        );
     }
 
     /// Wait for the next bus event or SETUP packet. Bus events come first:
-    /// reset, resume, suspend, then the VBUS changes.
+    /// resume or suspend, reset, then VBUS removal — the order they arrived
+    /// in when several are waiting (see the `F_*` flags).
     pub async fn next_event(&mut self) -> Event {
         poll_fn(|cx| {
             STATE.waker.register(cx.waker());
@@ -563,7 +603,6 @@ impl Usbfs {
                     }
                     F_RESUME => Event::Resume,
                     F_SUSPEND => Event::Suspend,
-                    F_VBUS_ON => Event::PowerDetected,
                     _ => Event::PowerRemoved,
                 });
             }

@@ -45,7 +45,9 @@ New-Item -ItemType Directory -Force -Path $Out | Out-Null
 foreach ($crate in 'bootloader', 'demo-app') {
     $elf = "target/$Target/release/$crate"
     Copy-Item $elf "$Out/$crate.elf" -Force
-    & $Objcopy -O binary $elf "$Out/$crate.bin"
+    # 0xFF, the erased state, in the gap below the option bytes: the .bin then
+    # holds what the .hex and the ELF leave unprogrammed there.
+    & $Objcopy -O binary --gap-fill 0xff $elf "$Out/$crate.bin"
     & $Objcopy -O ihex   $elf "$Out/$crate.hex"
 }
 

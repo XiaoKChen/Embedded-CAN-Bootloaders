@@ -43,7 +43,9 @@ mkdir -p "$OUT"
 for crate in bootloader demo-app; do
   elf="target/$TARGET/release/$crate"
   cp "$elf" "$OUT/$crate.elf"
-  "$OBJCOPY" -O binary "$elf" "$OUT/$crate.bin"
+  # 0xFF, the erased state, in the gap below the option bytes: the .bin then
+  # holds what the .hex and the ELF leave unprogrammed there.
+  "$OBJCOPY" -O binary --gap-fill 0xff "$elf" "$OUT/$crate.bin"
   "$OBJCOPY" -O ihex   "$elf" "$OUT/$crate.hex"
 done
 

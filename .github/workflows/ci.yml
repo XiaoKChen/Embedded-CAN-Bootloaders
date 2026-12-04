@@ -243,7 +243,9 @@ jobs:
           for bin in bootloader demo-app; do
             elf="target/thumbv7em-none-eabihf/release/$bin"
             cp "$elf" "dist/$bin.elf"
-            "$bindir/llvm-objcopy" -O binary "$elf" "dist/$bin.bin"
+            # 0xFF, the erased state, in the gap below the option bytes: the
+            # .bin then holds what the .hex and the ELF leave unprogrammed there.
+            "$bindir/llvm-objcopy" -O binary --gap-fill 0xff "$elf" "dist/$bin.bin"
             "$bindir/llvm-objcopy" -O ihex "$elf" "dist/$bin.hex"
           done
           ls -la dist
@@ -338,6 +340,22 @@ jobs:
       # directory so it does not overwrite the lean ELF.
       - name: Build the defmt bootloader ELF (loaded by bootloader.robot's log-line case)
         run: cargo build --release --target thumbv7em-none-eabihf -p bootloader --features defmt --target-dir target/defmt
+      # The debug flavor is the one flashed over SWD on the bench, so its option
+      # bytes get the same check as the shipped image's (firmware-build job).
+      - name: OFS byte-check — defmt bootloader, flash 0x400..0x43F (brick risk)
+        run: |
+          host="$(rustc -vV | sed -n 's/host: //p')"
+          objcopy="$(rustc --print sysroot)/lib/rustlib/$host/bin/llvm-objcopy"
+          "$objcopy" -O binary --only-section=.ofs \
+            target/defmt/thumbv7em-none-eabihf/release/bootloader "$RUNNER_TEMP/ofs-defmt.bin"
+          actual="$(xxd -p "$RUNNER_TEMP/ofs-defmt.bin" | tr -d '\n')"
+          expected="$(tr -d ' \r\n' < scripts/expected-ofs.txt)"
+          echo "expected: $expected"
+          echo "actual:   $actual"
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::The defmt bootloader's OFS bytes do not match the stock dump — this risks bricking the board (SPEC §1.5). See bootloader/src/ofs.rs."
+            exit 1
+          fi
 
       # Discover and run ALL renode/*.robot suites (smoke today; analog/serial/
       # bootloader added in parallel). The host shell expands the glob to files

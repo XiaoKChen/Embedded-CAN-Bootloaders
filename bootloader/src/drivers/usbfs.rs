@@ -149,6 +149,9 @@ const CTR_BSTS: u16 = 0x8000; // buffer status (read)
 
 /// BRDYSTS/BEMPSTS bit of the DCP (pipe 0).
 const PIPE0: u16 = 0x0001;
+/// The pipe bits of BRDYSTS/BEMPSTS (pipes 0..=9); bits 15:10 are reserved
+/// and written as 0 (TinyUSB `dcd_rusb2.c`: `0x3FF ^ bit`).
+const PIPE_STATUS_BITS: u16 = 0x03FF;
 
 /// EP0 (DCP) max packet size for full-speed control (USB 2.0); also the
 /// device descriptor's `bMaxPacketSize0`.
@@ -368,9 +371,10 @@ fn on_interrupt() {
     if is0 & INTSTS0_BEMP != 0 {
         let s = usb.bempsts.read().bits();
         // SAFETY: W0C — clear only the bits just read (0), preserve the rest
-        // (1), so a bit latched between the read and this write survives.
-        // R01UM0007 §28, BEMPSTS.
-        usb.bempsts.write(|w| unsafe { w.bits(!s) });
+        // (1), so a bit latched between the read and this write survives;
+        // 0 to the reserved bits. R01UM0007 §28, BEMPSTS.
+        usb.bempsts
+            .write(|w| unsafe { w.bits(!s & PIPE_STATUS_BITS) });
         if s & PIPE0 != 0 {
             flags |= F_EP0_BEMP;
         }
@@ -379,8 +383,9 @@ fn on_interrupt() {
         let enb = usb.brdyenb.read().bits();
         let s = usb.brdysts.read().bits() & enb;
         // SAFETY: W0C — clear only the fired-and-enabled bits (0), preserve
-        // the rest (1). R01UM0007 §28, BRDYSTS.
-        usb.brdysts.write(|w| unsafe { w.bits(!s) });
+        // the rest (1); 0 to the reserved bits. R01UM0007 §28, BRDYSTS.
+        usb.brdysts
+            .write(|w| unsafe { w.bits(!s & PIPE_STATUS_BITS) });
         if s & PIPE0 != 0 {
             flags |= F_EP0_BRDY;
         }

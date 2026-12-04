@@ -50,7 +50,7 @@
 use boot_logic::dfu_config::{self, DfuConfig};
 use boot_logic::image_meta::{
     staged_crc, update_start_plan, MetadataRecord, UpdateStart, PENDING_MARKER,
-    PENDING_MARKER_ADDR, VECTOR_UNIT_LEN,
+    PENDING_MARKER_ADDR, PENDING_MARKER_LEN, VECTOR_UNIT_LEN,
 };
 use boot_logic::memory_map::{APP_BASE, APP_BLOCK_COUNT, FLASH_BLOCK_SIZE, METADATA_ADDR};
 use boot_logic::protocol::{build_info_reply, Effect, Engine, Event, Output};
@@ -157,9 +157,14 @@ pub fn mark_update_pending(flash: &mut FlashLp) -> Result<(), FlashError> {
         flash.verify(APP_BASE, &ERASED_WORD)?;
     }
     flash.erase_block(METADATA_ADDR)?;
-    // `black_box` keeps the source on the stack: code flash is not readable
-    // while it is in P/E mode, and the constant itself lives there.
-    let marker = core::hint::black_box(PENDING_MARKER);
+    // The source must be in RAM: code flash is not readable while it is in
+    // P/E mode, and the constant itself lives there (the C++ fills a
+    // non-const stack array). A volatile write is a store the compiler has to
+    // make to this stack slot, so the address passed on cannot be folded back
+    // into the constant's.
+    let mut marker = [0; PENDING_MARKER_LEN];
+    // SAFETY: `marker` is a live local with no other borrow.
+    unsafe { core::ptr::from_mut(&mut marker).write_volatile(PENDING_MARKER) };
     flash.program_verified(PENDING_MARKER_ADDR, &marker)
 }
 

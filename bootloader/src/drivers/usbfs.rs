@@ -185,9 +185,11 @@ const F_EP0_BRDY: u16 = 1 << 6; // DCP OUT data received
 const F_EP0_BEMP: u16 = 1 << 7; // DCP IN packet sent
 const F_EP0: u16 = F_SETUP | F_EP0_BRDY | F_EP0_BEMP;
 
-/// What ends a data stage early: the host started a new control transfer, or
-/// reset the bus. Both stay latched for [`Usbfs::next_event`].
-const F_ABANDON: u16 = F_SETUP | F_RESET;
+/// What ends a data stage early: the host started a new control transfer,
+/// reset the bus, stopped talking (suspend), or went away (VBUS). Each stays
+/// latched for [`Usbfs::next_event`], so the task acts on it — a host that
+/// vanishes mid-stage does not leave it waiting on a packet.
+const F_ABANDON: u16 = F_SETUP | F_RESET | F_SUSPEND | F_VBUS_OFF;
 
 /// A single [`Waker`] slot guarded by the cortex-m PRIMASK critical section.
 struct WakerCell {
@@ -490,8 +492,9 @@ pub enum Event {
     Setup([u8; 8]),
 }
 
-/// The host started a new control transfer or reset the bus before the data
-/// stage finished; the new event is waiting in [`Usbfs::next_event`].
+/// The host started a new control transfer, reset or suspended the bus, or
+/// VBUS went, before the data stage finished; that event is waiting in
+/// [`Usbfs::next_event`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Abandoned;

@@ -1176,8 +1176,8 @@ mod tests {
     use super::*;
     use crate::crc32::crc32;
     use crate::image_meta::{
-        app_bootable, MetadataRecord, ReadError, IMAGE_META_MAGIC, METADATA_LEN, PENDING_MARKER,
-        PENDING_MARKER_ADDR,
+        app_bootable, update_start_plan, MetadataRecord, ReadError, UpdateStart, IMAGE_META_MAGIC,
+        METADATA_LEN, PENDING_MARKER, PENDING_MARKER_ADDR,
     };
     use crate::memory_map::{METADATA_ADDR, SRAM_END};
     use std::vec::Vec;
@@ -1214,7 +1214,10 @@ mod tests {
         fail_program: bool,
         fail_read: bool,
         fail_commit: bool,
+        /// The app-slot blocks the machine had erased, in order.
         erase_log: Vec<u32>,
+        /// How often `begin_update` erased the metadata block.
+        metadata_erases: u32,
     }
 
     impl FakeStorage {
@@ -1230,6 +1233,7 @@ mod tests {
                 fail_read: false,
                 fail_commit: false,
                 erase_log: Vec::new(),
+                metadata_erases: 0,
             }
         }
 
@@ -1278,6 +1282,8 @@ mod tests {
     }
 
     impl DfuStorage for FakeStorage {
+        /// What the firmware does (`can_update::mark_update_pending`): the
+        /// erases `update_start_plan` asks for, then the marker.
         fn begin_update(&mut self) -> Result<(), BeginError> {
             self.owner = false;
             if self.can_owns {
@@ -1287,10 +1293,16 @@ mod tests {
             if self.fail_begin {
                 return Err(BeginError::Flash);
             }
-            if !self.marker_present() || self.record().is_some() {
-                self.flash[META..].fill(0xFF);
-                self.write(PENDING_MARKER_ADDR as usize, &PENDING_MARKER);
+            let plan = update_start_plan(self).map_err(|_| BeginError::Flash)?;
+            if plan == UpdateStart::MarkerInPlace {
+                return Ok(());
             }
+            if plan == UpdateStart::EraseAppThenMetadata {
+                self.flash[APP..APP + BLOCK].fill(0xFF);
+            }
+            self.flash[META..].fill(0xFF);
+            self.metadata_erases += 1;
+            self.write(PENDING_MARKER_ADDR as usize, &PENDING_MARKER);
             Ok(())
         }
 
@@ -1543,19 +1555,28 @@ mod tests {
         assert!(!st.bootable());
     }
 
-    /// The marker of an interrupted update is kept, so a retry never passes
-    /// through a state the SP-word fallback would boot.
+    /// The marker of an interrupted update is kept — its block is not erased
+    /// a second time — so a retry never passes through a state the SP-word
+    /// fallback would boot. The next update, over the committed image, does
+    /// erase it: the record has to go.
     #[test]
     fn retried_download_keeps_the_marker() {
         let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
         download(&mut m, &mut st, &valid_image(BLOCK));
         assert!(m.abort(&mut st));
+        assert_eq!(st.metadata_erases, 1);
         let image = valid_image(BLOCK + 16);
         download(&mut m, &mut st, &image);
         assert!(st.marker_present());
+        assert_eq!(st.metadata_erases, 1, "the retry kept the marker's block");
         manifest(&mut m, &mut st);
         assert_eq!(st.record(), Some((image.len() as u32, crc32(&image))));
         assert!(st.bootable());
+
+        download(&mut m, &mut st, &image);
+        assert_eq!(st.metadata_erases, 2);
+        assert_eq!(st.record(), None);
+        assert!(st.marker_present() && !st.bootable());
     }
 
     #[test]

@@ -319,8 +319,9 @@ fn run_update_mode(board: board::Board, mode: EntryMode) -> ! {
             // USB DFU + LED blink are parked-mode only (SPEC §2.3 vs §2.5): the
             // C++ bootloader's CAN-only path runs neither. Both share the flash
             // mutex; `usb_dfu` also shares the config strings.
+            let [id0, id1, id2, id3] = board::unique_id();
             spawner.spawn(
-                usb_dfu::run(board.usbfs, flash, config)
+                usb_dfu::run(board.usbfs, id0, id1, id2, id3, flash, config)
                     .expect("usb_dfu pool empty: spawned twice"),
             );
             spawner

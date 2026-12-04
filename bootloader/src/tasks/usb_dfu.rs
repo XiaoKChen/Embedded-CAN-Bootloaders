@@ -8,11 +8,11 @@
 //!
 //! Owns:        the control-transfer sequencing on EP0 (SETUP, data stage, status stage), the
 //!              flash-backed [`DfuStorage`] implementation, the DFU side of the flash-owner
-//!              latch (`crate::FLASH_OWNER`) with its idle timeout, the read of the chip's
-//!              unique ID for the serial-number string, the LED interval changes and the
-//!              DETACH → drain → reset flow (SPEC §6.1).
+//!              latch (`crate::FLASH_OWNER`) with its idle timeout, the LED interval changes
+//!              and the DETACH → drain → reset flow (SPEC §6.1).
 //! Not here:    descriptors, request decoding and the DFU state machine (`boot_logic::dfu`);
-//!              the USBFS register layer (`drivers/usbfs.rs`); flash sequencing
+//!              the USBFS register layer (`drivers/usbfs.rs`); the read of the chip's unique
+//!              ID behind the serial-number string (`board.rs`); flash sequencing
 //!              (`drivers/flash_lp.rs`); the CAN session (`tasks/can_update.rs`); spawning
 //!              (`main.rs`).
 //! Invariants:  the DFU config block is never re-read here (R37 — `main` loads it once). A
@@ -255,23 +255,6 @@ impl DfuStorage for FlashDfuStorage {
 
 // --- The task ----------------------------------------------------------------
 
-/// The chip's unique ID words, read as FSP's `R_BSP_UniqueIdGet` reads them
-/// for the C++ bootloader's serial-number string: the factory flash holds, at
-/// `0x407F_B19C`, the address of a table whose offset `0x14` is the 16-byte
-/// ID (`BSP_FEATURE_BSP_UNIQUE_ID_POINTER`, FSP `ra4m1/bsp_feature.h`).
-fn unique_id() -> [u32; 4] {
-    const UNIQUE_ID_TABLE_POINTER: *const u32 = 0x407F_B19C as *const u32;
-    const UNIQUE_ID_OFFSET: u32 = 0x14;
-    // SAFETY: both are reads of the chip's factory-programmed, always-mapped
-    // flash information area, at the addresses FSP dereferences on every
-    // RA4M1; nothing writes there. Both are word-aligned: FSP reads the ID
-    // through a pointer to four `uint32_t` (`bsp_unique_id_t`).
-    unsafe {
-        let table = UNIQUE_ID_TABLE_POINTER.read_volatile();
-        ((table + UNIQUE_ID_OFFSET) as *const [u32; 4]).read_volatile()
-    }
-}
-
 /// The parked-mode USB DFU task: serve the bus until a DETACH-triggered
 /// system reset.
 ///
@@ -279,7 +262,10 @@ fn unique_id() -> [u32; 4] {
 /// run — `main::run_update_mode` does it pre-executor for both update tasks.
 /// `config` is the shared [`DfuConfig`]; the USB manufacturer/product strings
 /// come from it (R37), never re-read from data flash. The serial-number
-/// string is the chip's unique ID, as the C++ bootloader's.
+/// string is the chip's unique ID, as the C++ bootloader's: `id0`..`id3` are
+/// its four words (`board::unique_id`). They are four arguments because an
+/// array argument makes the spawn build this task's whole 4 KB future on the
+/// stack and copy it into the pool, where scalars are written in place.
 ///
 /// The machine's 2 KB window and the 2 KB control buffer live in this task's
 /// future, a static pool slot — SRAM, as the flash driver's source-in-RAM
@@ -287,12 +273,16 @@ fn unique_id() -> [u32; 4] {
 #[embassy_executor::task]
 pub async fn run(
     usbfs: ra4m1::USBFS,
+    id0: u32,
+    id1: u32,
+    id2: u32,
+    id3: u32,
     flash: &'static crate::FlashMutex,
     config: &'static DfuConfig,
 ) {
     let mut usb = Usbfs::new(usbfs);
     let mut device = Device {
-        dfu: DfuDevice::new(config, unique_id()),
+        dfu: DfuDevice::new(config, [id0, id1, id2, id3]),
         storage: FlashDfuStorage::new(flash),
         last_block: Instant::MIN,
         reset_at: Instant::MAX,

@@ -6,9 +6,10 @@
 //! need into [`Board`].
 //!
 //! Owns:        the single `Peripherals::steal()` of the PAC singletons, the pin choices (the
-//!              on-board LED, the USB FS pins), and the chip state every boot path starts from
+//!              on-board LED, the USB FS pins), the chip state every boot path starts from
 //!              — which is also what an application inherits at the jump
-//!              (`main::jump_to_app`).
+//!              (`main::jump_to_app`) — and the read of the chip's unique ID
+//!              ([`unique_id`]).
 //! Not here:    peripherals the drivers bring up themselves (CAN0, USBFS's rail registers, the
 //!              flash sequencer); they are acquired inside those drivers under their own
 //!              documented ownership rules (`drivers/`).
@@ -47,6 +48,18 @@ const PSEL_USB_FS: u8 = 0x13;
 const PRCR_UNLOCK_CLOCKS_AND_LPM: u16 = 0xA503;
 pub const PRCR_UNLOCK_LPM: u16 = 0xA502;
 pub const PRCR_LOCK: u16 = 0xA500;
+
+/// Address of the factory-programmed word that holds the address of the
+/// chip's information table, and the unique ID's offset in that table (FSP
+/// `ra4m1/bsp_feature.h`: `BSP_FEATURE_BSP_UNIQUE_ID_POINTER`,
+/// `BSP_FEATURE_BSP_UNIQUE_ID_OFFSET`).
+const UNIQUE_ID_TABLE_POINTER: usize = 0x407F_B19C;
+const UNIQUE_ID_OFFSET: u32 = 0x14;
+/// The unique ID is four 32-bit words (FSP `bsp_unique_id_t`).
+const UNIQUE_ID_WORDS: usize = 4;
+const UNIQUE_ID_LEN: u32 = 4 * UNIQUE_ID_WORDS as u32;
+/// What a word of unprogrammed flash reads.
+const ERASED_WORD: u32 = u32::MAX;
 
 /// Everything `main` needs after bring-up, split once at boot.
 pub struct Board {
@@ -103,6 +116,37 @@ pub fn init() -> Board {
         pmisc: p.PMISC,
         usbfs: p.USBFS,
     }
+}
+
+/// The chip's unique ID words, read as FSP's `R_BSP_UniqueIdGet` reads them
+/// for the C++ bootloader's USB serial-number string: the word at
+/// [`UNIQUE_ID_TABLE_POINTER`] is the address of a table whose offset
+/// [`UNIQUE_ID_OFFSET`] is the 16-byte ID.
+///
+/// All zero when that word is not a usable table address (erased, not
+/// word-aligned, or so high that the ID would wrap the address space): parked
+/// mode must come up on any chip, and a fault here would reset it forever.
+pub fn unique_id() -> [u32; UNIQUE_ID_WORDS] {
+    // SAFETY: a volatile read of one word of the chip's flash information
+    // area, which is mapped and readable in every operating mode and never
+    // written by this program; the address is a multiple of 4.
+    let table = unsafe { (UNIQUE_ID_TABLE_POINTER as *const u32).read_volatile() };
+    let id_fits = table
+        .checked_add(UNIQUE_ID_OFFSET + UNIQUE_ID_LEN)
+        .is_some();
+    if table == ERASED_WORD || !table.is_multiple_of(4) || !id_fits {
+        return [0; UNIQUE_ID_WORDS];
+    }
+    let word = |index: u32| {
+        // SAFETY: the address is word-aligned (`table` and the offset both
+        // are) and the four words end below the top of the address space
+        // (checked above). That the factory-programmed table address is
+        // mapped is the chip's guarantee, the one FSP's `R_BSP_UniqueIdGet`
+        // relies on for the same four reads; a volatile read of it aliases
+        // no Rust object.
+        unsafe { ((table + UNIQUE_ID_OFFSET + 4 * index) as *const u32).read_volatile() }
+    };
+    [word(0), word(1), word(2), word(3)]
 }
 
 /// What FSP's start-up does before it raises the clock, in its order

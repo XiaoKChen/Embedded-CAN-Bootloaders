@@ -9,10 +9,11 @@
 //!
 //! Owns:        the USBFS device controller once a [`Usbfs`] is built, the `IEL1` ICU/NVIC slot
 //!              and its `#[no_mangle]` handler, and the ISR-to-task state (`STATE`).
-//! Not here:    the standard and DFU request handling (`tasks/usb_dfu.rs`); module-stop release,
-//!              the USB clock, SCKE ordering and the USB LDO (`usb_rail.rs`); every pipe other
-//!              than the DCP (not built: the C++ bootloader's descriptors declare no endpoint
-//!              either).
+//! Not here:    the standard and DFU request handling (`tasks/usb_dfu.rs`,
+//!              `boot_logic::dfu`); the USB clock and the USB pin functions (`board::init`,
+//!              on every boot path); module-stop release, SCKE ordering and the USB LDO
+//!              (`usb_rail.rs`); every pipe other than the DCP (not built: the C++
+//!              bootloader's descriptors declare no endpoint either).
 //! Invariants:  `usb_rail::power_up_transceiver_rail` runs before [`Usbfs::enable`], and
 //!              `board::init` has routed P407 to USB_VBUS (VBUS detection reads that pin); this
 //!              driver never touches MSTPCRB or VDCEN. [`Usbfs::enable`] runs once: after it the
@@ -20,14 +21,15 @@
 //!              pull-up follows VBUS. INTSTS0/BRDYSTS/BEMPSTS are write-0-to-clear (see below).
 //!              One task owns the [`Usbfs`] and awaits one of its futures at a time.
 //! Concurrency: the ISR stays minimal (rules/embassy.md): it acknowledges the status bits,
-//!              records them in `STATE.flags` (a lock-free `AtomicU16`) and wakes the one
-//!              waiting task; FIFO data moves in the async methods. Waker storage uses
+//!              makes the D+ pull-up follow VBUS, records the events in `STATE.flags` (a
+//!              lock-free `AtomicU16`) and wakes the one waiting task; FIFO data moves in the
+//!              async methods. Waker storage uses
 //!              `cortex_m::interrupt::{free, Mutex}` (single-core PRIMASK). USB runs at NVIC
 //!              priority 0xC0, above the time driver's 0xF0.
 //! Errors:      a data stage the host gave up on reports [`Abandoned`]; bounded hardware
 //!              handshakes fall through on timeout instead of wedging.
-//! Depends on:  the `ra4m1` PAC, `drivers::usb_rail` (must have run).
-//! See also:    `tasks/usb_dfu.rs`; `usb_rail.rs`; docs/plan.md §4, §5.3.
+//! Depends on:  the `ra4m1` PAC; `board::init` and `drivers::usb_rail` (must have run).
+//! See also:    `tasks/usb_dfu.rs`; `usb_rail.rs`; `board.rs`; docs/plan.md §4, §5.3.
 //!
 //! # Register-recipe map (TinyUSB DCD → this file)
 //!
@@ -54,7 +56,9 @@
 //!
 //! # Power-up ordering (compatible with `usb_rail`, never duplicated)
 //!
-//! [`usb_rail::power_up_transceiver_rail`](crate::drivers::usb_rail) must run
+//! `board::init` starts the USB clock (UCLK) on every boot path; no USBFS
+//! operational register is reachable without it.
+//! [`usb_rail::power_up_transceiver_rail`](crate::drivers::usb_rail) must then run
 //! **before** this driver: it releases USBFS module-stop (MSTPCRB.MSTPB11),
 //! sets SYSCFG.SCKE, and turns on the USB LDO (USBMC.VDCEN). Parked mode
 //! always runs it before CAN init (SPEC §5.3, R33). This driver re-asserts

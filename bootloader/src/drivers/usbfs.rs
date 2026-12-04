@@ -164,6 +164,13 @@ pub const EP0_MAX_PACKET_SIZE: usize = 64;
 /// true. Not a protocol wait, so it is not a no-blocking-rule violation.
 const HANDSHAKE_SPINS: u32 = 10_000;
 
+/// How often [`Usbfs::next_event`] reads the request registers before it
+/// serves what it has. One repeat is all a bus can cause: a read takes under
+/// a microsecond, and two SETUP transactions are more than ten apart at full
+/// speed. If the bound is ever reached VALID and the SETUP flag are still
+/// set, so the newest request is served by the next call.
+const SETUP_READ_ATTEMPTS: u32 = 4;
+
 // ---------------------------------------------------------------------------
 // Shared ISR ↔ task state
 // ---------------------------------------------------------------------------
@@ -624,21 +631,36 @@ impl Usbfs {
             // SAFETY: BCLR write-only control bit.
             usb.cfifoctr.write(|w| unsafe { w.bits(FIFOCTR_BCLR) });
             // The 8 setup bytes live in the request registers, little-endian.
-            let words = [
-                usb.usbreq.read().bits(),
-                usb.usbval.read().bits(),
-                usb.usbindx.read().bits(),
-                usb.usbleng.read().bits(),
-            ];
+            // The host may give a request up and send the next at any time,
+            // so VALID is acknowledged before the read and the read repeated
+            // while a newer SETUP has set it again: the four words then
+            // belong to one request, the latest. TinyUSB reads first and
+            // acknowledges after, which can mix two requests.
+            let mut words = [0; 4];
+            for _ in 0..SETUP_READ_ATTEMPTS {
+                // SAFETY: documented whole-register W0C write: 0 to VALID,
+                // 1 to every other bit.
+                usb.intsts0.write(|w| unsafe { w.bits(!INTSTS0_VALID) });
+                // A SETUP latched up to here is in the registers by now, so
+                // this read serves it: dropping its flag keeps it from being
+                // served a second time. One that arrives later sets VALID
+                // and its flag again. A fresh SETUP also voids any
+                // half-finished data stage from before.
+                take_flags(F_EP0);
+                words = [
+                    usb.usbreq.read().bits(),
+                    usb.usbval.read().bits(),
+                    usb.usbindx.read().bits(),
+                    usb.usbleng.read().bits(),
+                ];
+                if usb.intsts0.read().bits() & INTSTS0_VALID == 0 {
+                    break;
+                }
+            }
             let mut pkt = [0u8; 8];
             for (pair, word) in pkt.chunks_exact_mut(2).zip(words) {
                 pair.copy_from_slice(&word.to_le_bytes());
             }
-            // Acknowledge the request: clear VALID (W0C: 0 to VALID, 1 else).
-            // SAFETY: documented whole-register W0C write.
-            usb.intsts0.write(|w| unsafe { w.bits(!INTSTS0_VALID) });
-            // A fresh SETUP voids any half-finished data stage from before.
-            take_flags(F_EP0_BRDY | F_EP0_BEMP);
             Poll::Ready(Event::Setup(pkt))
         })
         .await

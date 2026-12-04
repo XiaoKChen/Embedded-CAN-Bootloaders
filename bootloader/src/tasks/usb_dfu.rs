@@ -24,8 +24,9 @@
 //!              (`FlashOwner::Dfu`), taken at block 0 and given up by `boot_logic::dfu` at the
 //!              manifest, abort, any failure, bus reset and configuration change, and by this
 //!              task when VBUS goes or no block was accepted for `FLASH_OWNER_IDLE_TIMEOUT`.
-//!              That is the one device-side timeout: otherwise the device is a server parked
-//!              on host commands. The only exits are the DETACH reset and an external reset.
+//!              That and the DETACH drain are the device-side deadlines: otherwise the device
+//!              is a server parked on host commands. The only exits are the DETACH reset and
+//!              an external reset.
 //! Errors:      a request `boot_logic::dfu` does not serve stalls EP0; flash failures reach the
 //!              host as DFU status codes.
 //! Depends on:  `drivers::usbfs`, `boot_logic`, `flash_read`, `drivers::flash_lp`, `tasks::led`
@@ -52,7 +53,7 @@ use boot_logic::dfu::{
 use boot_logic::dfu_config::DfuConfig;
 use boot_logic::image_meta::{ImageRead, ReadError, VECTOR_UNIT_LEN};
 use boot_logic::memory_map::{APP_BASE, FLASH_BLOCK_SIZE};
-use embassy_time::{with_deadline, Duration, Instant, Timer};
+use embassy_time::{with_deadline, Duration, Instant};
 
 use crate::drivers::flash_lp::{FlashError, FlashLp, DATA_FLASH_BASE};
 use crate::drivers::usbfs::{Event, Usbfs, EP0_MAX_PACKET_SIZE};
@@ -66,9 +67,9 @@ const _: () = assert!(
     "the controller's DCP packet size must be the descriptors' bMaxPacketSize0"
 );
 
-/// How long USB stays up after DFU_DETACH before the system reset — lets the
-/// status stage complete and flushes RTT (C++ parity: "drain USB 100 ms →
-/// NVIC_SystemReset", SPEC §6.1).
+/// How long USB stays served after DFU_DETACH before the system reset — lets
+/// the status stage complete and flushes RTT (C++ parity: `tud_task` for
+/// `DFU_DETACH_DRAIN_MS`, then `NVIC_SystemReset`; SPEC §6.1).
 const DETACH_DRAIN: Duration = Duration::from_millis(100);
 
 /// The DFU device and what it acts on.
@@ -78,8 +79,9 @@ struct Device {
     /// When the last download block was accepted (the C++
     /// `dfu_last_block_ms`): the flash-owner idle timeout counts from here.
     last_block: Instant,
-    /// DFU_DETACH accepted: drain and reset.
-    detach: bool,
+    /// When to reset: [`DETACH_DRAIN`] after an accepted DFU_DETACH, never
+    /// (`Instant::MAX`) before one.
+    reset_at: Instant,
 }
 
 /// Serve one control transfer: decode the SETUP, run the data stage, answer.
@@ -147,7 +149,7 @@ async fn serve_setup(
         Accepted::Detach => {
             // SPEC §6.1 detach→reset: the task drains, then resets.
             info!("usb_dfu: DETACH — reset scheduled");
-            device.detach = true;
+            device.reset_at = Instant::now() + DETACH_DRAIN;
         }
     }
     usb.accept(false);
@@ -293,7 +295,7 @@ pub async fn run(
         dfu: DfuDevice::new(config, unique_id()),
         storage: FlashDfuStorage::new(flash),
         last_block: Instant::MIN,
-        detach: false,
+        reset_at: Instant::MAX,
     };
     let mut buf = [0u8; TRANSFER_SIZE];
 
@@ -306,47 +308,67 @@ pub async fn run(
     );
 
     loop {
-        // A download that goes silent must not lock the CAN transport out
-        // until a reset (the C++ `flash_ownership_timeouts`). Nothing is
-        // erased; the marker keeps the board parked until an update completes.
+        // What bounds the wait for the host:
+        //
+        // - after DFU_DETACH, the reset. Until then USB is served as before,
+        //   as the C++ keeps calling `tud_task`: the DETACH status stage
+        //   completes, and so does whatever the host still sends;
+        // - during a download, the flash-owner idle timeout (the C++
+        //   `flash_ownership_timeouts`): a download that goes silent must not
+        //   lock the CAN transport out until a reset. Nothing is erased; the
+        //   marker keeps the board parked until an update completes.
+        //
+        // Dropping the step at one of its awaits leaves at most an unfinished
+        // control transfer, which the host's next SETUP replaces; flash work
+        // has no await inside.
         let idle_deadline = if device.storage.owns_flash() {
             device.last_block + FLASH_OWNER_IDLE_TIMEOUT
         } else {
             Instant::MAX
         };
-        let Ok(event) = with_deadline(idle_deadline, usb.next_event()).await else {
-            warn!("usb_dfu: download stalled — flash released");
-            device.storage.release_flash();
-            continue;
+        // With neither, both are `Instant::MAX`, which never comes.
+        let reset_due = device.reset_at <= idle_deadline;
+        let deadline = if reset_due {
+            device.reset_at
+        } else {
+            idle_deadline
         };
-        match event {
-            Event::Setup(raw) => {
-                serve_setup(&mut usb, &mut device, &mut buf, raw).await;
-                if device.detach {
-                    // The DETACH status stage completes in hardware; then
-                    // reset into the boot decision, which validates and boots
-                    // the downloaded image (mirrors R13: never a direct jump
-                    // out of update mode).
-                    Timer::after(DETACH_DRAIN).await;
-                    info!("usb_dfu: DETACH drained — system reset");
-                    cortex_m::peripheral::SCB::sys_reset();
-                }
-            }
-            Event::Reset => device.dfu.bus_reset(&mut device.storage),
-            // A download cut off by unplug never completes. No LED change:
-            // the C++ stack gets no event for VBUS removal (TinyUSB's RUSB2
-            // driver only drops the pull-up), so its LED follows the suspend
-            // and the mount that come after.
-            Event::PowerRemoved => device.storage.release_flash(),
-            // C++ parity: `tud_suspend_cb` / `tud_resume_cb`, which TinyUSB
-            // calls only between a SETUP and the next bus reset.
-            Event::Suspend if device.dfu.connected() => {
-                led::set_blink_interval(led::BLINK_SUSPENDED_MS);
-            }
-            Event::Resume if device.dfu.connected() => {
-                led::set_blink_interval(led::BLINK_MOUNTED_MS);
-            }
-            Event::Suspend | Event::Resume => {}
+        if with_deadline(deadline, serve_event(&mut usb, &mut device, &mut buf))
+            .await
+            .is_ok()
+        {
+            continue;
         }
+        if reset_due {
+            // Reset into the boot decision, which validates and boots the
+            // downloaded image (mirrors R13: never a direct jump out of
+            // update mode).
+            info!("usb_dfu: DETACH drained — system reset");
+            cortex_m::peripheral::SCB::sys_reset();
+        }
+        warn!("usb_dfu: download stalled — flash released");
+        device.storage.release_flash();
+    }
+}
+
+/// Serve the next bus event or control transfer.
+async fn serve_event(usb: &mut Usbfs, device: &mut Device, buf: &mut [u8; TRANSFER_SIZE]) {
+    match usb.next_event().await {
+        Event::Setup(raw) => serve_setup(usb, device, buf, raw).await,
+        Event::Reset => device.dfu.bus_reset(&mut device.storage),
+        // A download cut off by unplug never completes. No LED change: the
+        // C++ stack gets no event for VBUS removal (TinyUSB's RUSB2 driver
+        // only drops the pull-up), so its LED follows the suspend and the
+        // mount that come after.
+        Event::PowerRemoved => device.storage.release_flash(),
+        // C++ parity: `tud_suspend_cb` / `tud_resume_cb`, which TinyUSB calls
+        // only between a SETUP and the next bus reset.
+        Event::Suspend if device.dfu.connected() => {
+            led::set_blink_interval(led::BLINK_SUSPENDED_MS);
+        }
+        Event::Resume if device.dfu.connected() => {
+            led::set_blink_interval(led::BLINK_MOUNTED_MS);
+        }
+        Event::Suspend | Event::Resume => {}
     }
 }

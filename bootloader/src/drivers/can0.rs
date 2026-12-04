@@ -19,7 +19,9 @@
 //!              pre-executor. No ISR touches CAN0 or MSTPCRB.
 //! Errors:      [`CanError`]; bus-off self-recovers through a full re-init (R31).
 //! Depends on:  `ra4m1_embassy` (`clocks`, `pfs`), `embedded_can`.
-//! See also:    `tasks/can_update.rs`; `usb_rail.rs`; SPEC §5.2.
+//! See also:    `tasks/can_update.rs`; `usb_rail.rs`; SPEC §5.2; `memory.x` (`.boot_low`: the
+//!              functions marked `.text.boot_low` here link into the flash below the option
+//!              bytes, and the link fails if they outgrow it).
 
 use embedded_can::{Id, StandardId};
 use ra4m1_embassy::{clocks, pfs};
@@ -278,6 +280,8 @@ impl Can0 {
     /// The full SPEC §5.2 bring-up recipe. Also the R31 bus-off recovery
     /// path: entering reset mode clears the latched bus-off condition and
     /// the error counters.
+    #[link_section = ".text.boot_low"]
+    #[inline(never)]
     fn init_hw(&self) -> Result<(), CanError> {
         // SAFETY: transient re-acquisition of the PAC singletons for MSTP
         // and the P102/P103 pin mux. MSTPCRB's read-modify-write cannot
@@ -387,6 +391,8 @@ impl Can0 {
 
     /// SPEC §5.2 mode sequencing: clear SLPM, request CTLR.CANM, poll STR
     /// until RSTST/HLTST/SLPST mirror the request (bounded).
+    #[link_section = ".text.boot_low"]
+    #[inline(never)]
     fn set_mode(&self, mode: CanMode) -> Result<(), CanError> {
         self.can.ctlr.modify(|_, w| {
             let w = w.slpm()._0();
@@ -466,6 +472,8 @@ impl Can0 {
     ///
     /// The C driver validated id/dlc/data here; [`Frame`]'s invariants
     /// make bad arguments unrepresentable instead.
+    #[link_section = ".text.boot_low"]
+    #[inline(never)]
     pub fn send(&mut self, frame: &Frame) -> Result<(), CanError> {
         if self.can.str.read().bost().is_1() {
             return Err(self.recover_bus_off());

@@ -29,7 +29,9 @@
 //! Errors:      a data stage the host gave up on reports [`Abandoned`]; bounded hardware
 //!              handshakes fall through on timeout instead of wedging.
 //! Depends on:  the `ra4m1` PAC; `board::init` and `drivers::usb_rail` (must have run).
-//! See also:    `tasks/usb_dfu.rs`; `usb_rail.rs`; `board.rs`; docs/plan.md §4, §5.3.
+//! See also:    `tasks/usb_dfu.rs`; `usb_rail.rs`; `board.rs`; docs/plan.md §4, §5.3;
+//!              `memory.x` (`.boot_low`: the functions marked `.text.boot_low` here link into
+//!              the flash below the option bytes, and the link fails if they outgrow it).
 //!
 //! # Register-recipe map (TinyUSB DCD → this file)
 //!
@@ -401,6 +403,7 @@ fn on_interrupt() {
 /// overriding `device.x`'s weak `PROVIDE(IEL1 = DefaultHandler)` — pulled
 /// into the link by `time_driver::__INTERRUPTS[1]`, which references `IEL1`.
 #[no_mangle]
+#[link_section = ".text.boot_low"]
 extern "C" fn IEL1() {
     // Clear the ICU IELSR IR request flag AT ENTRY, before servicing the
     // peripheral. The USBFS combined event is high-rate/level-like (SOF every
@@ -449,6 +452,8 @@ fn dcpctr_write(val: u16) {
 ///
 /// Called from [`on_interrupt`], and from [`Usbfs::enable`] with interrupts
 /// masked: the SYSCFG read-modify-write must not be interleaved.
+#[link_section = ".text.boot_low"]
+#[inline(never)]
 fn follow_vbus(usb: &ra4m1::usbfs::RegisterBlock) -> bool {
     let present = usb.intsts0.read().bits() & INTSTS0_VBSTS != 0;
     usb.syscfg.modify(|_, w| w.dprpu().bit(present));

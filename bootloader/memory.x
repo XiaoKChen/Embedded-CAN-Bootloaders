@@ -6,27 +6,36 @@
  * below the application slot, the same region the C++ bootloader occupies.
  *
  * Owns:        the bootloader's FLASH/RAM regions, `__bootloader_flash_end`, the `.ofs`
- *              option-setting section placement, the `_stext` bump past it, and the
- *              `.flash_lp_anchor` GC root.
+ *              option-setting section placement, the `_stext` bump past it, the `.boot_low`
+ *              section that puts code in the hole below `.ofs`, and the `.flash_lp_anchor`
+ *              GC root.
  * Not here:    the option words' values (bootloader/src/ofs.rs); the partition constants the
  *              code uses (crates/boot-logic/src/memory_map.rs); the app slot's own partition
- *              (demo-app/memory.x).
+ *              (demo-app/memory.x); which functions go in `.boot_low` (each one names
+ *              `.text.boot_low` itself: bootloader/src/drivers/can0.rs and usbfs.rs).
  * Invariants:  `.ofs` sits at flash 0x400 and is exactly 64 bytes (ASSERTed below; brick risk,
- *              SPEC §1.5). The shipped (default-feature) image ends at or below 0x4000
+ *              SPEC §1.5). `.boot_low` ends at or below `.ofs` (ASSERTed below), in both
+ *              flavors. The shipped (default-feature) image ends at or below 0x4000
  *              (`BOOT_SIZE` = `APP_BASE`): the 16 KB FLASH region makes the linker refuse a
  *              larger one. The bootloader never hands RAM to the app; the app re-owns all
  *              32 KB after the jump.
  * See also:    bootloader/src/ofs.rs; bootloader/src/drivers/flash_lp.rs; bootloader/build.rs;
- *              bootloader/Cargo.toml (`defmt` feature).
+ *              bootloader/Cargo.toml (`defmt` feature, the `ra4m1-embassy` pin).
  *
  * Flash layout:
  *
  *   0x0000_0000 .vector_table  cortex-m-rt: SP + reset + 14 exceptions
- *                              (0x40) + 240 default IRQ vectors (0x3C0)
- *                              = exactly 0x400 bytes
+ *                              (0x40) + the 32 ICU interrupt vectors of
+ *                              ra4m1-embassy's `__INTERRUPTS` (0x80)
+ *                              = 0xC0 bytes; the RA4M1's NVIC has no line
+ *                              past them
+ *   0x0000_00C0 .boot_low      the functions marked `.text.boot_low`, in the
+ *                              832 B up to the option words (the C++
+ *                              bootloader's BOOT_LOW_FLASH); the link fails
+ *                              if they do not fit
  *   0x0000_0400 .ofs           OFS0/OFS1/Security-MPU words (src/ofs.rs,
  *                              SPEC §1.5 -- brick risk, byte-checked in CI)
- *   0x0000_0440 .text          _stext moved past the option words
+ *   0x0000_0440 .text          _stext, right after the option words
  *   ...
  *   0x0000_4000                end of the 16 KB bootloader region; the app
  *                              slot starts here (`APP_BASE`)
@@ -54,20 +63,38 @@ MEMORY
  * floor cannot drift from the FLASH length above. */
 __bootloader_flash_end = ORIGIN(FLASH) + LENGTH(FLASH);
 
-/* Code resumes after the option/ID words; overrides the PROVIDE(_stext =
- * end of .vector_table) default in cortex-m-rt's link.x. */
-_stext = ORIGIN(FLASH) + 0x440;
+/* `.text` resumes right after the option words; overrides the
+ * PROVIDE(_stext = end of .vector_table) default in cortex-m-rt's link.x.
+ * Derived from `.ofs`, whose address and size the ASSERTs below pin, so no
+ * second copy of either number exists to drift. */
+_stext = ADDR(.ofs) + SIZEOF(.ofs);
 
-/* Option-setting words at their hardware-mandated flash address
- * (R01UM0007, Option-Setting Memory: OFS0 at 0x400, OFS1 at 0x404,
- * Security-MPU words through 0x43F). */
 SECTIONS
 {
+  /* Bootloader code in the hole between the end of the vector table and the
+   * option words, which would otherwise be zero fill. It starts where
+   * `.vector_table` ends (it has no address of its own) and must end at or
+   * below `.ofs` (ASSERTed below). A function opts in with
+   * `#[link_section = ".text.boot_low"]` and `#[inline(never)]`; this
+   * statement comes before `.text` in the final script, so it takes that
+   * input section before link.x's `*(.text .text.*)` can. */
+  .boot_low :
+  {
+    *(.text.boot_low);
+  } > FLASH
+
+  /* Option-setting words at their hardware-mandated flash address
+   * (R01UM0007, Option-Setting Memory: OFS0 at 0x400, OFS1 at 0x404,
+   * Security-MPU words through 0x43F). */
   .ofs ORIGIN(FLASH) + 0x400 :
   {
     KEEP(*(.ofs));
   } > FLASH
 } INSERT AFTER .vector_table;
+
+ASSERT(ADDR(.boot_low) + SIZEOF(.boot_low) <= ADDR(.ofs), "
+ERROR(memory.x): .boot_low (the `.text.boot_low` functions below the option
+bytes) runs into .ofs at flash 0x400 — take a function out of that section.");
 
 ASSERT(ADDR(.ofs) == ORIGIN(FLASH) + 0x400, "
 ERROR(memory.x): the .ofs option-byte section must sit at flash 0x400 —

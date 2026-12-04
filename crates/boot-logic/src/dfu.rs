@@ -96,7 +96,7 @@
 
 use crate::crc32::Crc32;
 use crate::dfu_config::{self, DfuConfig};
-use crate::image_meta::{check_staged, ImageError, ImageRead, VECTOR_UNIT_LEN};
+use crate::image_meta::{check_staged, ImageError, ImageRead, MIN_IMAGE_SIZE, VECTOR_UNIT_LEN};
 use crate::memory_map::{
     APP_BASE, APP_BLOCK_COUNT, APP_SLOT_SIZE, BOOT_SIZE, CODE_FLASH_SIZE, FLASH_BLOCK_SIZE,
     FLASH_WRITE_UNIT,
@@ -386,16 +386,21 @@ fn serial_number(unique_id: &[u32; 4]) -> [u8; SERIAL_LEN] {
     let mut text = [0; SERIAL_LEN];
     for (digits, word) in text.chunks_exact_mut(8).zip(unique_id) {
         for (digit, shift) in digits.iter_mut().zip((0..32).step_by(4).rev()) {
-            // Lossless: a nibble.
-            let nibble = (word >> shift) as u8 & 0xF;
-            *digit = if nibble < 10 {
-                b'0' + nibble
-            } else {
-                b'A' - 10 + nibble
-            };
+            // Masked to one hex digit, which is then the word's low byte.
+            let [nibble, ..] = (word >> shift & 0xF).to_le_bytes();
+            *digit = hex_digit(nibble);
         }
     }
     text
+}
+
+/// The upper-case hex digit of `nibble` (0..=15).
+fn hex_digit(nibble: u8) -> u8 {
+    if nibble < 10 {
+        b'0' + nibble
+    } else {
+        b'A' - 10 + nibble
+    }
 }
 
 /// A config-block name field (`DfuConfig::{manufacturer,product}` + its
@@ -982,13 +987,17 @@ impl DfuMachine {
         // The first block leaves its vector unit erased and keeps it for
         // the commit (the C++ `dfu_program_block`): the SP word reads erased
         // until then.
-        let held_back = if offset == 0 { VECTOR_UNIT_LEN } else { 0 };
+        // The vector unit is the image's first `MIN_IMAGE_SIZE` bytes.
+        let (held_back, program_at) = if offset == 0 {
+            (VECTOR_UNIT_LEN, MIN_IMAGE_SIZE)
+        } else {
+            (0, offset)
+        };
         let (head, body) = self.window[..padded].split_at(held_back);
         if let Ok(unit) = head.try_into() {
             self.vector_unit = unit;
         }
-        // Lossless: 0 or 8.
-        if !body.is_empty() && storage.program(offset + held_back as u32, body).is_err() {
+        if !body.is_empty() && storage.program(program_at, body).is_err() {
             return self.fail(storage, DfuStatus::ErrWrite);
         }
         self.received_crc.update(data);

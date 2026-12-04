@@ -583,10 +583,13 @@ impl Engine {
             // An image of only the vector unit: nothing to program yet.
             return self.on_program_done(true);
         }
-        // Lossless: skip ≤ 8.
-        Output::effect(Effect::Program {
-            offset: self.committed + skip as u32,
-        })
+        // Behind the vector unit, the image's first `MIN_IMAGE_SIZE` bytes.
+        let offset = if skip == 0 {
+            self.committed
+        } else {
+            MIN_IMAGE_SIZE
+        };
+        Output::effect(Effect::Program { offset })
     }
 
     fn on_verify(&mut self, frame: &[u8; 8]) -> Output {

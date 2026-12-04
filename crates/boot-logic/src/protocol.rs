@@ -925,8 +925,9 @@ mod tests {
 
     // ---- HELLO ----
 
+    /// The HELLO ACK is byte-exact and announces the slot size.
     #[test]
-    fn hello_ack_is_byte_exact_and_announces_slot_size() {
+    fn hello_ack_is_byte_exact() {
         let mut e = engine();
         let out = hello(&mut e);
         assert_eq!(out.reply, Some(hello_ack_bytes()));
@@ -934,8 +935,10 @@ mod tests {
         assert_eq!(e.phase(), Phase::Greeted);
     }
 
+    /// A HELLO with a bad protocol version is NAKed `ERR_STATE` and the phase
+    /// is kept.
     #[test]
-    fn hello_bad_version_naks_err_state_and_keeps_phase() {
+    fn hello_bad_version_is_refused() {
         let mut e = engine();
         for bad in [0x00, 0x02, 0xFF] {
             let out = e.handle_frame(CMD_ID, &[CMD_HELLO, bad, F, F, F, F, F, F]);
@@ -987,8 +990,10 @@ mod tests {
         assert_eq!(e.phase(), Phase::Greeted);
     }
 
+    /// A HELLO while an effect is outstanding restarts the session, and the
+    /// effect's stale completion is then ignored.
     #[test]
-    fn hello_during_pending_restarts_and_stale_completion_is_ignored() {
+    fn hello_restarts_during_pending_effect() {
         let mut e = engine();
         enter_transfer(&mut e, 16);
         let out = send_window(&mut e, &make_image(16), 0, 0);
@@ -1002,21 +1007,6 @@ mod tests {
 
     // ---- ID / DLC filtering ----
 
-    #[test]
-    fn foreign_id_frames_are_silently_ignored_in_every_phase() {
-        let mut e = engine();
-        for foreign in [0x000u16, 0x79F, 0x7FF] {
-            assert_eq!(e.handle_frame(foreign, &hello_frame()), Output::none());
-        }
-        assert_eq!(e.phase(), Phase::Idle);
-        enter_transfer(&mut e, 100);
-        assert_eq!(
-            e.handle_frame(0x79F, &data_frame(0, &[1, 2, 3, 4, 5, 6])),
-            Output::none()
-        );
-        assert_eq!(e.phase(), Phase::Transfer);
-    }
-
     /// Asserts the frame is not a protocol frame: no reply, no effect, no
     /// state change, and not counted as protocol activity.
     fn assert_ignored(e: &mut Engine, data: &[u8]) {
@@ -1028,6 +1018,23 @@ mod tests {
 
     mod frame_filter {
         use super::*;
+
+        /// Frames on any ID but the command ID are silently ignored, in `Idle` and
+        /// mid-transfer alike.
+        #[test]
+        fn ignores_foreign_id_frames() {
+            let mut e = engine();
+            for foreign in [0x000u16, 0x79F, 0x7FF] {
+                assert_eq!(e.handle_frame(foreign, &hello_frame()), Output::none());
+            }
+            assert_eq!(e.phase(), Phase::Idle);
+            enter_transfer(&mut e, 100);
+            assert_eq!(
+                e.handle_frame(0x79F, &data_frame(0, &[1, 2, 3, 4, 5, 6])),
+                Output::none()
+            );
+            assert_eq!(e.phase(), Phase::Transfer);
+        }
 
         /// A frame of any length but 8 bytes is not a protocol frame.
         #[test]
@@ -1338,8 +1345,11 @@ mod tests {
 
     // ---- phase-order enforcement ----
 
+    /// Every command in every phase where it is out of order is NAKed
+    /// `ERR_STATE` (DATA, no protocol frame there, draws nothing) and the
+    /// phase stays.
     #[test]
-    fn every_command_in_every_wrong_phase_naks_err_state() {
+    fn wrong_phase_naks_err_state() {
         // (frame, set of phases where it is accepted)
         let cases: [([u8; 8], &[Phase]); 5] = [
             (size_frame(100), &[Phase::Greeted]),
@@ -1413,8 +1423,9 @@ mod tests {
 
     // ---- SIZE bounds ----
 
+    /// SIZE 0 is NAKed `ERR_SIZE`.
     #[test]
-    fn size_zero_rejected_with_err_size() {
+    fn size_zero_rejected() {
         let mut e = engine();
         hello(&mut e);
         let out = e.handle_frame(CMD_ID, &size_frame(0));
@@ -1457,36 +1468,12 @@ mod tests {
         }
     }
 
-    // ---- ERASE ----
-
-    #[test]
-    fn erase_failure_naks_err_flash_and_allows_retry() {
-        let mut e = engine();
-        hello(&mut e);
-        e.handle_frame(CMD_ID, &size_frame(100));
-        assert_eq!(
-            e.handle_frame(CMD_ID, &erase_frame()).effect,
-            Some(Effect::EraseAll)
-        );
-        let out = e.handle(Event::EraseDone(false));
-        assert_eq!(out.reply, Some(nak_bytes(CMD_ERASE, ERR_FLASH, 0)));
-        assert_eq!(e.phase(), Phase::Sized);
-        // Retry succeeds.
-        assert_eq!(
-            e.handle_frame(CMD_ID, &erase_frame()).effect,
-            Some(Effect::EraseAll)
-        );
-        assert_eq!(
-            e.handle(Event::EraseDone(true)).reply,
-            Some(ack_bytes(CMD_ERASE, 0))
-        );
-        assert_eq!(e.phase(), Phase::Transfer);
-    }
-
     // ---- DATA windowing ----
 
+    /// A full block's window is 342 frames, and it is ACKed only after the
+    /// program completes.
     #[test]
-    fn full_block_window_is_342_frames_and_acks_after_program() {
+    fn full_block_acks_after_program() {
         let img = make_image(2 * BLOCK_SIZE as usize);
         let mut e = engine();
         enter_transfer(&mut e, img.len() as u32);
@@ -1500,8 +1487,10 @@ mod tests {
         assert_eq!(e.phase(), Phase::Transfer);
     }
 
+    /// The final frame of a full block is clamped to the 2 bytes that still
+    /// fit the block.
     #[test]
-    fn final_frame_of_full_block_is_clamped_to_2_bytes() {
+    fn final_frame_clamped_to_block() {
         // Frame 342 carries 6 payload bytes but only 2 fit the block; the
         // extra 4 must be dropped, not straddled into the next block.
         let img = make_image(2 * BLOCK_SIZE as usize);
@@ -1526,8 +1515,9 @@ mod tests {
         );
     }
 
+    /// A short final block is padded to the write unit with `0xFF`.
     #[test]
-    fn short_final_block_pads_to_write_unit_with_0xff() {
+    fn short_final_block_is_padded() {
         let len = BLOCK_SIZE as usize + 10;
         let img = make_image(len);
         let mut e = engine();
@@ -1620,54 +1610,89 @@ mod tests {
 
     // ---- seq errors & rewind ----
 
-    #[test]
-    fn wrong_seq_naks_rewind_target_and_stale_burst_keeps_naking() {
-        let img = make_image(2 * BLOCK_SIZE as usize);
-        let mut e = engine();
-        enter_transfer(&mut e, img.len() as u32);
-        transfer_first_block(&mut e, &img);
-        // Window 1 starts at seq 86. Send two good frames, then skip one.
-        assert_eq!(
-            e.handle_frame(CMD_ID, &data_frame(86, &img[2048..2054])),
-            Output::none()
-        );
-        assert_eq!(
-            e.handle_frame(CMD_ID, &data_frame(87, &img[2054..2060])),
-            Output::none()
-        );
-        // Frame seq 88 lost; 89 arrives.
-        let out = e.handle_frame(CMD_ID, &data_frame(89, &img[2066..2072]));
-        assert_eq!(out.reply, Some(nak_bytes(CMD_DATA, ERR_SEQ, 86)));
-        // Every further stale frame NAKs the same rewind target.
-        for seq in [90u8, 91, 92] {
-            let out = e.handle_frame(CMD_ID, &data_frame(seq, &[0; 6]));
-            assert_eq!(out.reply, Some(nak_bytes(CMD_DATA, ERR_SEQ, 86)));
-        }
-        // Retransmission from the window start completes the block; the
-        // completed block 0 stayed counted (index is 1).
-        let out = send_window(&mut e, &img, 2048, 86);
-        assert_eq!(out.effect, Some(Effect::Program { offset: 2048 }));
-        assert_eq!(e.window(), &img[2048..4096]);
-        let ack = e.handle(Event::ProgramDone(true));
-        assert_eq!(ack.reply, Some(ack_bytes(CMD_DATA, 171)));
-        assert_eq!(e.phase(), Phase::Transferred);
-    }
+    mod seq_error {
+        use super::*;
 
-    #[test]
-    fn lost_window_ack_resend_naks_to_next_window_start() {
-        // Host resends a window whose ACK was lost; the device must NAK
-        // ERR_SEQ pointing at the NEXT window's start seq ("advance", §4.8).
-        let img = make_image(2 * BLOCK_SIZE as usize);
-        let mut e = engine();
-        enter_transfer(&mut e, img.len() as u32);
-        transfer_first_block(&mut e, &img); // window 0 committed, ACK "lost"
-        let out = e.handle_frame(CMD_ID, &data_frame(0, &img[..6]));
-        assert_eq!(out.reply, Some(nak_bytes(CMD_DATA, ERR_SEQ, 86)));
-        assert_eq!(e.phase(), Phase::Transfer);
+        /// A wrong seq is NAKed `ERR_SEQ` with the rewind target (the window's
+        /// start seq), and every frame of the stale burst behind it draws the
+        /// same NAK.
+        #[test]
+        fn naks_rewind_target_repeatedly() {
+            let img = make_image(2 * BLOCK_SIZE as usize);
+            let mut e = engine();
+            enter_transfer(&mut e, img.len() as u32);
+            transfer_first_block(&mut e, &img);
+            // Window 1 starts at seq 86. Send two good frames, then skip one.
+            assert_eq!(
+                e.handle_frame(CMD_ID, &data_frame(86, &img[2048..2054])),
+                Output::none()
+            );
+            assert_eq!(
+                e.handle_frame(CMD_ID, &data_frame(87, &img[2054..2060])),
+                Output::none()
+            );
+            // Frame seq 88 lost; 89 arrives.
+            let out = e.handle_frame(CMD_ID, &data_frame(89, &img[2066..2072]));
+            assert_eq!(out.reply, Some(nak_bytes(CMD_DATA, ERR_SEQ, 86)));
+            // Every further stale frame NAKs the same rewind target.
+            for seq in [90u8, 91, 92] {
+                let out = e.handle_frame(CMD_ID, &data_frame(seq, &[0; 6]));
+                assert_eq!(out.reply, Some(nak_bytes(CMD_DATA, ERR_SEQ, 86)));
+            }
+            // Retransmission from the window start completes the block; the
+            // completed block 0 stayed counted (index is 1).
+            let out = send_window(&mut e, &img, 2048, 86);
+            assert_eq!(out.effect, Some(Effect::Program { offset: 2048 }));
+            assert_eq!(e.window(), &img[2048..4096]);
+            let ack = e.handle(Event::ProgramDone(true));
+            assert_eq!(ack.reply, Some(ack_bytes(CMD_DATA, 171)));
+            assert_eq!(e.phase(), Phase::Transferred);
+        }
+
+        /// A window resent because its ACK was lost is NAKed `ERR_SEQ` with the
+        /// next window's start seq.
+        #[test]
+        fn resent_window_naks_next_start() {
+            // Host resends a window whose ACK was lost; the device must NAK
+            // ERR_SEQ pointing at the NEXT window's start seq ("advance", §4.8).
+            let img = make_image(2 * BLOCK_SIZE as usize);
+            let mut e = engine();
+            enter_transfer(&mut e, img.len() as u32);
+            transfer_first_block(&mut e, &img); // window 0 committed, ACK "lost"
+            let out = e.handle_frame(CMD_ID, &data_frame(0, &img[..6]));
+            assert_eq!(out.reply, Some(nak_bytes(CMD_DATA, ERR_SEQ, 86)));
+            assert_eq!(e.phase(), Phase::Transfer);
+        }
     }
 
     mod flash_failure {
         use super::*;
+
+        /// A failed erase NAKs `ERR_FLASH` and keeps the phase, so the ERASE can be
+        /// retried.
+        #[test]
+        fn erase_allows_a_retry() {
+            let mut e = engine();
+            hello(&mut e);
+            e.handle_frame(CMD_ID, &size_frame(100));
+            assert_eq!(
+                e.handle_frame(CMD_ID, &erase_frame()).effect,
+                Some(Effect::EraseAll)
+            );
+            let out = e.handle(Event::EraseDone(false));
+            assert_eq!(out.reply, Some(nak_bytes(CMD_ERASE, ERR_FLASH, 0)));
+            assert_eq!(e.phase(), Phase::Sized);
+            // Retry succeeds.
+            assert_eq!(
+                e.handle_frame(CMD_ID, &erase_frame()).effect,
+                Some(Effect::EraseAll)
+            );
+            assert_eq!(
+                e.handle(Event::EraseDone(true)).reply,
+                Some(ack_bytes(CMD_ERASE, 0))
+            );
+            assert_eq!(e.phase(), Phase::Transfer);
+        }
 
         /// A failed program NAKs `ERR_FLASH` and ends the session: only HELLO is
         /// accepted next.
@@ -1709,8 +1734,10 @@ mod tests {
 
     // ---- seq wrap over a full 119-block image ----
 
+    /// Seq wrap over a full 119-block image: every window starts at seq
+    /// 86·k mod 256, and the 119 start seqs are pairwise distinct.
     #[test]
-    fn seq_wrap_geometry_full_119_block_image() {
+    fn window_start_seqs_stay_unique() {
         let img = make_image(APP_SLOT_SIZE as usize); // 243,712 B = 119 blocks
         let mut e = engine();
         enter_transfer(&mut e, APP_SLOT_SIZE);
@@ -1748,24 +1775,42 @@ mod tests {
 
     // ---- VERIFY / metadata / GO ----
 
-    #[test]
-    fn verify_match_writes_metadata_then_acks() {
-        let mut e = engine_in_phase(Phase::Transferred);
-        let out = e.handle_frame(CMD_ID, &verify_frame(0xCAFE_F00D));
-        assert_eq!(out.effect, Some(Effect::ComputeCrc { len: 16 }));
-        assert_eq!(out.reply, None);
-        let out = e.handle(Event::CrcResult(0xCAFE_F00D));
-        assert_eq!(
-            out.effect,
-            Some(Effect::Commit {
-                image_size: 16,
-                image_crc: 0xCAFE_F00D
-            })
-        );
-        assert_eq!(out.reply, None, "no ACK before the metadata commit");
-        let out = e.handle(Event::CommitDone(true));
-        assert_eq!(out.reply, Some(ack_bytes(CMD_VERIFY, 0)));
-        assert_eq!(e.phase(), Phase::Verified);
+    mod verify_crc {
+        use super::*;
+
+        /// A matching CRC writes the metadata (the commit) and only then ACKs
+        /// VERIFY.
+        #[test]
+        fn match_commits_then_acks() {
+            let mut e = engine_in_phase(Phase::Transferred);
+            let out = e.handle_frame(CMD_ID, &verify_frame(0xCAFE_F00D));
+            assert_eq!(out.effect, Some(Effect::ComputeCrc { len: 16 }));
+            assert_eq!(out.reply, None);
+            let out = e.handle(Event::CrcResult(0xCAFE_F00D));
+            assert_eq!(
+                out.effect,
+                Some(Effect::Commit {
+                    image_size: 16,
+                    image_crc: 0xCAFE_F00D
+                })
+            );
+            assert_eq!(out.reply, None, "no ACK before the metadata commit");
+            let out = e.handle(Event::CommitDone(true));
+            assert_eq!(out.reply, Some(ack_bytes(CMD_VERIFY, 0)));
+            assert_eq!(e.phase(), Phase::Verified);
+        }
+
+        /// A CRC mismatch is NAKed `ERR_CRC` and the metadata is never written.
+        #[test]
+        fn mismatch_never_commits() {
+            let mut e = engine_in_phase(Phase::Transferred);
+            let out = e.handle_frame(CMD_ID, &verify_frame(0x1111_1111));
+            assert_eq!(out.effect, Some(Effect::ComputeCrc { len: 16 }));
+            let out = e.handle(Event::CrcResult(0x2222_2222));
+            assert_eq!(out.reply, Some(nak_bytes(CMD_VERIFY, ERR_CRC, 0)));
+            assert_eq!(out.effect, None, "metadata must stay erased on mismatch");
+            assert_eq!(e.phase(), Phase::Transferred);
+        }
     }
 
     mod verify_vectors {
@@ -1823,17 +1868,6 @@ mod tests {
                 assert_verify_refused(transferred_with_vectors(VALID_SP, entry));
             }
         }
-    }
-
-    #[test]
-    fn verify_mismatch_naks_err_crc_and_never_writes_metadata() {
-        let mut e = engine_in_phase(Phase::Transferred);
-        let out = e.handle_frame(CMD_ID, &verify_frame(0x1111_1111));
-        assert_eq!(out.effect, Some(Effect::ComputeCrc { len: 16 }));
-        let out = e.handle(Event::CrcResult(0x2222_2222));
-        assert_eq!(out.reply, Some(nak_bytes(CMD_VERIFY, ERR_CRC, 0)));
-        assert_eq!(out.effect, None, "metadata must stay erased on mismatch");
-        assert_eq!(e.phase(), Phase::Transferred);
     }
 
     mod ownership {
@@ -1920,8 +1954,10 @@ mod tests {
 
     // ---- power-loss ordering, asserted via the effect sequence ----
 
+    /// The effect sequence of a whole session proves the power-loss ordering:
+    /// erase before any program, the commit after the last program, reset last.
     #[test]
-    fn effect_sequence_proves_power_loss_ordering() {
+    fn effects_follow_power_loss_order() {
         let img = make_image(3000);
         let crc = 0xABCD_EF01u32;
         let mut e = engine();
@@ -1989,8 +2025,9 @@ mod tests {
 
     // ---- INFO ----
 
+    /// INFO returns `Effect::SendInfo` and never touches the session state.
     #[test]
-    fn info_returns_send_info_and_never_touches_session_state() {
+    fn info_leaves_session_untouched() {
         let img = make_image(2 * BLOCK_SIZE as usize);
         let mut e = engine();
         enter_transfer(&mut e, img.len() as u32);
@@ -2019,8 +2056,9 @@ mod tests {
         assert_eq!(frames[4], [0x00; 8]);
     }
 
+    /// An empty name gives a length of 0 and all-zero name frames.
     #[test]
-    fn info_reply_empty_name_is_all_zero_with_len_0() {
+    fn info_reply_zeroes_empty_name() {
         let frames = build_info_reply(&[]);
         assert_eq!(frames[0], [0x79, 0x07, 0, 0x01, 0xFF, 0xFF, 0xFF, 0xFF]);
         for frame in &frames[1..] {
@@ -2028,8 +2066,9 @@ mod tests {
         }
     }
 
+    /// A name of more than 32 bytes is clamped to 32.
     #[test]
-    fn info_reply_clamps_oversized_names_to_32_bytes() {
+    fn info_reply_clamps_long_names() {
         let name = [b'A'; 40];
         let frames = build_info_reply(&name);
         assert_eq!(frames[0][2], 32);
@@ -2040,52 +2079,61 @@ mod tests {
 
     // ---- robustness ----
 
-    #[test]
-    fn completion_events_with_nothing_pending_are_ignored() {
-        for phase in [
-            Phase::Idle,
-            Phase::Greeted,
-            Phase::Transfer,
-            Phase::Verified,
-        ] {
-            let mut e = engine_in_phase(phase);
-            for event in [
-                Event::EraseDone(true),
-                Event::EraseDone(false),
-                Event::ProgramDone(true),
-                Event::ProgramDone(false),
-                Event::CrcResult(0),
-                Event::CommitDone(true),
-                Event::CommitDone(false),
+    mod completion_events {
+        use super::*;
+
+        /// Completion events that arrive with no effect outstanding are ignored.
+        #[test]
+        fn ignored_with_nothing_pending() {
+            for phase in [
+                Phase::Idle,
+                Phase::Greeted,
+                Phase::Transfer,
+                Phase::Verified,
             ] {
-                assert_eq!(e.handle(event), Output::none());
-                assert_eq!(e.phase(), phase);
+                let mut e = engine_in_phase(phase);
+                for event in [
+                    Event::EraseDone(true),
+                    Event::EraseDone(false),
+                    Event::ProgramDone(true),
+                    Event::ProgramDone(false),
+                    Event::CrcResult(0),
+                    Event::CommitDone(true),
+                    Event::CommitDone(false),
+                ] {
+                    assert_eq!(e.handle(event), Output::none());
+                    assert_eq!(e.phase(), phase);
+                }
             }
+        }
+
+        /// A completion of another kind than the pending effect is ignored, and
+        /// the right one still resolves it.
+        #[test]
+        fn wrong_kind_ignored_while_pending() {
+            let mut e = engine();
+            hello(&mut e);
+            e.handle_frame(CMD_ID, &size_frame(16));
+            assert_eq!(
+                e.handle_frame(CMD_ID, &erase_frame()).effect,
+                Some(Effect::EraseAll)
+            );
+            // Wrong completion kinds must not resolve the pending erase.
+            assert_eq!(e.handle(Event::ProgramDone(true)), Output::none());
+            assert_eq!(e.handle(Event::CrcResult(1)), Output::none());
+            assert_eq!(e.handle(Event::CommitDone(true)), Output::none());
+            // The right one still does.
+            assert_eq!(
+                e.handle(Event::EraseDone(true)).reply,
+                Some(ack_bytes(CMD_ERASE, 0))
+            );
         }
     }
 
+    /// Commands that arrive while an effect is outstanding are NAKed
+    /// `ERR_STATE`, but INFO is still served.
     #[test]
-    fn mismatched_completion_kind_is_ignored_while_pending() {
-        let mut e = engine();
-        hello(&mut e);
-        e.handle_frame(CMD_ID, &size_frame(16));
-        assert_eq!(
-            e.handle_frame(CMD_ID, &erase_frame()).effect,
-            Some(Effect::EraseAll)
-        );
-        // Wrong completion kinds must not resolve the pending erase.
-        assert_eq!(e.handle(Event::ProgramDone(true)), Output::none());
-        assert_eq!(e.handle(Event::CrcResult(1)), Output::none());
-        assert_eq!(e.handle(Event::CommitDone(true)), Output::none());
-        // The right one still does.
-        assert_eq!(
-            e.handle(Event::EraseDone(true)).reply,
-            Some(ack_bytes(CMD_ERASE, 0))
-        );
-    }
-
-    #[test]
-    fn frames_during_pending_effect_nak_err_state_but_info_is_served() {
+    fn pending_effect_naks_commands() {
         let mut e = engine();
         hello(&mut e);
         e.handle_frame(CMD_ID, &size_frame(16));
@@ -2101,72 +2149,76 @@ mod tests {
         );
     }
 
-    /// Fixed table of adversarial frames (rules/testing.md fault injection):
-    /// none may panic, and after the barrage a normal session must still run.
-    #[test]
-    fn adversarial_frames_never_panic_or_wedge_the_machine() {
-        let adversarial: &[&[u8]] = &[
-            &[],
-            &[0x01],
-            &[0x03, 0x00],
-            &[0xFF; 8],
-            &[0x00; 8],
-            &[0x00; 9],
-            &[CMD_HELLO, 0xFF, 0, 0, 0, 0, 0, 0],
-            &[CMD_DATA, 0xFF, 1, 2, 3, 4, 5, 6],
-            &[CMD_SIZE, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0],
-            &[CMD_VERIFY, 0, 0xDE, 0xAD, 0xBE, 0xEF, 0, 0],
-            &[CMD_GO, 0, 0, 0, 0, 0, 0, 0],
-            &[0x08, 0x79, 0x79, 0x79, 0x79, 0x79, 0x79, 0x79],
-            &[0x79, 0x01, 0x00, 0x01, 0x00, 0xB8, 0x03, 0x00], // our own reply echoed back
-        ];
-        let phases = [
-            Phase::Idle,
-            Phase::Greeted,
-            Phase::Sized,
-            Phase::Transfer,
-            Phase::Transferred,
-            Phase::Verified,
-        ];
-        for phase in phases {
-            let mut e = engine_in_phase(phase);
-            for data in adversarial {
-                let _ = e.handle_frame(CMD_ID, data); // replies irrelevant: must not panic
-                let _ = e.handle_frame(0x123, data);
-            }
-            // Not wedged: HELLO restarts and a full tiny session completes.
-            assert_eq!(hello(&mut e).reply, Some(hello_ack_bytes()));
-            let img = make_image(16);
-            e.handle_frame(CMD_ID, &size_frame(16));
-            e.handle_frame(CMD_ID, &erase_frame());
-            e.handle(Event::EraseDone(true));
-            transfer_image(&mut e, &img);
-            e.handle_frame(CMD_ID, &verify_frame(7));
-            e.handle(Event::CrcResult(7));
-            e.handle(Event::CommitDone(true));
-            let out = e.handle_frame(CMD_ID, &go_frame());
-            assert_eq!(out.effect, Some(Effect::Reset), "from phase {phase:?}");
-        }
-    }
+    mod adversarial_frames {
+        use super::*;
 
-    /// Adversarial frames while an effect is outstanding must not resolve or
-    /// cancel it (except HELLO, tested elsewhere).
-    #[test]
-    fn adversarial_frames_during_pending_program_leave_it_pending() {
-        let img = make_image(16);
-        let mut e = engine();
-        enter_transfer(&mut e, 16);
-        assert_eq!(
-            send_window(&mut e, &img, 0, 0).effect,
-            Some(Effect::Program { offset: 8 })
-        );
-        for data in [&[0xFFu8; 8][..], &[0x03, 0x02, 0, 0, 0, 0, 0, 0], &[]] {
-            let _ = e.handle_frame(CMD_ID, data);
+        /// Fixed table of adversarial frames (rules/testing.md fault injection):
+        /// none may panic, and after the barrage a normal session must still run.
+        #[test]
+        fn never_panic_or_wedge() {
+            let adversarial: &[&[u8]] = &[
+                &[],
+                &[0x01],
+                &[0x03, 0x00],
+                &[0xFF; 8],
+                &[0x00; 8],
+                &[0x00; 9],
+                &[CMD_HELLO, 0xFF, 0, 0, 0, 0, 0, 0],
+                &[CMD_DATA, 0xFF, 1, 2, 3, 4, 5, 6],
+                &[CMD_SIZE, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0],
+                &[CMD_VERIFY, 0, 0xDE, 0xAD, 0xBE, 0xEF, 0, 0],
+                &[CMD_GO, 0, 0, 0, 0, 0, 0, 0],
+                &[0x08, 0x79, 0x79, 0x79, 0x79, 0x79, 0x79, 0x79],
+                &[0x79, 0x01, 0x00, 0x01, 0x00, 0xB8, 0x03, 0x00], // our own reply echoed back
+            ];
+            let phases = [
+                Phase::Idle,
+                Phase::Greeted,
+                Phase::Sized,
+                Phase::Transfer,
+                Phase::Transferred,
+                Phase::Verified,
+            ];
+            for phase in phases {
+                let mut e = engine_in_phase(phase);
+                for data in adversarial {
+                    let _ = e.handle_frame(CMD_ID, data); // replies irrelevant: must not panic
+                    let _ = e.handle_frame(0x123, data);
+                }
+                // Not wedged: HELLO restarts and a full tiny session completes.
+                assert_eq!(hello(&mut e).reply, Some(hello_ack_bytes()));
+                let img = make_image(16);
+                e.handle_frame(CMD_ID, &size_frame(16));
+                e.handle_frame(CMD_ID, &erase_frame());
+                e.handle(Event::EraseDone(true));
+                transfer_image(&mut e, &img);
+                e.handle_frame(CMD_ID, &verify_frame(7));
+                e.handle(Event::CrcResult(7));
+                e.handle(Event::CommitDone(true));
+                let out = e.handle_frame(CMD_ID, &go_frame());
+                assert_eq!(out.effect, Some(Effect::Reset), "from phase {phase:?}");
+            }
         }
-        assert_eq!(
-            e.handle(Event::ProgramDone(true)).reply,
-            Some(ack_bytes(CMD_DATA, 2)) // 3 frames: seqs 0..=2
-        );
-        assert_eq!(e.phase(), Phase::Transferred);
+
+        /// Adversarial frames while an effect is outstanding must not resolve or
+        /// cancel it (except HELLO, tested elsewhere).
+        #[test]
+        fn leave_pending_program_pending() {
+            let img = make_image(16);
+            let mut e = engine();
+            enter_transfer(&mut e, 16);
+            assert_eq!(
+                send_window(&mut e, &img, 0, 0).effect,
+                Some(Effect::Program { offset: 8 })
+            );
+            for data in [&[0xFFu8; 8][..], &[0x03, 0x02, 0, 0, 0, 0, 0, 0], &[]] {
+                let _ = e.handle_frame(CMD_ID, data);
+            }
+            assert_eq!(
+                e.handle(Event::ProgramDone(true)).reply,
+                Some(ack_bytes(CMD_DATA, 2)) // 3 frames: seqs 0..=2
+            );
+            assert_eq!(e.phase(), Phase::Transferred);
+        }
     }
 }

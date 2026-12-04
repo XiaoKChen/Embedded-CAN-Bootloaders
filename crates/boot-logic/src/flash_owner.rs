@@ -90,8 +90,9 @@ mod tests {
         assert!(!latch.held_by(FlashOwner::Can));
     }
 
+    /// A release by an owner that does not hold the latch is ignored.
     #[test]
-    fn release_by_non_holder_is_ignored() {
+    fn non_holder_release_is_ignored() {
         let latch = FlashOwnerLatch::new();
         latch.release(FlashOwner::Can); // free: nothing to release
         assert!(latch.try_take(FlashOwner::Dfu));

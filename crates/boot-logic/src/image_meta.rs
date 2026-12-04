@@ -525,8 +525,10 @@ mod tests {
         assert_eq!(MetadataRecord::parse(&record.to_bytes()), record);
     }
 
+    /// `MetadataRecord::for_image` seals the record with a header CRC over its
+    /// first 12 bytes.
     #[test]
-    fn for_image_header_crc_covers_first_12_bytes() {
+    fn header_crc_covers_12_bytes() {
         let record = MetadataRecord::for_image(1024, 0x1234_5678);
         let bytes = record.to_bytes();
         assert_eq!(record.magic, IMAGE_META_MAGIC);
@@ -535,8 +537,9 @@ mod tests {
 
     // --- Validation: success + every error code --------------------------
 
+    /// A valid image passes, and `validate_image` returns its record.
     #[test]
-    fn valid_image_passes_and_returns_record() {
+    fn valid_image_returns_record() {
         let flash = flash_with_valid_image(1024);
         let meta = validate_image(&flash).unwrap();
         assert_eq!(meta.image_size, 1024);
@@ -548,8 +551,9 @@ mod tests {
         assert_eq!(validate_image(&erased_flash()), Err(ImageError::Magic));
     }
 
+    /// A record whose header CRC no longer matches fails `HeaderCrc`.
     #[test]
-    fn corrupt_header_crc_fails_header_crc() {
+    fn corrupt_header_fails_header_crc() {
         let mut flash = flash_with_valid_image(1024);
         // Flip a bit inside the CRC-covered 12 bytes (image_size field).
         flash.data[METADATA_ADDR as usize + 0x4] ^= 0x01;
@@ -596,8 +600,9 @@ mod tests {
         assert!(validate_image(&flash).is_ok());
     }
 
+    /// One byte more than the slot holds fails `Size`.
     #[test]
-    fn size_slot_plus_one_fails_size() {
+    fn size_past_slot_fails_size() {
         let mut flash = flash_with_valid_image(1024);
         install_meta(&mut flash, &MetadataRecord::for_image(APP_SLOT_SIZE + 1, 0));
         assert_eq!(validate_image(&flash), Err(ImageError::Size));
@@ -634,9 +639,10 @@ mod tests {
         );
     }
 
+    /// An SP that is not 8-byte aligned fails.
     /// Inside SRAM but only word-aligned: the C++ rejects it (`IMAGE_ERR_SP`).
     #[test]
-    fn sp_not_8_byte_aligned_fails() {
+    fn sp_misaligned_fails() {
         for sp in [SRAM_END - 4, SRAM_BASE + 4, SRAM_END - 1] {
             assert_eq!(
                 validate_image(&flash_with_vector_words(sp, VALID_ENTRY)),
@@ -645,8 +651,9 @@ mod tests {
         }
     }
 
+    /// An entry point without the Thumb bit fails `Entry`.
     #[test]
-    fn entry_missing_thumb_bit_fails_entry() {
+    fn entry_missing_thumb_bit_fails() {
         assert_eq!(
             validate_image(&flash_with_vector_words(VALID_SP, APP_BASE + 8)),
             Err(ImageError::Entry)
@@ -708,45 +715,54 @@ mod tests {
 
     // --- Order of checks: first failure wins ------------------------------
 
-    #[test]
-    fn bad_magic_reported_before_bad_header_crc() {
-        let mut flash = flash_with_valid_image(1024);
-        let meta_base = METADATA_ADDR as usize;
-        flash.data[meta_base] ^= 0xFF; // breaks magic AND the header CRC
-        assert_eq!(validate_image(&flash), Err(ImageError::Magic));
-    }
+    mod check_order {
+        use super::*;
 
-    #[test]
-    fn bad_header_crc_reported_before_bad_size() {
-        let mut flash = flash_with_valid_image(1024);
-        // Oversize image_size with a stale header CRC: both step 2 and 3 fail.
-        let mut record = MetadataRecord::for_image(1024, 0);
-        record.image_size = APP_SLOT_SIZE + 1;
-        install_meta(&mut flash, &record);
-        assert_eq!(validate_image(&flash), Err(ImageError::HeaderCrc));
-    }
+        /// A bad magic is reported before a bad header CRC.
+        #[test]
+        fn magic_before_header_crc() {
+            let mut flash = flash_with_valid_image(1024);
+            let meta_base = METADATA_ADDR as usize;
+            flash.data[meta_base] ^= 0xFF; // breaks magic AND the header CRC
+            assert_eq!(validate_image(&flash), Err(ImageError::Magic));
+        }
 
-    #[test]
-    fn bad_size_reported_before_bad_sp() {
-        let mut flash = erased_flash(); // app slot erased: SP word 0xFFFFFFFF
-        install_meta(&mut flash, &MetadataRecord::for_image(0, 0));
-        assert_eq!(validate_image(&flash), Err(ImageError::Size));
-    }
+        /// A bad header CRC is reported before a bad size.
+        #[test]
+        fn header_crc_before_size() {
+            let mut flash = flash_with_valid_image(1024);
+            // Oversize image_size with a stale header CRC: both step 2 and 3 fail.
+            let mut record = MetadataRecord::for_image(1024, 0);
+            record.image_size = APP_SLOT_SIZE + 1;
+            install_meta(&mut flash, &record);
+            assert_eq!(validate_image(&flash), Err(ImageError::HeaderCrc));
+        }
 
-    #[test]
-    fn bad_sp_reported_before_bad_entry() {
-        // Both vector words garbage: step 4 fires first.
-        assert_eq!(
-            validate_image(&flash_with_vector_words(0xFFFF_FFFF, 0xFFFF_FFFE)),
-            Err(ImageError::StackPointer)
-        );
-    }
+        /// A bad size is reported before a bad SP.
+        #[test]
+        fn size_before_sp() {
+            let mut flash = erased_flash(); // app slot erased: SP word 0xFFFFFFFF
+            install_meta(&mut flash, &MetadataRecord::for_image(0, 0));
+            assert_eq!(validate_image(&flash), Err(ImageError::Size));
+        }
 
-    #[test]
-    fn bad_entry_reported_before_bad_payload_crc() {
-        let mut flash = flash_with_vector_words(VALID_SP, 0xFFFF_FFFF); // entry out of slot
-        flash.data[APP_BASE as usize + 512] ^= 0xFF; // payload CRC also broken
-        assert_eq!(validate_image(&flash), Err(ImageError::Entry));
+        /// A bad SP is reported before a bad entry point.
+        #[test]
+        fn sp_before_entry() {
+            // Both vector words garbage: step 4 fires first.
+            assert_eq!(
+                validate_image(&flash_with_vector_words(0xFFFF_FFFF, 0xFFFF_FFFE)),
+                Err(ImageError::StackPointer)
+            );
+        }
+
+        /// A bad entry point is reported before a bad payload CRC.
+        #[test]
+        fn entry_before_payload_crc() {
+            let mut flash = flash_with_vector_words(VALID_SP, 0xFFFF_FFFF); // entry out of slot
+            flash.data[APP_BASE as usize + 512] ^= 0xFF; // payload CRC also broken
+            assert_eq!(validate_image(&flash), Err(ImageError::Entry));
+        }
     }
 
     // --- Vector-unit checks on their own (commit check of an update) -------
@@ -1119,8 +1135,10 @@ mod tests {
 
     // --- Faulty readers propagate, never panic ----------------------------
 
+    /// A flash too short to hold the metadata block: the read error of the
+    /// metadata read is propagated.
     #[test]
-    fn truncated_flash_propagates_read_error_from_metadata() {
+    fn truncated_flash_propagates_read_error() {
         let flash = FakeFlash {
             data: vec![0xFF; METADATA_ADDR as usize],
         };
@@ -1146,17 +1164,21 @@ mod tests {
 
     // --- Fallback SP-word check (R11) --------------------------------------
 
-    #[test]
-    fn stock_sp_word_accepts_sram_pointer() {
-        let flash = flash_with_vector_words(0x2000_1234, VALID_ENTRY);
-        assert_eq!(stock_sp_word_plausible(&flash), Ok(true));
-    }
+    mod stock_sp_word_plausible {
+        use super::*;
 
-    #[test]
-    fn stock_sp_word_rejects_erased_and_non_sram() {
-        assert_eq!(stock_sp_word_plausible(&erased_flash()), Ok(false));
-        let flash = flash_with_vector_words(0x1FFF_FFFC, VALID_ENTRY);
-        assert_eq!(stock_sp_word_plausible(&flash), Ok(false));
+        #[test]
+        fn accepts_sram_pointer() {
+            let flash = flash_with_vector_words(0x2000_1234, VALID_ENTRY);
+            assert_eq!(stock_sp_word_plausible(&flash), Ok(true));
+        }
+
+        #[test]
+        fn rejects_erased_and_non_sram() {
+            assert_eq!(stock_sp_word_plausible(&erased_flash()), Ok(false));
+            let flash = flash_with_vector_words(0x1FFF_FFFC, VALID_ENTRY);
+            assert_eq!(stock_sp_word_plausible(&flash), Ok(false));
+        }
     }
 
     #[test]
@@ -1164,28 +1186,34 @@ mod tests {
         assert_eq!(app_bootable(&flash_with_valid_image(1024)), Ok(true));
     }
 
+    /// With no metadata, `app_bootable` falls back on the SP-word check.
     #[test]
-    fn app_bootable_falls_back_on_missing_metadata() {
+    fn app_bootable_accepts_missing_metadata() {
         // SWD-flashed app, no metadata: plausible SP word → bootable.
         let mut flash = erased_flash();
         install_app(&mut flash, &valid_payload(1024));
         assert_eq!(app_bootable(&flash), Ok(true));
     }
 
+    /// With a corrupt header CRC, `app_bootable` falls back on the SP-word
+    /// check.
     #[test]
-    fn app_bootable_falls_back_on_corrupt_header_crc() {
+    fn app_bootable_accepts_corrupt_header() {
         let mut flash = flash_with_valid_image(1024);
         flash.data[METADATA_ADDR as usize + 0xC] ^= 0xFF; // break header_crc32
         assert_eq!(app_bootable(&flash), Ok(true));
     }
 
+    /// Empty flash is not bootable.
     #[test]
-    fn app_bootable_empty_flash_is_not_bootable() {
+    fn app_bootable_rejects_empty_flash() {
         assert_eq!(app_bootable(&erased_flash()), Ok(false));
     }
 
+    /// No SP-word fallback for a failure past the header: the slot is not
+    /// bootable.
     #[test]
-    fn app_bootable_no_fallback_for_later_failures() {
+    fn app_bootable_rejects_later_failures() {
         // Valid metadata header but oversize image: fail closed even though
         // the SP word is plausible (R11 restricts fallback to magic/header).
         let mut flash = flash_with_valid_image(1024);

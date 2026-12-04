@@ -190,10 +190,11 @@ fn prepare_for_48mhz(system: &ra4m1::SYSTEM) {
     system.prcr.write(|w| unsafe { w.bits(PRCR_LOCK) });
 }
 
-/// How long [`spin_until`] polls a start-up flag before it gives up: about a
-/// second on the 8 MHz clock the part resets to, where each of these flags
-/// settles within milliseconds.
-const SETTLE_SPINS: u32 = 1_000_000;
+/// How often [`spin_until`] polls a start-up flag before it gives up. The
+/// core still runs at 500 kHz here (MOCO 8 MHz / 16, the reset setting:
+/// `init_hoco_48mhz` comes after), so this is a second or two — far longer
+/// than a flag takes to settle on a working part.
+const SETTLE_SPINS: u32 = 100_000;
 
 /// Spin until `settled` holds; reset the chip if it never does.
 ///

@@ -62,13 +62,16 @@ criteria, not regressions:
       against a real transceiver + `can_flash.py` end-to-end (the SocketCAN bridge path deferred out of CI).
 - [ ] **USB DFU / USBFS device** — no RA4M1 USBFS device model exists in Renode; full `dfu-util`
       enumerate → download → manifest → reboot stays bench-only (see [[usb-dfu-bringup-debug]]:
-      root-caused to UCLK config on first silicon).
+      root-caused to UCLK config on first silicon). Issue #51 replaced the USB stack that result
+      was obtained with; the current one has not run on hardware. The top-level `README.md`,
+      *Not yet run on hardware*, lists what to check and in which order.
 - [ ] **Real UART baud / framing** — actual bit rate, start/stop/parity, rise/fall at the pin.
 - [ ] **HOCO / clock tolerance** — 48 MHz accuracy and wall-clock timing margin (Renode time is virtual).
 - [ ] **Analog accuracy** — ADC14 conversion/settling and DAC12 output voltage vs reference.
 
 ## Testability follow-up (P3, not hardware)
 
-- [ ] Hoist the DFU `machine` state machine out of `bootloader/src/tasks/usb_dfu.rs` into
-      `crates/boot-logic` (it has zero USB/HAL deps) so `cargo test` gives it standing host coverage —
-      today the `bootloader` bin is `test = false`, so its tests never compile in-tree.
+- [x] Hoist the DFU `machine` state machine out of `bootloader/src/tasks/usb_dfu.rs` into
+      `crates/boot-logic` (it has zero USB/HAL deps) so `cargo test` gives it standing host coverage.
+      Done in issue #51: the descriptors, request decoding and state machine are
+      `crates/boot-logic/src/dfu.rs`, and its tests run with `cargo test -p boot-logic`.

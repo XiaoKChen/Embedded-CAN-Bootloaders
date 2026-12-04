@@ -83,10 +83,10 @@ against a pinned Renode. To reproduce a CI-equivalent run on a dev box:
    cargo build --release --target thumbv7em-none-eabihf -p bootloader --features defmt \
      --target-dir target/defmt                                          # debug: the RTT log-line case
    ```
-   `bootloader.robot` loads the lean (shipped) ELF for every case that erases or programs flash:
-   the `--features defmt` image is larger than the 16 KB bootloader region and reaches into the
-   app slot at `0x4000`, so an ERASE would blank its own code. The separate `--target-dir` keeps
-   the two ELFs from overwriting each other.
+   `bootloader.robot` loads the lean (shipped) ELF for every case that updates flash or boots an
+   application: the `--features defmt` image links into `0x0000`–`0x7FFF`, over the start of the
+   app slot, so it refuses to erase or program below `0x8000` and never boots an application (it
+   always parks). The separate `--target-dir` keeps the two ELFs from overwriting each other.
 3. **Run from a checkout path with NO spaces or parentheses.** Renode's monitor cannot tokenize
    `@paths` containing them, and the suites resolve their `.cs`/`.repl`/ELF assets through
    `${CURDIR}` (an absolute path). If your working copy lives under such a path (e.g.
@@ -123,6 +123,12 @@ cd <repo-root>
   at the application's reset handler reads PRIMASK = 1 (it is 0 out of reset, so this also proves
   the bootloader ran first). The application enables interrupts itself, and its heartbeat then
   advances. Mirrors the boot of an SWD-flashed application without a metadata record.
+- **FACI Erase Then Program Reads Back** (`bootloader.robot`) — one whole CAN update of a 16-byte
+  image, each step read back from flash: ERASE programs the update-in-progress marker at
+  `0x3F810` and blanks the app slot; DATA programs the image without its first 8 bytes (SP and
+  reset vector), so `0x4000`/`0x4004` still read erased; VERIFY with the right CRC-32 commits
+  those 8 bytes and then the record at `0x3F800`. Every command frame carries the `0xFF` fill in
+  its unused bytes — the engine ignores a frame without it, as the C++ bootloader does.
 
 ## Honesty boundaries — what this does NOT catch (stays the HIL bench's job)
 

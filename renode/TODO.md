@@ -38,7 +38,8 @@ the same assumptions would pass circularly.
 
 - [x] **FACI-LP flash P/E** — `Ra4m1FlashLp.cs` @ 0x407E_C000 (FENTRYR mode, FSTATR1.FRDY, FCR
       ERASE 0x84 / PROGRAM 0x81 into backing code-flash); `bootloader.robot` erase→program→read-back
-      case. Models no P/E timing or fetch-stall hazard (bench-only).
+      case, which since issue #51 runs a whole update: marker, erase, program without the vector
+      unit, VERIFY commit. Models no P/E timing or fetch-stall hazard (bench-only).
 - [x] **CAN0** — `Ra4m1Can0.cs` @ 0x4005_0000 bridged to stock `CANHub`; `bootloader.robot` HELLO→
       reply case via native `CANTester`. Frame-level, not bit-level. The `can_flash.py` end-to-end
       loop still needs `CreateSocketCANBridge` (Linux-only) — documented in `bootloader.resc`.

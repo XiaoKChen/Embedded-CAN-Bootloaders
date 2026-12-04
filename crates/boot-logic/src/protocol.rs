@@ -1026,291 +1026,314 @@ mod tests {
         assert_eq!(e.phase(), phase);
     }
 
-    #[test]
-    fn dlc_not_8_is_ignored() {
-        let mut e = engine();
-        // A HELLO cut short, an empty frame, 7 and 9 bytes.
-        assert_ignored(&mut e, &[CMD_HELLO, PROTOCOL_VERSION]);
-        assert_ignored(&mut e, &[]);
-        assert_ignored(&mut e, &hello_frame()[..7]);
-        let mut nine = [F; 9];
-        nine[..2].copy_from_slice(&[CMD_HELLO, PROTOCOL_VERSION]);
-        assert_ignored(&mut e, &nine);
-        // The same bytes as a whole frame are a HELLO.
-        assert!(e.accepts_frame(CMD_ID, &hello_frame()));
-    }
+    mod frame_filter {
+        use super::*;
 
-    /// Every unused byte of a command must be `0xFF`; the C++ fill masks,
-    /// byte by byte. A frame padded any other way is app traffic sharing
-    /// the command ID (ISO-TP, the master's polls) and gets no reply.
-    #[test]
-    fn wrong_fill_bytes_are_ignored() {
-        // (frame, indexes that carry data and so are not checked)
-        let cases: [([u8; 8], &[usize]); 6] = [
-            (hello_frame(), &[1]),
-            (size_frame(16), &[2, 3, 4, 5]),
-            (erase_frame(), &[]),
-            (verify_frame(0x1234_5678), &[2, 3, 4, 5]),
-            (go_frame(), &[]),
-            ([CMD_INFO, F, F, F, F, F, F, F], &[]),
-        ];
-        for (frame, data_bytes) in cases {
-            // In the phase where the command is expected, so that only the
-            // padding can be what rejects it.
-            let phase = match frame[0] {
-                CMD_SIZE => Phase::Greeted,
-                CMD_ERASE => Phase::Sized,
-                CMD_VERIFY => Phase::Transferred,
-                CMD_GO => Phase::Verified,
-                _ => Phase::Idle,
-            };
-            let mut e = engine_in_phase(phase);
-            assert!(e.accepts_frame(CMD_ID, &frame), "{frame:02x?}");
-            for i in 1..8 {
-                let mut bad = frame;
-                bad[i] ^= 0x01;
-                if data_bytes.contains(&i) {
-                    assert!(e.accepts_frame(CMD_ID, &bad), "{bad:02x?}");
-                } else {
-                    assert_ignored(&mut e, &bad);
+        /// A frame of any length but 8 bytes is not a protocol frame.
+        #[test]
+        fn ignores_dlc_not_8() {
+            let mut e = engine();
+            // A HELLO cut short, an empty frame, 7 and 9 bytes.
+            assert_ignored(&mut e, &[CMD_HELLO, PROTOCOL_VERSION]);
+            assert_ignored(&mut e, &[]);
+            assert_ignored(&mut e, &hello_frame()[..7]);
+            let mut nine = [F; 9];
+            nine[..2].copy_from_slice(&[CMD_HELLO, PROTOCOL_VERSION]);
+            assert_ignored(&mut e, &nine);
+            // The same bytes as a whole frame are a HELLO.
+            assert!(e.accepts_frame(CMD_ID, &hello_frame()));
+        }
+
+        /// Every unused byte of a command must be `0xFF`; the C++ fill masks,
+        /// byte by byte. A frame padded any other way is app traffic sharing
+        /// the command ID (ISO-TP, the master's polls) and gets no reply.
+        #[test]
+        fn ignores_wrong_fill_bytes() {
+            // (frame, indexes that carry data and so are not checked)
+            let cases: [([u8; 8], &[usize]); 6] = [
+                (hello_frame(), &[1]),
+                (size_frame(16), &[2, 3, 4, 5]),
+                (erase_frame(), &[]),
+                (verify_frame(0x1234_5678), &[2, 3, 4, 5]),
+                (go_frame(), &[]),
+                ([CMD_INFO, F, F, F, F, F, F, F], &[]),
+            ];
+            for (frame, data_bytes) in cases {
+                // In the phase where the command is expected, so that only the
+                // padding can be what rejects it.
+                let phase = match frame[0] {
+                    CMD_SIZE => Phase::Greeted,
+                    CMD_ERASE => Phase::Sized,
+                    CMD_VERIFY => Phase::Transferred,
+                    CMD_GO => Phase::Verified,
+                    _ => Phase::Idle,
+                };
+                let mut e = engine_in_phase(phase);
+                assert!(e.accepts_frame(CMD_ID, &frame), "{frame:02x?}");
+                for i in 1..8 {
+                    let mut bad = frame;
+                    bad[i] ^= 0x01;
+                    if data_bytes.contains(&i) {
+                        assert!(e.accepts_frame(CMD_ID, &bad), "{bad:02x?}");
+                    } else {
+                        assert_ignored(&mut e, &bad);
+                    }
                 }
             }
         }
-    }
 
-    /// A `0x03`-led frame outside a transfer is a 3-byte ISO-TP single frame
-    /// from the app protocol, not DATA.
-    #[test]
-    fn data_outside_transfer_is_ignored() {
-        for phase in [Phase::Idle, Phase::Greeted, Phase::Sized, Phase::Verified] {
-            let mut e = engine_in_phase(phase);
-            assert_ignored(&mut e, &data_frame(0, &[0x22, 0xF1, 0x90, 0, 0, 0]));
+        /// A `0x03`-led frame outside a transfer is a 3-byte ISO-TP single frame
+        /// from the app protocol, not DATA.
+        #[test]
+        fn ignores_data_outside_transfer() {
+            for phase in [Phase::Idle, Phase::Greeted, Phase::Sized, Phase::Verified] {
+                let mut e = engine_in_phase(phase);
+                assert_ignored(&mut e, &data_frame(0, &[0x22, 0xF1, 0x90, 0, 0, 0]));
+            }
+            let e = engine_in_phase(Phase::Transfer);
+            assert!(e.accepts_frame(CMD_ID, &data_frame(0, &[1, 2, 3, 4, 5, 6])));
         }
-        let e = engine_in_phase(Phase::Transfer);
-        assert!(e.accepts_frame(CMD_ID, &data_frame(0, &[1, 2, 3, 4, 5, 6])));
+
+        /// A command byte outside HELLO..=INFO, the engine's own reply marker
+        /// included, draws no reply.
+        #[test]
+        fn ignores_unknown_commands() {
+            let mut e = engine();
+            hello(&mut e);
+            for cmd in [0x00u8, 0x08, 0x42, 0xFF] {
+                assert_ignored(&mut e, &[cmd, F, F, F, F, F, F, F]);
+            }
+            // Our own reply marker echoed back on the command ID.
+            assert_ignored(&mut e, &hello_ack_bytes());
+        }
+
+        /// `accepts_frame` is false on any ID but the command ID.
+        #[test]
+        fn rejects_foreign_id() {
+            let e = engine();
+            assert!(!e.accepts_frame(0x79F, &hello_frame()));
+            assert!(e.accepts_frame(CMD_ID, &hello_frame()));
+        }
     }
 
     // ---- retries: the ACK was lost and the host repeats the command ----
 
-    #[test]
-    fn repeated_size_is_reacked_only_with_the_same_size() {
-        let mut e = engine_in_phase(Phase::Sized);
-        let out = e.handle_frame(CMD_ID, &size_frame(16));
-        assert_eq!(out, Output::reply(ack(CMD_SIZE, 0)));
-        // A different size is a new command in the wrong phase.
-        let out = e.handle_frame(CMD_ID, &size_frame(24));
-        assert_eq!(out, Output::reply(nak(CMD_SIZE, ERR_STATE, 0)));
-        assert_eq!(e.phase(), Phase::Sized);
-        // The session goes on with the size first declared.
-        e.handle_frame(CMD_ID, &erase_frame());
-        e.handle(Event::EraseDone(true));
-        transfer_image(&mut e, &make_image(16));
-        assert_eq!(e.phase(), Phase::Transferred);
-    }
+    mod retries {
+        use super::*;
 
-    #[test]
-    fn repeated_erase_is_reacked_until_data_arrives() {
-        let mut e = engine_in_phase(Phase::Transfer);
-        let out = e.handle_frame(CMD_ID, &erase_frame());
-        assert_eq!(
-            out,
-            Output::reply(ack(CMD_ERASE, 0)),
-            "nothing erased again"
-        );
-        assert_eq!(e.phase(), Phase::Transfer);
-        // Once a DATA frame is buffered, ERASE is out of order.
-        let img = make_image(16);
-        assert_eq!(
-            e.handle_frame(CMD_ID, &data_frame(0, &img[..6])),
-            Output::none()
-        );
-        let out = e.handle_frame(CMD_ID, &erase_frame());
-        assert_eq!(out, Output::reply(nak(CMD_ERASE, ERR_STATE, 0)));
-        // A rewind empties the window again: back to "no data yet".
-        let out = e.handle_frame(CMD_ID, &data_frame(7, &img[..6]));
-        assert_eq!(out, Output::reply(nak(CMD_DATA, ERR_SEQ, 0)));
-        let out = e.handle_frame(CMD_ID, &erase_frame());
-        assert_eq!(out, Output::reply(ack(CMD_ERASE, 0)));
-    }
-
-    #[test]
-    fn repeated_erase_after_a_programmed_block_is_refused() {
-        let img = make_image(BLOCK_SIZE as usize + 16);
-        let mut e = engine();
-        enter_transfer(&mut e, img.len() as u32);
-        send_window(&mut e, &img, 0, 0);
-        e.handle(Event::ProgramDone(true));
-        let out = e.handle_frame(CMD_ID, &erase_frame());
-        assert_eq!(out, Output::reply(nak(CMD_ERASE, ERR_STATE, 0)));
-    }
-
-    /// The final window is resent when its ACK was lost: nothing is
-    /// programmed again, and only its last frame is answered.
-    #[test]
-    fn resent_final_window_is_reacked_on_its_last_frame() {
-        // Two windows: seqs 0..=85 (342 frames, mod 256), then 86..=88.
-        let img = make_image(BLOCK_SIZE as usize + 16);
-        let mut e = engine();
-        enter_transfer(&mut e, img.len() as u32);
-        transfer_image(&mut e, &img);
-        assert_eq!(e.phase(), Phase::Transferred);
-        for seq in [86u8, 87] {
-            let frame = data_frame(seq, &[0; 6]);
-            assert!(e.accepts_frame(CMD_ID, &frame));
-            assert_eq!(e.handle_frame(CMD_ID, &frame), Output::none());
+        /// A repeated SIZE is re-ACKed only when it names the size already
+        /// accepted; another size is out of order.
+        #[test]
+        fn size_needs_same_size() {
+            let mut e = engine_in_phase(Phase::Sized);
+            let out = e.handle_frame(CMD_ID, &size_frame(16));
+            assert_eq!(out, Output::reply(ack(CMD_SIZE, 0)));
+            // A different size is a new command in the wrong phase.
+            let out = e.handle_frame(CMD_ID, &size_frame(24));
+            assert_eq!(out, Output::reply(nak(CMD_SIZE, ERR_STATE, 0)));
+            assert_eq!(e.phase(), Phase::Sized);
+            // The session goes on with the size first declared.
+            e.handle_frame(CMD_ID, &erase_frame());
+            e.handle(Event::EraseDone(true));
+            transfer_image(&mut e, &make_image(16));
+            assert_eq!(e.phase(), Phase::Transferred);
         }
-        let out = e.handle_frame(CMD_ID, &data_frame(88, &[0; 6]));
-        assert_eq!(out, Output::reply(ack(CMD_DATA, 88)));
-        assert_eq!(e.phase(), Phase::Transferred);
-        // Seqs outside that window are app traffic.
-        for seq in [85u8, 89, 0] {
-            assert_ignored(&mut e, &data_frame(seq, &[0; 6]));
-        }
-        // VERIFY still works after the resend.
-        let out = e.handle_frame(CMD_ID, &verify_frame(1));
-        assert_eq!(
-            out.effect,
-            Some(Effect::ComputeCrc {
-                len: img.len() as u32
-            })
-        );
-    }
 
-    /// The last window's seqs may wrap past 255. In a window of up to 256
-    /// frames the seq names the frame, so the final one is answered even
-    /// alone (as in the C++).
-    #[test]
-    fn resent_final_window_wraps_mod_256() {
-        // A full block is 342 frames, so block 2 (the third) starts at seq
-        // 684 % 256 = 172; its 600 bytes are 100 frames, ending at seq
-        // 172 + 99 = 271 % 256 = 15.
-        let mut e = transferred(2 * BLOCK_SIZE as usize + 600);
-        assert!(e.accepts_frame(CMD_ID, &data_frame(172, &[0; 6])));
-        assert!(e.accepts_frame(CMD_ID, &data_frame(255, &[0; 6])));
-        assert!(e.accepts_frame(CMD_ID, &data_frame(0, &[0; 6])));
-        assert!(!e.accepts_frame(CMD_ID, &data_frame(171, &[0; 6])));
-        assert!(!e.accepts_frame(CMD_ID, &data_frame(16, &[0; 6])));
-        let out = e.handle_frame(CMD_ID, &data_frame(15, &[0; 6]));
-        assert_eq!(out, Output::reply(ack(CMD_DATA, 15)));
-        assert_eq!(resend(&mut e, 172, 0..100), [(99, ack(CMD_DATA, 15))]);
-    }
-
-    /// An engine in `Transferred` after a whole image of `len` bytes.
-    fn transferred(len: usize) -> Engine {
-        let img = make_image(len);
-        let mut e = engine();
-        enter_transfer(&mut e, img.len() as u32);
-        transfer_image(&mut e, &img);
-        e
-    }
-
-    /// Resend the frames `indexes` of a last window whose first seq is
-    /// `start_seq`; every reply, with the index of the frame that drew it.
-    fn resend(
-        e: &mut Engine,
-        start_seq: u8,
-        indexes: impl IntoIterator<Item = usize>,
-    ) -> Vec<(usize, [u8; 8])> {
-        let mut replies = Vec::new();
-        for index in indexes {
-            let frame = data_frame(start_seq.wrapping_add(index as u8), &[0; 6]);
-            assert!(e.accepts_frame(CMD_ID, &frame), "frame {index} ignored");
-            let out = e.handle_frame(CMD_ID, &frame);
-            assert_eq!(out.effect, None);
-            replies.extend(out.reply.map(|reply| (index, reply)));
-        }
-        replies
-    }
-
-    /// A full last window is 342 frames, seqs 172..=255 then 0..=255 then
-    /// 0..=1: frame 85 carries the final frame's seq and draws nothing.
-    #[test]
-    fn resent_long_window_acks_once() {
-        let mut e = transferred(3 * BLOCK_SIZE as usize);
-        let at_the_end = [(341, ack(CMD_DATA, 1))];
-        assert_eq!(resend(&mut e, 172, 0..342), at_the_end);
-        // And again, should that ACK be lost too.
-        assert_eq!(resend(&mut e, 172, 0..342), at_the_end);
-        assert_eq!(
-            e.handle_frame(CMD_ID, &verify_frame(1)).effect,
-            Some(Effect::ComputeCrc {
-                len: 3 * BLOCK_SIZE
-            })
-        );
-    }
-
-    /// A frame lost among the first 256 is told by the next one's seq.
-    #[test]
-    fn resent_long_window_survives_early_loss() {
-        let mut e = transferred(3 * BLOCK_SIZE as usize);
-        let frames = (0..342).filter(|index| ![0, 85, 200].contains(index));
-        assert_eq!(resend(&mut e, 172, frames), [(341, ack(CMD_DATA, 1))]);
-    }
-
-    /// A frame lost past the 256th, or the final one, leaves the window
-    /// unanswered; the host times out and resends it whole.
-    #[test]
-    fn resent_long_window_lost_frame_recovers() {
-        for lost in [256, 300, 341] {
-            let mut e = transferred(3 * BLOCK_SIZE as usize);
-            let frames = (0..342).filter(|&index| index != lost);
-            assert_eq!(resend(&mut e, 172, frames), [], "frame {lost} lost");
+        /// A repeated ERASE is re-ACKed, without erasing again, while the window
+        /// holds no data.
+        #[test]
+        fn erase_until_data_arrives() {
+            let mut e = engine_in_phase(Phase::Transfer);
+            let out = e.handle_frame(CMD_ID, &erase_frame());
             assert_eq!(
-                resend(&mut e, 172, 0..342),
-                [(341, ack(CMD_DATA, 1))],
-                "frame {lost} lost"
+                out,
+                Output::reply(ack(CMD_ERASE, 0)),
+                "nothing erased again"
+            );
+            assert_eq!(e.phase(), Phase::Transfer);
+            // Once a DATA frame is buffered, ERASE is out of order.
+            let img = make_image(16);
+            assert_eq!(
+                e.handle_frame(CMD_ID, &data_frame(0, &img[..6])),
+                Output::none()
+            );
+            let out = e.handle_frame(CMD_ID, &erase_frame());
+            assert_eq!(out, Output::reply(nak(CMD_ERASE, ERR_STATE, 0)));
+            // A rewind empties the window again: back to "no data yet".
+            let out = e.handle_frame(CMD_ID, &data_frame(7, &img[..6]));
+            assert_eq!(out, Output::reply(nak(CMD_DATA, ERR_SEQ, 0)));
+            let out = e.handle_frame(CMD_ID, &erase_frame());
+            assert_eq!(out, Output::reply(ack(CMD_ERASE, 0)));
+        }
+
+        /// Once a block is programmed, a repeated ERASE is out of order.
+        #[test]
+        fn erase_after_block_is_refused() {
+            let img = make_image(BLOCK_SIZE as usize + 16);
+            let mut e = engine();
+            enter_transfer(&mut e, img.len() as u32);
+            send_window(&mut e, &img, 0, 0);
+            e.handle(Event::ProgramDone(true));
+            let out = e.handle_frame(CMD_ID, &erase_frame());
+            assert_eq!(out, Output::reply(nak(CMD_ERASE, ERR_STATE, 0)));
+        }
+
+        /// A repeated VERIFY is re-ACKed, without a second commit, only with the
+        /// CRC that was committed.
+        #[test]
+        fn verify_needs_committed_crc() {
+            let mut e = engine_in_phase(Phase::Verified); // committed 0x1234_5678
+            let out = e.handle_frame(CMD_ID, &verify_frame(0x1234_5678));
+            assert_eq!(out, Output::reply(ack(CMD_VERIFY, 0)), "no second commit");
+            let out = e.handle_frame(CMD_ID, &verify_frame(0x1234_5679));
+            assert_eq!(out, Output::reply(nak(CMD_VERIFY, ERR_STATE, 0)));
+            assert_eq!(e.phase(), Phase::Verified);
+            let out = e.handle_frame(CMD_ID, &go_frame());
+            assert_eq!(out.effect, Some(Effect::Reset));
+        }
+    }
+
+    mod resent_window {
+        use super::*;
+
+        /// The final window is resent when its ACK was lost: nothing is
+        /// programmed again, and only its last frame is answered.
+        #[test]
+        fn acks_on_last_frame() {
+            // Two windows: seqs 0..=85 (342 frames, mod 256), then 86..=88.
+            let img = make_image(BLOCK_SIZE as usize + 16);
+            let mut e = engine();
+            enter_transfer(&mut e, img.len() as u32);
+            transfer_image(&mut e, &img);
+            assert_eq!(e.phase(), Phase::Transferred);
+            for seq in [86u8, 87] {
+                let frame = data_frame(seq, &[0; 6]);
+                assert!(e.accepts_frame(CMD_ID, &frame));
+                assert_eq!(e.handle_frame(CMD_ID, &frame), Output::none());
+            }
+            let out = e.handle_frame(CMD_ID, &data_frame(88, &[0; 6]));
+            assert_eq!(out, Output::reply(ack(CMD_DATA, 88)));
+            assert_eq!(e.phase(), Phase::Transferred);
+            // Seqs outside that window are app traffic.
+            for seq in [85u8, 89, 0] {
+                assert_ignored(&mut e, &data_frame(seq, &[0; 6]));
+            }
+            // VERIFY still works after the resend.
+            let out = e.handle_frame(CMD_ID, &verify_frame(1));
+            assert_eq!(
+                out.effect,
+                Some(Effect::ComputeCrc {
+                    len: img.len() as u32
+                })
             );
         }
-    }
 
-    /// A resend given up part-way is counted from its start when it comes
-    /// again.
-    #[test]
-    fn resent_long_window_restarts_cleanly() {
-        let mut e = transferred(3 * BLOCK_SIZE as usize);
-        assert_eq!(resend(&mut e, 172, 0..100), []);
-        assert_eq!(resend(&mut e, 172, 0..342), [(341, ack(CMD_DATA, 1))]);
-        assert_eq!(resend(&mut e, 172, 0..300), []);
-        assert_eq!(resend(&mut e, 172, 0..342), [(341, ack(CMD_DATA, 1))]);
-    }
-
-    /// A last window of exactly 256 frames holds every seq once.
-    #[test]
-    fn resent_256_frame_window_acks_once() {
-        // 256 frames carry 1531..=1536 bytes.
-        let mut e = transferred(BLOCK_SIZE as usize + 1536);
-        assert_eq!(resend(&mut e, 86, 0..256), [(255, ack(CMD_DATA, 85))]);
-        assert_eq!(resend(&mut e, 86, 0..256), [(255, ack(CMD_DATA, 85))]);
-    }
-
-    #[test]
-    fn repeated_verify_is_reacked_only_with_the_committed_crc() {
-        let mut e = engine_in_phase(Phase::Verified); // committed 0x1234_5678
-        let out = e.handle_frame(CMD_ID, &verify_frame(0x1234_5678));
-        assert_eq!(out, Output::reply(ack(CMD_VERIFY, 0)), "no second commit");
-        let out = e.handle_frame(CMD_ID, &verify_frame(0x1234_5679));
-        assert_eq!(out, Output::reply(nak(CMD_VERIFY, ERR_STATE, 0)));
-        assert_eq!(e.phase(), Phase::Verified);
-        let out = e.handle_frame(CMD_ID, &go_frame());
-        assert_eq!(out.effect, Some(Effect::Reset));
-    }
-
-    #[test]
-    fn unknown_commands_are_ignored() {
-        let mut e = engine();
-        hello(&mut e);
-        for cmd in [0x00u8, 0x08, 0x42, 0xFF] {
-            assert_ignored(&mut e, &[cmd, F, F, F, F, F, F, F]);
+        /// The last window's seqs may wrap past 255. In a window of up to 256
+        /// frames the seq names the frame, so the final one is answered even
+        /// alone (as in the C++).
+        #[test]
+        fn seqs_wrap_past_255() {
+            // A full block is 342 frames, so block 2 (the third) starts at seq
+            // 684 % 256 = 172; its 600 bytes are 100 frames, ending at seq
+            // 172 + 99 = 271 % 256 = 15.
+            let mut e = transferred(2 * BLOCK_SIZE as usize + 600);
+            assert!(e.accepts_frame(CMD_ID, &data_frame(172, &[0; 6])));
+            assert!(e.accepts_frame(CMD_ID, &data_frame(255, &[0; 6])));
+            assert!(e.accepts_frame(CMD_ID, &data_frame(0, &[0; 6])));
+            assert!(!e.accepts_frame(CMD_ID, &data_frame(171, &[0; 6])));
+            assert!(!e.accepts_frame(CMD_ID, &data_frame(16, &[0; 6])));
+            let out = e.handle_frame(CMD_ID, &data_frame(15, &[0; 6]));
+            assert_eq!(out, Output::reply(ack(CMD_DATA, 15)));
+            assert_eq!(resend(&mut e, 172, 0..100), [(99, ack(CMD_DATA, 15))]);
         }
-        // Our own reply marker echoed back on the command ID.
-        assert_ignored(&mut e, &hello_ack_bytes());
-    }
 
-    #[test]
-    fn foreign_id_is_not_accepted() {
-        let e = engine();
-        assert!(!e.accepts_frame(0x79F, &hello_frame()));
-        assert!(e.accepts_frame(CMD_ID, &hello_frame()));
+        /// An engine in `Transferred` after a whole image of `len` bytes.
+        fn transferred(len: usize) -> Engine {
+            let img = make_image(len);
+            let mut e = engine();
+            enter_transfer(&mut e, img.len() as u32);
+            transfer_image(&mut e, &img);
+            e
+        }
+
+        /// Resend the frames `indexes` of a last window whose first seq is
+        /// `start_seq`; every reply, with the index of the frame that drew it.
+        fn resend(
+            e: &mut Engine,
+            start_seq: u8,
+            indexes: impl IntoIterator<Item = usize>,
+        ) -> Vec<(usize, [u8; 8])> {
+            let mut replies = Vec::new();
+            for index in indexes {
+                let frame = data_frame(start_seq.wrapping_add(index as u8), &[0; 6]);
+                assert!(e.accepts_frame(CMD_ID, &frame), "frame {index} ignored");
+                let out = e.handle_frame(CMD_ID, &frame);
+                assert_eq!(out.effect, None);
+                replies.extend(out.reply.map(|reply| (index, reply)));
+            }
+            replies
+        }
+
+        /// A full last window is 342 frames, seqs 172..=255 then 0..=255 then
+        /// 0..=1: frame 85 carries the final frame's seq and draws nothing.
+        #[test]
+        fn long_window_acks_once() {
+            let mut e = transferred(3 * BLOCK_SIZE as usize);
+            let at_the_end = [(341, ack(CMD_DATA, 1))];
+            assert_eq!(resend(&mut e, 172, 0..342), at_the_end);
+            // And again, should that ACK be lost too.
+            assert_eq!(resend(&mut e, 172, 0..342), at_the_end);
+            assert_eq!(
+                e.handle_frame(CMD_ID, &verify_frame(1)).effect,
+                Some(Effect::ComputeCrc {
+                    len: 3 * BLOCK_SIZE
+                })
+            );
+        }
+
+        /// A frame lost among the first 256 is told by the next one's seq.
+        #[test]
+        fn long_window_survives_early_loss() {
+            let mut e = transferred(3 * BLOCK_SIZE as usize);
+            let frames = (0..342).filter(|index| ![0, 85, 200].contains(index));
+            assert_eq!(resend(&mut e, 172, frames), [(341, ack(CMD_DATA, 1))]);
+        }
+
+        /// A frame lost past the 256th, or the final one, leaves the window
+        /// unanswered; the host times out and resends it whole.
+        #[test]
+        fn late_loss_needs_full_resend() {
+            for lost in [256, 300, 341] {
+                let mut e = transferred(3 * BLOCK_SIZE as usize);
+                let frames = (0..342).filter(|&index| index != lost);
+                assert_eq!(resend(&mut e, 172, frames), [], "frame {lost} lost");
+                assert_eq!(
+                    resend(&mut e, 172, 0..342),
+                    [(341, ack(CMD_DATA, 1))],
+                    "frame {lost} lost"
+                );
+            }
+        }
+
+        /// A resend given up part-way is counted from its start when it comes
+        /// again.
+        #[test]
+        fn long_window_restarts_cleanly() {
+            let mut e = transferred(3 * BLOCK_SIZE as usize);
+            assert_eq!(resend(&mut e, 172, 0..100), []);
+            assert_eq!(resend(&mut e, 172, 0..342), [(341, ack(CMD_DATA, 1))]);
+            assert_eq!(resend(&mut e, 172, 0..300), []);
+            assert_eq!(resend(&mut e, 172, 0..342), [(341, ack(CMD_DATA, 1))]);
+        }
+
+        /// A last window of exactly 256 frames holds every seq once.
+        #[test]
+        fn window_of_256_acks_once() {
+            // 256 frames carry 1531..=1536 bytes.
+            let mut e = transferred(BLOCK_SIZE as usize + 1536);
+            assert_eq!(resend(&mut e, 86, 0..256), [(255, ack(CMD_DATA, 85))]);
+            assert_eq!(resend(&mut e, 86, 0..256), [(255, ack(CMD_DATA, 85))]);
+        }
     }
 
     // ---- phase-order enforcement ----
@@ -1532,7 +1555,7 @@ mod tests {
     }
 
     #[test]
-    fn short_image_pads_to_write_unit() {
+    fn short_image_pads_write_unit() {
         let img = make_image(10);
         let mut e = engine();
         enter_transfer(&mut e, 10);
@@ -1550,47 +1573,49 @@ mod tests {
         assert_eq!(e.phase(), Phase::Transferred);
     }
 
-    // ---- deferred vector unit ----
+    mod vector_unit {
+        use super::*;
 
-    /// Block 0 is programmed from its second write unit; the first 8 bytes
-    /// stay in the engine (C++ `handle_data`).
-    #[test]
-    fn block_0_holds_back_vector_unit() {
-        let img = make_image(2 * BLOCK_SIZE as usize);
-        let mut e = engine();
-        enter_transfer(&mut e, img.len() as u32);
-        let out = send_window(&mut e, &img, 0, 0);
-        assert_eq!(out.effect, Some(Effect::Program { offset: 8 }));
-        assert_eq!(e.window(), &img[8..2048]);
-        assert_eq!(e.vector_unit(), &img[..8]);
-        e.handle(Event::ProgramDone(true));
-        // Later blocks are programmed whole, and the unit is kept.
-        let out = send_window(&mut e, &img, 2048, 86);
-        assert_eq!(out.effect, Some(Effect::Program { offset: 2048 }));
-        assert_eq!(e.window(), &img[2048..]);
-        assert_eq!(e.vector_unit(), &img[..8]);
-    }
+        /// Block 0 is programmed from its second write unit; the first 8 bytes
+        /// stay in the engine (C++ `handle_data`).
+        #[test]
+        fn held_back_from_block_0() {
+            let img = make_image(2 * BLOCK_SIZE as usize);
+            let mut e = engine();
+            enter_transfer(&mut e, img.len() as u32);
+            let out = send_window(&mut e, &img, 0, 0);
+            assert_eq!(out.effect, Some(Effect::Program { offset: 8 }));
+            assert_eq!(e.window(), &img[8..2048]);
+            assert_eq!(e.vector_unit(), &img[..8]);
+            e.handle(Event::ProgramDone(true));
+            // Later blocks are programmed whole, and the unit is kept.
+            let out = send_window(&mut e, &img, 2048, 86);
+            assert_eq!(out.effect, Some(Effect::Program { offset: 2048 }));
+            assert_eq!(e.window(), &img[2048..]);
+            assert_eq!(e.vector_unit(), &img[..8]);
+        }
 
-    /// An 8-byte image is only the vector unit: nothing is programmed before
-    /// the commit, and the window is ACKed at once.
-    #[test]
-    fn image_of_only_vector_unit_programs_nothing() {
-        let img = make_image(8);
-        let mut e = engine();
-        enter_transfer(&mut e, 8);
-        assert_eq!(
-            e.handle_frame(CMD_ID, &data_frame(0, &img[..6])),
-            Output::none()
-        );
-        let out = e.handle_frame(CMD_ID, &data_frame(1, &img[6..]));
-        assert_eq!(out.effect, None);
-        assert_eq!(out.reply, Some(ack_bytes(CMD_DATA, 1)));
-        assert_eq!(e.phase(), Phase::Transferred);
-        assert_eq!(e.vector_unit(), &img[..]);
-        // It can never commit: no byte lies past the vector words to enter.
-        let out = e.handle_frame(CMD_ID, &verify_frame(0));
-        assert_eq!(out.reply, Some(nak_bytes(CMD_VERIFY, ERR_CRC, 0)));
-        assert_eq!(out.effect, None);
+        /// An 8-byte image is only the vector unit: nothing is programmed before
+        /// the commit, and the window is ACKed at once.
+        #[test]
+        fn alone_programs_nothing() {
+            let img = make_image(8);
+            let mut e = engine();
+            enter_transfer(&mut e, 8);
+            assert_eq!(
+                e.handle_frame(CMD_ID, &data_frame(0, &img[..6])),
+                Output::none()
+            );
+            let out = e.handle_frame(CMD_ID, &data_frame(1, &img[6..]));
+            assert_eq!(out.effect, None);
+            assert_eq!(out.reply, Some(ack_bytes(CMD_DATA, 1)));
+            assert_eq!(e.phase(), Phase::Transferred);
+            assert_eq!(e.vector_unit(), &img[..]);
+            // It can never commit: no byte lies past the vector words to enter.
+            let out = e.handle_frame(CMD_ID, &verify_frame(0));
+            assert_eq!(out.reply, Some(nak_bytes(CMD_VERIFY, ERR_CRC, 0)));
+            assert_eq!(out.effect, None);
+        }
     }
 
     // ---- seq errors & rewind ----
@@ -1641,25 +1666,45 @@ mod tests {
         assert_eq!(e.phase(), Phase::Transfer);
     }
 
-    #[test]
-    fn program_failure_drops_the_session() {
-        // Second window, so a NAK arg of 0 is not the window-start seq (86).
-        let img = make_image(2 * BLOCK_SIZE as usize);
-        let mut e = engine();
-        enter_transfer(&mut e, img.len() as u32);
-        transfer_first_block(&mut e, &img);
-        let out = send_window(&mut e, &img, 2048, 86);
-        assert_eq!(out.effect, Some(Effect::Program { offset: 2048 }));
-        let out = e.handle(Event::ProgramDone(false));
-        assert_eq!(out.reply, Some(nak_bytes(CMD_DATA, ERR_FLASH, 0)));
-        assert_eq!(out.effect, None);
-        assert_eq!(e.phase(), Phase::Idle);
-        // The slot is no longer known to be erased: nothing but HELLO is
-        // accepted, and the session restarts from there.
-        let out = e.handle_frame(CMD_ID, &erase_frame());
-        assert_eq!(out.reply, Some(nak_bytes(CMD_ERASE, ERR_STATE, 0)));
-        assert_eq!(hello(&mut e).reply, Some(hello_ack_bytes()));
-        assert_eq!(e.phase(), Phase::Greeted);
+    mod flash_failure {
+        use super::*;
+
+        /// A failed program NAKs `ERR_FLASH` and ends the session: only HELLO is
+        /// accepted next.
+        #[test]
+        fn program_drops_the_session() {
+            // Second window, so a NAK arg of 0 is not the window-start seq (86).
+            let img = make_image(2 * BLOCK_SIZE as usize);
+            let mut e = engine();
+            enter_transfer(&mut e, img.len() as u32);
+            transfer_first_block(&mut e, &img);
+            let out = send_window(&mut e, &img, 2048, 86);
+            assert_eq!(out.effect, Some(Effect::Program { offset: 2048 }));
+            let out = e.handle(Event::ProgramDone(false));
+            assert_eq!(out.reply, Some(nak_bytes(CMD_DATA, ERR_FLASH, 0)));
+            assert_eq!(out.effect, None);
+            assert_eq!(e.phase(), Phase::Idle);
+            // The slot is no longer known to be erased: nothing but HELLO is
+            // accepted, and the session restarts from there.
+            let out = e.handle_frame(CMD_ID, &erase_frame());
+            assert_eq!(out.reply, Some(nak_bytes(CMD_ERASE, ERR_STATE, 0)));
+            assert_eq!(hello(&mut e).reply, Some(hello_ack_bytes()));
+            assert_eq!(e.phase(), Phase::Greeted);
+        }
+
+        /// A failed commit NAKs `ERR_FLASH` and ends the session.
+        #[test]
+        fn commit_drops_the_session() {
+            let mut e = engine_in_phase(Phase::Transferred);
+            e.handle_frame(CMD_ID, &verify_frame(0x3333_3333));
+            e.handle(Event::CrcResult(0x3333_3333));
+            let out = e.handle(Event::CommitDone(false));
+            assert_eq!(out.reply, Some(nak_bytes(CMD_VERIFY, ERR_FLASH, 0)));
+            assert_eq!(out.effect, None);
+            // The vector unit or the record may be half written: only a new
+            // session, with its ERASE, can go on (C++ `handle_verify`).
+            assert_eq!(e.phase(), Phase::Idle);
+        }
     }
 
     // ---- seq wrap over a full 119-block image ----
@@ -1723,52 +1768,60 @@ mod tests {
         assert_eq!(e.phase(), Phase::Verified);
     }
 
-    /// Drive a session to Transferred with the given vector words in a
-    /// 16-byte image.
-    fn transferred_with_vectors(sp: u32, entry: u32) -> Engine {
-        let mut img = make_image(16);
-        img[..VECTOR_UNIT_LEN].copy_from_slice(&vector_unit(sp, entry));
-        let mut e = engine();
-        enter_transfer(&mut e, 16);
-        transfer_image(&mut e, &img);
-        e
-    }
+    mod verify_vectors {
+        use super::*;
 
-    /// Asserts that VERIFY is refused before any flash work: the C++ NAK for
-    /// bad vector words (`ERR_CRC`, arg 0), no CRC pass, no commit.
-    fn assert_verify_refused(mut e: Engine) {
-        let out = e.handle_frame(CMD_ID, &verify_frame(0xCAFE_F00D));
-        assert_eq!(out.reply, Some(nak_bytes(CMD_VERIFY, ERR_CRC, 0)));
-        assert_eq!(out.effect, None, "neither vector unit nor record written");
-        assert_eq!(e.phase(), Phase::Transferred);
-        // No effect is outstanding: a stray completion commits nothing.
-        assert_eq!(e.handle(Event::CrcResult(0xCAFE_F00D)), Output::none());
-        assert_eq!(e.handle(Event::CommitDone(true)), Output::none());
-        assert_eq!(e.phase(), Phase::Transferred);
-    }
-
-    #[test]
-    fn verify_bad_sp_naks_err_crc_and_commits_nothing() {
-        for sp in [
-            crate::memory_map::SRAM_BASE,
-            VALID_SP + 8,
-            VALID_SP - 4,
-            0xFFFF_FFFF,
-        ] {
-            assert_verify_refused(transferred_with_vectors(sp, VALID_ENTRY));
+        /// Drive a session to Transferred with the given vector words in a
+        /// 16-byte image.
+        fn transferred_with_vectors(sp: u32, entry: u32) -> Engine {
+            let mut img = make_image(16);
+            img[..VECTOR_UNIT_LEN].copy_from_slice(&vector_unit(sp, entry));
+            let mut e = engine();
+            enter_transfer(&mut e, 16);
+            transfer_image(&mut e, &img);
+            e
         }
-    }
 
-    #[test]
-    fn verify_bad_entry_naks_err_crc_and_commits_nothing() {
-        let app_base = crate::memory_map::APP_BASE;
-        for entry in [
-            app_base + 8,        // Thumb bit clear
-            app_base | 1,        // inside the vector words
-            (app_base + 16) | 1, // first byte past the 16-byte image
-            0xFFFF_FFFF,
-        ] {
-            assert_verify_refused(transferred_with_vectors(VALID_SP, entry));
+        /// Asserts that VERIFY is refused before any flash work: the C++ NAK for
+        /// bad vector words (`ERR_CRC`, arg 0), no CRC pass, no commit.
+        fn assert_verify_refused(mut e: Engine) {
+            let out = e.handle_frame(CMD_ID, &verify_frame(0xCAFE_F00D));
+            assert_eq!(out.reply, Some(nak_bytes(CMD_VERIFY, ERR_CRC, 0)));
+            assert_eq!(out.effect, None, "neither vector unit nor record written");
+            assert_eq!(e.phase(), Phase::Transferred);
+            // No effect is outstanding: a stray completion commits nothing.
+            assert_eq!(e.handle(Event::CrcResult(0xCAFE_F00D)), Output::none());
+            assert_eq!(e.handle(Event::CommitDone(true)), Output::none());
+            assert_eq!(e.phase(), Phase::Transferred);
+        }
+
+        /// VERIFY of an image whose initial SP is out of bounds is NAKed `ERR_CRC`
+        /// and commits nothing.
+        #[test]
+        fn bad_sp_is_refused() {
+            for sp in [
+                crate::memory_map::SRAM_BASE,
+                VALID_SP + 8,
+                VALID_SP - 4,
+                0xFFFF_FFFF,
+            ] {
+                assert_verify_refused(transferred_with_vectors(sp, VALID_ENTRY));
+            }
+        }
+
+        /// VERIFY of an image whose entry point is out of bounds is NAKed
+        /// `ERR_CRC` and commits nothing.
+        #[test]
+        fn bad_entry_is_refused() {
+            let app_base = crate::memory_map::APP_BASE;
+            for entry in [
+                app_base + 8,        // Thumb bit clear
+                app_base | 1,        // inside the vector words
+                (app_base + 16) | 1, // first byte past the 16-byte image
+                0xFFFF_FFFF,
+            ] {
+                assert_verify_refused(transferred_with_vectors(VALID_SP, entry));
+            }
         }
     }
 
@@ -1783,86 +1836,78 @@ mod tests {
         assert_eq!(e.phase(), Phase::Transferred);
     }
 
-    #[test]
-    fn commit_failure_drops_the_session() {
-        let mut e = engine_in_phase(Phase::Transferred);
-        e.handle_frame(CMD_ID, &verify_frame(0x3333_3333));
-        e.handle(Event::CrcResult(0x3333_3333));
-        let out = e.handle(Event::CommitDone(false));
-        assert_eq!(out.reply, Some(nak_bytes(CMD_VERIFY, ERR_FLASH, 0)));
-        assert_eq!(out.effect, None);
-        // The vector unit or the record may be half written: only a new
-        // session, with its ERASE, can go on (C++ `handle_verify`).
-        assert_eq!(e.phase(), Phase::Idle);
-    }
+    mod ownership {
+        use super::*;
 
-    // ---- flash ownership ----
-
-    #[test]
-    fn owns_flash_from_size_until_idle_or_greeted() {
-        let owns = |phase| engine_in_phase(phase).owns_flash();
-        assert!(!owns(Phase::Idle));
-        assert!(!owns(Phase::Greeted));
-        assert!(owns(Phase::Sized));
-        assert!(owns(Phase::Transfer));
-        assert!(owns(Phase::Transferred));
-        assert!(owns(Phase::Verified));
-        // HELLO gives it back.
-        let mut e = engine_in_phase(Phase::Transfer);
-        hello(&mut e);
-        assert!(!e.owns_flash());
-    }
-
-    #[test]
-    fn end_session_returns_to_idle() {
-        let mut e = engine_in_phase(Phase::Transfer);
-        e.end_session();
-        assert_eq!(e.phase(), Phase::Idle);
-        assert!(!e.owns_flash());
-        // The host's next command is out of order; HELLO starts over.
-        let out = e.handle_frame(CMD_ID, &erase_frame());
-        assert_eq!(out, Output::reply(nak(CMD_ERASE, ERR_STATE, 0)));
-        assert_eq!(hello(&mut e).reply, Some(hello_ack_bytes()));
-    }
-
-    /// While USB DFU owns flash, the commands that claim or write it are
-    /// NAKed `ERR_STATE` (C++ `handle_size`/`_erase`/`_data`/`_verify`) and
-    /// nothing moves; HELLO, GO and the retries need no flash.
-    #[test]
-    fn flash_locked_refuses_size_erase_data_verify() {
-        fn locked(e: &mut Engine, data: &[u8; 8]) -> Output {
-            e.handle(Event::Frame {
-                id: CMD_ID,
-                data,
-                flash_locked: true,
-            })
+        /// The session owns flash from SIZE until it is back in `Idle` or
+        /// `Greeted`.
+        #[test]
+        fn spans_sized_to_verified() {
+            let owns = |phase| engine_in_phase(phase).owns_flash();
+            assert!(!owns(Phase::Idle));
+            assert!(!owns(Phase::Greeted));
+            assert!(owns(Phase::Sized));
+            assert!(owns(Phase::Transfer));
+            assert!(owns(Phase::Transferred));
+            assert!(owns(Phase::Verified));
+            // HELLO gives it back.
+            let mut e = engine_in_phase(Phase::Transfer);
+            hello(&mut e);
+            assert!(!e.owns_flash());
         }
-        let cases = [
-            (Phase::Greeted, size_frame(16)),
-            (Phase::Sized, erase_frame()),
-            (Phase::Transfer, data_frame(0, &[0; 6])),
-            (Phase::Transferred, verify_frame(0x1234_5678)),
-        ];
-        for (phase, frame) in cases {
-            let mut e = engine_in_phase(phase);
-            let out = locked(&mut e, &frame);
-            assert_eq!(out, Output::reply(nak(frame[0], ERR_STATE, 0)));
-            assert_eq!(e.phase(), phase);
-            // Unlocked, the same frame is acted on.
-            let out = e.handle_frame(CMD_ID, &frame);
-            assert_ne!(out.reply, Some(nak_bytes(frame[0], ERR_STATE, 0)));
+
+        /// `end_session` drops the session and its hold on flash.
+        #[test]
+        fn end_session_returns_to_idle() {
+            let mut e = engine_in_phase(Phase::Transfer);
+            e.end_session();
+            assert_eq!(e.phase(), Phase::Idle);
+            assert!(!e.owns_flash());
+            // The host's next command is out of order; HELLO starts over.
+            let out = e.handle_frame(CMD_ID, &erase_frame());
+            assert_eq!(out, Output::reply(nak(CMD_ERASE, ERR_STATE, 0)));
+            assert_eq!(hello(&mut e).reply, Some(hello_ack_bytes()));
         }
-        // SIZE refused: the session never comes to own flash.
-        let mut e = engine_in_phase(Phase::Greeted);
-        locked(&mut e, &size_frame(16));
-        assert!(!e.owns_flash());
-        // HELLO and GO are answered as usual.
-        let mut e = engine_in_phase(Phase::Verified);
-        assert_eq!(locked(&mut e, &go_frame()).effect, Some(Effect::Reset));
-        assert_eq!(
-            locked(&mut e, &hello_frame()).reply,
-            Some(hello_ack_bytes())
-        );
+
+        /// While USB DFU owns flash, the commands that claim or write it are
+        /// NAKed `ERR_STATE` (C++ `handle_size`/`_erase`/`_data`/`_verify`) and
+        /// nothing moves; HELLO, GO and the retries need no flash.
+        #[test]
+        fn locked_flash_refuses_writers() {
+            fn locked(e: &mut Engine, data: &[u8; 8]) -> Output {
+                e.handle(Event::Frame {
+                    id: CMD_ID,
+                    data,
+                    flash_locked: true,
+                })
+            }
+            let cases = [
+                (Phase::Greeted, size_frame(16)),
+                (Phase::Sized, erase_frame()),
+                (Phase::Transfer, data_frame(0, &[0; 6])),
+                (Phase::Transferred, verify_frame(0x1234_5678)),
+            ];
+            for (phase, frame) in cases {
+                let mut e = engine_in_phase(phase);
+                let out = locked(&mut e, &frame);
+                assert_eq!(out, Output::reply(nak(frame[0], ERR_STATE, 0)));
+                assert_eq!(e.phase(), phase);
+                // Unlocked, the same frame is acted on.
+                let out = e.handle_frame(CMD_ID, &frame);
+                assert_ne!(out.reply, Some(nak_bytes(frame[0], ERR_STATE, 0)));
+            }
+            // SIZE refused: the session never comes to own flash.
+            let mut e = engine_in_phase(Phase::Greeted);
+            locked(&mut e, &size_frame(16));
+            assert!(!e.owns_flash());
+            // HELLO and GO are answered as usual.
+            let mut e = engine_in_phase(Phase::Verified);
+            assert_eq!(locked(&mut e, &go_frame()).effect, Some(Effect::Reset));
+            assert_eq!(
+                locked(&mut e, &hello_frame()).reply,
+                Some(hello_ack_bytes())
+            );
+        }
     }
 
     #[test]

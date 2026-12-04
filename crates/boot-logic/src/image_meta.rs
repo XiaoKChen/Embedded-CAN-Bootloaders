@@ -794,93 +794,102 @@ mod tests {
         payload[..VECTOR_UNIT_LEN].try_into().unwrap()
     }
 
-    #[test]
-    fn check_staged_accepts_image_with_unit_in_ram() {
-        let payload = valid_payload(3000);
-        let flash = flash_with_staged_image(&payload);
-        assert_eq!(
-            check_staged(&flash, &unit_of(&payload), 3000, crc32(&payload)),
-            Ok(())
-        );
-    }
+    mod check_staged {
+        use super::*;
 
-    #[test]
-    fn check_staged_rejects_bad_vectors_before_crc() {
-        let mut payload = valid_payload(3000);
-        payload[0..4].copy_from_slice(&(SRAM_END + 8).to_le_bytes());
-        let flash = flash_with_staged_image(&payload);
-        // The CRC matches the image as sent; the SP check still refuses it.
-        assert_eq!(
-            check_staged(&flash, &unit_of(&payload), 3000, crc32(&payload)),
-            Err(ImageError::StackPointer)
-        );
-        let mut payload = valid_payload(3000);
-        payload[4..8].copy_from_slice(&(APP_BASE + 3000 + 1).to_le_bytes());
-        let flash = flash_with_staged_image(&payload);
-        assert_eq!(
-            check_staged(&flash, &unit_of(&payload), 3000, crc32(&payload)),
-            Err(ImageError::Entry)
-        );
-    }
+        /// A staged image passes with its vector unit taken from RAM, while flash
+        /// still reads those bytes erased.
+        #[test]
+        fn accepts_unit_held_in_ram() {
+            let payload = valid_payload(3000);
+            let flash = flash_with_staged_image(&payload);
+            assert_eq!(
+                check_staged(&flash, &unit_of(&payload), 3000, crc32(&payload)),
+                Ok(())
+            );
+        }
 
-    #[test]
-    fn check_staged_rejects_crc_mismatch() {
-        let payload = valid_payload(3000);
-        let mut flash = flash_with_staged_image(&payload);
-        flash.data[APP_BASE as usize + 2999] ^= 0x01;
-        assert_eq!(
-            check_staged(&flash, &unit_of(&payload), 3000, crc32(&payload)),
-            Err(ImageError::PayloadCrc)
-        );
-    }
+        /// Bad vector words are refused although the CRC matches the image as sent.
+        #[test]
+        fn rejects_bad_vectors_first() {
+            let mut payload = valid_payload(3000);
+            payload[0..4].copy_from_slice(&(SRAM_END + 8).to_le_bytes());
+            let flash = flash_with_staged_image(&payload);
+            // The CRC matches the image as sent; the SP check still refuses it.
+            assert_eq!(
+                check_staged(&flash, &unit_of(&payload), 3000, crc32(&payload)),
+                Err(ImageError::StackPointer)
+            );
+            let mut payload = valid_payload(3000);
+            payload[4..8].copy_from_slice(&(APP_BASE + 3000 + 1).to_le_bytes());
+            let flash = flash_with_staged_image(&payload);
+            assert_eq!(
+                check_staged(&flash, &unit_of(&payload), 3000, crc32(&payload)),
+                Err(ImageError::Entry)
+            );
+        }
 
-    /// The CAN path's half of the check: an image spanning several erase
-    /// blocks hashes to the CRC of the bytes as sent, although its vector
-    /// unit still reads erased in flash.
-    #[test]
-    fn staged_crc_covers_multi_block_image() {
-        let size = 3 * crate::memory_map::FLASH_BLOCK_SIZE + 100;
-        let payload = valid_payload(size as usize);
-        let flash = flash_with_staged_image(&payload);
-        assert_eq!(
-            staged_crc(&flash, &unit_of(&payload), size),
-            Ok(crc32(&payload))
-        );
-        // The flash bytes under the vector unit are not part of it.
-        let mut written = flash_with_staged_image(&payload);
-        written.data[APP_BASE as usize] = 0x00;
-        assert_eq!(
-            staged_crc(&written, &unit_of(&payload), size),
-            Ok(crc32(&payload))
-        );
-        // Every block after the first is: a flipped bit in the last one shows.
-        written.data[(APP_BASE + size) as usize - 1] ^= 0x01;
-        assert_ne!(
-            staged_crc(&written, &unit_of(&payload), size),
-            Ok(crc32(&payload))
-        );
-        let faulty = FaultyFrom {
-            inner: &flash,
-            fail_from: APP_BASE + 2 * crate::memory_map::FLASH_BLOCK_SIZE,
-        };
-        assert_eq!(
-            staged_crc(&faulty, &unit_of(&payload), size),
-            Err(ReadError::OutOfBounds)
-        );
-    }
+        /// Flash that differs from the image as sent is a payload CRC error.
+        #[test]
+        fn rejects_crc_mismatch() {
+            let payload = valid_payload(3000);
+            let mut flash = flash_with_staged_image(&payload);
+            flash.data[APP_BASE as usize + 2999] ^= 0x01;
+            assert_eq!(
+                check_staged(&flash, &unit_of(&payload), 3000, crc32(&payload)),
+                Err(ImageError::PayloadCrc)
+            );
+        }
 
-    #[test]
-    fn check_staged_propagates_read_errors() {
-        let payload = valid_payload(4096);
-        let flash = flash_with_staged_image(&payload);
-        let faulty = FaultyFrom {
-            inner: &flash,
-            fail_from: APP_BASE + 1024,
-        };
-        assert_eq!(
-            check_staged(&faulty, &unit_of(&payload), 4096, crc32(&payload)),
-            Err(ImageError::Read(ReadError::OutOfBounds))
-        );
+        /// The CAN path's half of the check: an image spanning several erase
+        /// blocks hashes to the CRC of the bytes as sent, although its vector
+        /// unit still reads erased in flash.
+        #[test]
+        fn crc_covers_multi_block_image() {
+            let size = 3 * crate::memory_map::FLASH_BLOCK_SIZE + 100;
+            let payload = valid_payload(size as usize);
+            let flash = flash_with_staged_image(&payload);
+            assert_eq!(
+                staged_crc(&flash, &unit_of(&payload), size),
+                Ok(crc32(&payload))
+            );
+            // The flash bytes under the vector unit are not part of it.
+            let mut written = flash_with_staged_image(&payload);
+            written.data[APP_BASE as usize] = 0x00;
+            assert_eq!(
+                staged_crc(&written, &unit_of(&payload), size),
+                Ok(crc32(&payload))
+            );
+            // Every block after the first is: a flipped bit in the last one shows.
+            written.data[(APP_BASE + size) as usize - 1] ^= 0x01;
+            assert_ne!(
+                staged_crc(&written, &unit_of(&payload), size),
+                Ok(crc32(&payload))
+            );
+            let faulty = FaultyFrom {
+                inner: &flash,
+                fail_from: APP_BASE + 2 * crate::memory_map::FLASH_BLOCK_SIZE,
+            };
+            assert_eq!(
+                staged_crc(&faulty, &unit_of(&payload), size),
+                Err(ReadError::OutOfBounds)
+            );
+        }
+
+        /// A read failure part-way through the image is reported, not hidden.
+        #[test]
+        fn propagates_read_errors() {
+            let payload = valid_payload(4096);
+            let flash = flash_with_staged_image(&payload);
+            let faulty = FaultyFrom {
+                inner: &flash,
+                fail_from: APP_BASE + 1024,
+            };
+            assert_eq!(
+                check_staged(&faulty, &unit_of(&payload), 4096, crc32(&payload)),
+                Err(ImageError::Read(ReadError::OutOfBounds))
+            );
+        }
     }
 
     // --- Update-in-progress marker ------------------------------------------
@@ -895,205 +904,219 @@ mod tests {
         flash.data[at..at + crate::memory_map::FLASH_BLOCK_SIZE as usize].fill(ERASED);
     }
 
-    /// The bytes the C++ bootloader programs (`image_header.h`): its magic,
-    /// then the complement, at block offset 0x10.
-    #[test]
-    fn marker_layout_matches_cpp() {
-        assert_eq!(PENDING_MARKER_ADDR, METADATA_ADDR + 0x10);
-        assert_eq!(
-            PENDING_MARKER,
-            [0xA5, 0xF1, 0x07, 0xB0, 0x5A, 0x0E, 0xF8, 0x4F]
-        );
-    }
+    mod marker {
+        use super::*;
 
-    /// A completed update leaves the marker beside its record: the record
-    /// decides, the marker is irrelevant.
-    #[test]
-    fn marker_beside_valid_record_boots() {
-        let mut flash = flash_with_valid_image(1024);
-        install_marker(&mut flash);
-        assert!(validate_image(&flash).is_ok());
-        assert_eq!(app_bootable(&flash), Ok(true));
-    }
+        /// The bytes the C++ bootloader programs (`image_header.h`): its magic,
+        /// then the complement, at block offset 0x10.
+        #[test]
+        fn layout_matches_cpp() {
+            assert_eq!(PENDING_MARKER_ADDR, METADATA_ADDR + 0x10);
+            assert_eq!(
+                PENDING_MARKER,
+                [0xA5, 0xF1, 0x07, 0xB0, 0x5A, 0x0E, 0xF8, 0x4F]
+            );
+        }
 
-    #[test]
-    fn marker_without_record_parks() {
-        // A whole, plausible image and no record: the fallback would boot
-        // it, the marker says an update never finished.
-        let mut flash = erased_flash();
-        install_app(&mut flash, &valid_payload(1024));
-        assert_eq!(app_bootable(&flash), Ok(true));
-        install_marker(&mut flash);
-        assert_eq!(app_bootable(&flash), Ok(false));
-        // Same with a torn record (header CRC fails).
-        let mut flash = flash_with_valid_image(1024);
-        install_marker(&mut flash);
-        flash.data[METADATA_ADDR as usize + 0xC] ^= 0xFF;
-        assert_eq!(app_bootable(&flash), Ok(false));
-    }
+        /// A completed update leaves the marker beside its record: the record
+        /// decides, the marker is irrelevant.
+        #[test]
+        fn beside_valid_record_boots() {
+            let mut flash = flash_with_valid_image(1024);
+            install_marker(&mut flash);
+            assert!(validate_image(&flash).is_ok());
+            assert_eq!(app_bootable(&flash), Ok(true));
+        }
 
-    /// A torn marker write matches at most one word: it is no marker, and at
-    /// that instant the app slot is still intact.
-    #[test]
-    fn torn_marker_is_no_marker() {
-        for torn in [0..4, 4..8] {
+        /// The marker with no valid record parks, whatever the slot holds.
+        #[test]
+        fn without_record_parks() {
+            // A whole, plausible image and no record: the fallback would boot
+            // it, the marker says an update never finished.
             let mut flash = erased_flash();
             install_app(&mut flash, &valid_payload(1024));
-            let at = PENDING_MARKER_ADDR as usize;
-            flash.data[at + torn.start..at + torn.end].copy_from_slice(&PENDING_MARKER[torn]);
             assert_eq!(app_bootable(&flash), Ok(true));
+            install_marker(&mut flash);
+            assert_eq!(app_bootable(&flash), Ok(false));
+            // Same with a torn record (header CRC fails).
+            let mut flash = flash_with_valid_image(1024);
+            install_marker(&mut flash);
+            flash.data[METADATA_ADDR as usize + 0xC] ^= 0xFF;
+            assert_eq!(app_bootable(&flash), Ok(false));
+        }
+
+        /// A torn marker write matches at most one word: it is no marker, and at
+        /// that instant the app slot is still intact.
+        #[test]
+        fn torn_is_no_marker() {
+            for torn in [0..4, 4..8] {
+                let mut flash = erased_flash();
+                install_app(&mut flash, &valid_payload(1024));
+                let at = PENDING_MARKER_ADDR as usize;
+                flash.data[at + torn.start..at + torn.end].copy_from_slice(&PENDING_MARKER[torn]);
+                assert_eq!(app_bootable(&flash), Ok(true));
+            }
         }
     }
 
-    // --- Update-start plan ---------------------------------------------------
+    mod update_start_plan {
+        use super::*;
 
-    #[test]
-    fn plan_keeps_marker_of_interrupted_update() {
-        let mut flash = erased_flash();
-        install_marker(&mut flash);
-        // Whatever the slot holds — here a partial image whose SP word looks
-        // fine — the marker stays.
-        install_app(&mut flash, &valid_payload(1024));
-        assert_eq!(update_start_plan(&flash), Ok(UpdateStart::MarkerInPlace));
+        /// Marker in place and a blank record area: nothing is erased.
+        #[test]
+        fn keeps_interrupted_updates_marker() {
+            let mut flash = erased_flash();
+            install_marker(&mut flash);
+            // Whatever the slot holds — here a partial image whose SP word looks
+            // fine — the marker stays.
+            install_app(&mut flash, &valid_payload(1024));
+            assert_eq!(update_start_plan(&flash), Ok(UpdateStart::MarkerInPlace));
+        }
+
+        /// A slot that boots keeps its app block until the marker is in.
+        #[test]
+        fn bootable_slot_erases_metadata_only() {
+            // Valid record, with or without the marker of the update that wrote it.
+            let mut flash = flash_with_valid_image(1024);
+            assert_eq!(update_start_plan(&flash), Ok(UpdateStart::EraseMetadata));
+            install_marker(&mut flash);
+            assert_eq!(update_start_plan(&flash), Ok(UpdateStart::EraseMetadata));
+            // No record, no marker, plausible SP word: the fallback boots it.
+            let mut flash = erased_flash();
+            install_app(&mut flash, &valid_payload(1024));
+            assert_eq!(update_start_plan(&flash), Ok(UpdateStart::EraseMetadata));
+        }
+
+        /// A slot that does not boot loses its `APP_BASE` block first.
+        #[test]
+        fn unbootable_slot_erases_app_first() {
+            assert_eq!(
+                update_start_plan(&erased_flash()),
+                Ok(UpdateStart::EraseAppThenMetadata)
+            );
+            // Record present, payload corrupt.
+            let mut flash = flash_with_valid_image(1024);
+            flash.data[APP_BASE as usize + 512] ^= 0xFF;
+            assert_eq!(
+                update_start_plan(&flash),
+                Ok(UpdateStart::EraseAppThenMetadata)
+            );
+            // Marker and a torn record: the record area is not blank, so the
+            // block must be erased, and the slot is not bootable.
+            let mut flash = flash_with_valid_image(1024);
+            install_marker(&mut flash);
+            flash.data[METADATA_ADDR as usize + 0xC] ^= 0xFF;
+            assert_eq!(
+                update_start_plan(&flash),
+                Ok(UpdateStart::EraseAppThenMetadata)
+            );
+        }
+
+        /// A flash too short to hold the metadata block is a read error.
+        #[test]
+        fn propagates_read_errors() {
+            let flash = FakeFlash {
+                data: vec![0xFF; METADATA_ADDR as usize],
+            };
+            assert_eq!(update_start_plan(&flash), Err(ReadError::OutOfBounds));
+        }
     }
 
-    #[test]
-    fn plan_for_bootable_slot_erases_metadata_only() {
-        // Valid record, with or without the marker of the update that wrote it.
-        let mut flash = flash_with_valid_image(1024);
-        assert_eq!(update_start_plan(&flash), Ok(UpdateStart::EraseMetadata));
-        install_marker(&mut flash);
-        assert_eq!(update_start_plan(&flash), Ok(UpdateStart::EraseMetadata));
-        // No record, no marker, plausible SP word: the fallback boots it.
-        let mut flash = erased_flash();
-        install_app(&mut flash, &valid_payload(1024));
-        assert_eq!(update_start_plan(&flash), Ok(UpdateStart::EraseMetadata));
+    mod power_loss {
+        use super::*;
+
+        /// Replays an update over a bootable old image, step by step in the order
+        /// the bootloader performs it, and asks after each step what a reset at
+        /// that instant would boot. Only the intact old image (before the marker
+        /// is in) and the committed new one may boot.
+        #[test]
+        fn bootable_slot_never_boots_partial() {
+            let old = valid_payload(6000);
+            let mut new: Vec<u8> = valid_payload(5000).iter().map(|b| b ^ 0x5A).collect();
+            new[..VECTOR_UNIT_LEN].copy_from_slice(&valid_payload(8));
+            let mut flash = erased_flash();
+            install_app(&mut flash, &old);
+            install_meta(&mut flash, &MetadataRecord::for_image(6000, crc32(&old)));
+            assert_eq!(update_start_plan(&flash), Ok(UpdateStart::EraseMetadata));
+
+            // Metadata block erased, marker not yet in: the old image is whole
+            // and still boots through the SP-word fallback.
+            erase_block(&mut flash, METADATA_ADDR);
+            assert_eq!(app_bootable(&flash), Ok(true));
+            install_marker(&mut flash);
+            assert_eq!(app_bootable(&flash), Ok(false));
+
+            // App blocks erased, first block first; the old tail is still there
+            // after the first one.
+            erase_block(&mut flash, APP_BASE);
+            assert_eq!(app_bootable(&flash), Ok(false));
+            erase_block(&mut flash, APP_BASE + 2048);
+            erase_block(&mut flash, APP_BASE + 4096);
+            assert_eq!(app_bootable(&flash), Ok(false));
+
+            // Block 0 programmed without its vector unit, then the rest.
+            let base = APP_BASE as usize;
+            flash.data[base + VECTOR_UNIT_LEN..base + 2048]
+                .copy_from_slice(&new[VECTOR_UNIT_LEN..2048]);
+            assert_eq!(app_bootable(&flash), Ok(false));
+            flash.data[base + 2048..base + 5000].copy_from_slice(&new[2048..]);
+            assert_eq!(app_bootable(&flash), Ok(false));
+            assert_eq!(
+                check_staged(&flash, &unit_of(&new), 5000, crc32(&new)),
+                Ok(())
+            );
+
+            // Commit, step 1: the vector unit. The image is whole, the record is
+            // not there yet: the marker parks.
+            flash.data[base..base + VECTOR_UNIT_LEN].copy_from_slice(&new[..VECTOR_UNIT_LEN]);
+            assert_eq!(app_bootable(&flash), Ok(false));
+            // Commit, step 2: the record, torn, then whole.
+            let record = MetadataRecord::for_image(5000, crc32(&new));
+            let meta = METADATA_ADDR as usize;
+            flash.data[meta..meta + 8].copy_from_slice(&record.to_bytes()[..8]);
+            assert_eq!(app_bootable(&flash), Ok(false));
+            install_meta(&mut flash, &record);
+            assert_eq!(app_bootable(&flash), Ok(true));
+        }
+
+        /// The deferred vector unit closes the same windows on its own: with the
+        /// marker lost (a marginal program that later reads erased), every state
+        /// before the commit still parks, because the SP word reads erased.
+        #[test]
+        fn vector_unit_parks_without_marker() {
+            let new = valid_payload(5000);
+            let mut flash = erased_flash();
+            let base = APP_BASE as usize;
+            flash.data[base + VECTOR_UNIT_LEN..base + 2048]
+                .copy_from_slice(&new[VECTOR_UNIT_LEN..2048]);
+            assert_eq!(app_bootable(&flash), Ok(false));
+            flash.data[base + 2048..base + 5000].copy_from_slice(&new[2048..]);
+            assert_eq!(app_bootable(&flash), Ok(false));
+        }
+
+        /// An update over a slot that does not boot: the `APP_BASE` block goes
+        /// before the metadata block, so the old SP word is gone before a stale
+        /// record or marker is.
+        #[test]
+        fn unbootable_slot_stays_parked() {
+            // A whole image under a record whose CRC no longer matches.
+            let mut flash = flash_with_valid_image(6000);
+            flash.data[APP_BASE as usize + 3000] ^= 0xFF;
+            assert_eq!(
+                update_start_plan(&flash),
+                Ok(UpdateStart::EraseAppThenMetadata)
+            );
+            erase_block(&mut flash, APP_BASE);
+            assert_eq!(app_bootable(&flash), Ok(false));
+            erase_block(&mut flash, METADATA_ADDR);
+            assert_eq!(app_bootable(&flash), Ok(false));
+            install_marker(&mut flash);
+            assert_eq!(app_bootable(&flash), Ok(false));
+            // A power loss here, then a retried update: the marker is kept.
+            assert_eq!(update_start_plan(&flash), Ok(UpdateStart::MarkerInPlace));
+        }
     }
 
-    #[test]
-    fn plan_for_unbootable_slot_erases_app_block_first() {
-        assert_eq!(
-            update_start_plan(&erased_flash()),
-            Ok(UpdateStart::EraseAppThenMetadata)
-        );
-        // Record present, payload corrupt.
-        let mut flash = flash_with_valid_image(1024);
-        flash.data[APP_BASE as usize + 512] ^= 0xFF;
-        assert_eq!(
-            update_start_plan(&flash),
-            Ok(UpdateStart::EraseAppThenMetadata)
-        );
-        // Marker and a torn record: the record area is not blank, so the
-        // block must be erased, and the slot is not bootable.
-        let mut flash = flash_with_valid_image(1024);
-        install_marker(&mut flash);
-        flash.data[METADATA_ADDR as usize + 0xC] ^= 0xFF;
-        assert_eq!(
-            update_start_plan(&flash),
-            Ok(UpdateStart::EraseAppThenMetadata)
-        );
-    }
-
-    #[test]
-    fn plan_propagates_read_errors() {
-        let flash = FakeFlash {
-            data: vec![0xFF; METADATA_ADDR as usize],
-        };
-        assert_eq!(update_start_plan(&flash), Err(ReadError::OutOfBounds));
-    }
-
-    // --- Power loss at every step of an update -------------------------------
-
-    /// Replays an update over a bootable old image, step by step in the order
-    /// the bootloader performs it, and asks after each step what a reset at
-    /// that instant would boot. Only the intact old image (before the marker
-    /// is in) and the committed new one may boot.
-    #[test]
-    fn interrupted_update_over_bootable_slot_never_boots_partial_image() {
-        let old = valid_payload(6000);
-        let mut new: Vec<u8> = valid_payload(5000).iter().map(|b| b ^ 0x5A).collect();
-        new[..VECTOR_UNIT_LEN].copy_from_slice(&valid_payload(8));
-        let mut flash = erased_flash();
-        install_app(&mut flash, &old);
-        install_meta(&mut flash, &MetadataRecord::for_image(6000, crc32(&old)));
-        assert_eq!(update_start_plan(&flash), Ok(UpdateStart::EraseMetadata));
-
-        // Metadata block erased, marker not yet in: the old image is whole
-        // and still boots through the SP-word fallback.
-        erase_block(&mut flash, METADATA_ADDR);
-        assert_eq!(app_bootable(&flash), Ok(true));
-        install_marker(&mut flash);
-        assert_eq!(app_bootable(&flash), Ok(false));
-
-        // App blocks erased, first block first; the old tail is still there
-        // after the first one.
-        erase_block(&mut flash, APP_BASE);
-        assert_eq!(app_bootable(&flash), Ok(false));
-        erase_block(&mut flash, APP_BASE + 2048);
-        erase_block(&mut flash, APP_BASE + 4096);
-        assert_eq!(app_bootable(&flash), Ok(false));
-
-        // Block 0 programmed without its vector unit, then the rest.
-        let base = APP_BASE as usize;
-        flash.data[base + VECTOR_UNIT_LEN..base + 2048]
-            .copy_from_slice(&new[VECTOR_UNIT_LEN..2048]);
-        assert_eq!(app_bootable(&flash), Ok(false));
-        flash.data[base + 2048..base + 5000].copy_from_slice(&new[2048..]);
-        assert_eq!(app_bootable(&flash), Ok(false));
-        assert_eq!(
-            check_staged(&flash, &unit_of(&new), 5000, crc32(&new)),
-            Ok(())
-        );
-
-        // Commit, step 1: the vector unit. The image is whole, the record is
-        // not there yet: the marker parks.
-        flash.data[base..base + VECTOR_UNIT_LEN].copy_from_slice(&new[..VECTOR_UNIT_LEN]);
-        assert_eq!(app_bootable(&flash), Ok(false));
-        // Commit, step 2: the record, torn, then whole.
-        let record = MetadataRecord::for_image(5000, crc32(&new));
-        let meta = METADATA_ADDR as usize;
-        flash.data[meta..meta + 8].copy_from_slice(&record.to_bytes()[..8]);
-        assert_eq!(app_bootable(&flash), Ok(false));
-        install_meta(&mut flash, &record);
-        assert_eq!(app_bootable(&flash), Ok(true));
-    }
-
-    /// The deferred vector unit closes the same windows on its own: with the
-    /// marker lost (a marginal program that later reads erased), every state
-    /// before the commit still parks, because the SP word reads erased.
-    #[test]
-    fn deferred_vector_unit_parks_without_marker() {
-        let new = valid_payload(5000);
-        let mut flash = erased_flash();
-        let base = APP_BASE as usize;
-        flash.data[base + VECTOR_UNIT_LEN..base + 2048]
-            .copy_from_slice(&new[VECTOR_UNIT_LEN..2048]);
-        assert_eq!(app_bootable(&flash), Ok(false));
-        flash.data[base + 2048..base + 5000].copy_from_slice(&new[2048..]);
-        assert_eq!(app_bootable(&flash), Ok(false));
-    }
-
-    /// An update over a slot that does not boot: the `APP_BASE` block goes
-    /// before the metadata block, so the old SP word is gone before a stale
-    /// record or marker is.
-    #[test]
-    fn interrupted_update_over_unbootable_slot_stays_parked() {
-        // A whole image under a record whose CRC no longer matches.
-        let mut flash = flash_with_valid_image(6000);
-        flash.data[APP_BASE as usize + 3000] ^= 0xFF;
-        assert_eq!(
-            update_start_plan(&flash),
-            Ok(UpdateStart::EraseAppThenMetadata)
-        );
-        erase_block(&mut flash, APP_BASE);
-        assert_eq!(app_bootable(&flash), Ok(false));
-        erase_block(&mut flash, METADATA_ADDR);
-        assert_eq!(app_bootable(&flash), Ok(false));
-        install_marker(&mut flash);
-        assert_eq!(app_bootable(&flash), Ok(false));
-        // A power loss here, then a retried update: the marker is kept.
-        assert_eq!(update_start_plan(&flash), Ok(UpdateStart::MarkerInPlace));
-    }
     // --- Faulty readers propagate, never panic ----------------------------
 
     #[test]

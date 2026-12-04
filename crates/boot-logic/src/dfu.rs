@@ -1422,483 +1422,530 @@ mod tests {
         assert!(!st.bootable());
     }
 
-    #[test]
-    fn happy_download_pads_tail_and_commits_metadata_with_crc() {
-        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-        let image = valid_image(2 * BLOCK + 100);
-        download(&mut m, &mut st, &image);
-        // Until the manifest the vector unit stays erased: nothing boots.
-        assert_eq!(st.app(VECTOR_UNIT_LEN), [0xFF; VECTOR_UNIT_LEN]);
-        assert!(!st.bootable());
-        let s = manifest(&mut m, &mut st);
-        assert_eq!(s[STATUS], DfuStatus::Ok as u8);
-        assert_eq!(s[STATE], DfuState::DfuIdle as u8);
-        // The record = (received length, CRC-32 of exactly those bytes).
-        assert_eq!(st.record(), Some((image.len() as u32, crc32(&image))));
-        assert!(st.bootable());
-        // Blocks erased in stream order; image bytes landed; tail padded
-        // with 0xFF to the 8-byte write unit (100 → 104).
-        assert_eq!(st.erase_log, vec![0, 1, 2]);
-        assert_eq!(st.app(image.len()), &image[..]);
-        assert_eq!(st.app(2 * BLOCK + 104)[2 * BLOCK + 100..], [0xFF; 4]);
-    }
+    mod download {
+        use super::*;
 
-    #[test]
-    fn zero_length_download_from_idle_is_an_error() {
-        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-        assert!(!m.dnload(&mut st, 0, &[]));
-        assert_eq!(m.state(), DfuState::Error);
-        let s = m.get_status(&mut st);
-        assert_eq!(s[STATUS], DfuStatus::ErrStalledPkt as u8);
-        assert_eq!(s[STATE], DfuState::Error as u8);
-        assert_eq!(st.record(), None);
-        assert!(!st.marker_present(), "no flash access at all");
-    }
-
-    #[test]
-    fn oversize_download_rejected_at_the_app_slot_boundary() {
-        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-        // SPEC §6.3 oversize guard (strict form): a full app slot (119
-        // blocks) is accepted; the chunk that would spill into the metadata
-        // block is rejected without any storage call.
-        let full = vec![0xAB; APP_SLOT_SIZE as usize];
-        download(&mut m, &mut st, &full);
-        assert!(!m.dnload(&mut st, APP_BLOCK_COUNT as u16, &[0u8; 8]));
-        assert_eq!(m.status(), DfuStatus::ErrAddress);
-        assert_eq!(m.state(), DfuState::Error);
-        // The metadata block was never erased or programmed through the app
-        // slot calls (the FakeStorage asserts back this up for every test).
-        assert_eq!(st.erase_log.len() as u32, APP_BLOCK_COUNT);
-        assert!(st.erase_log.iter().all(|&b| b < APP_BLOCK_COUNT));
-        assert_eq!(st.record(), None);
-    }
-
-    #[test]
-    fn manifest_commits_an_image_of_exactly_app_slot_size() {
-        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-        let image = valid_image(APP_SLOT_SIZE as usize);
-        download(&mut m, &mut st, &image);
-        manifest(&mut m, &mut st);
-        assert_eq!(st.record(), Some((APP_SLOT_SIZE, crc32(&image))));
-        assert!(st.bootable());
-    }
-
-    #[test]
-    fn storage_failures_map_to_dfu_status_codes() {
-        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-        st.fail_begin = true;
-        assert!(!m.dnload(&mut st, 0, &[0u8; BLOCK]));
-        assert_eq!(m.status(), DfuStatus::ErrErase);
-        assert!(st.erase_log.is_empty(), "no app erase without the marker");
-
-        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-        st.fail_erase = true;
-        assert!(!m.dnload(&mut st, 0, &[0u8; BLOCK]));
-        assert_eq!(m.status(), DfuStatus::ErrErase);
-
-        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-        st.fail_program = true;
-        assert!(!m.dnload(&mut st, 0, &[0u8; BLOCK]));
-        assert_eq!(m.status(), DfuStatus::ErrWrite);
-    }
-
-    /// A commit that fails to program reports `errWRITE` (the C++
-    /// `dfu_commit_image`), and the board stays parked.
-    #[test]
-    fn manifest_commit_failure_is_a_write_error() {
-        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-        download(&mut m, &mut st, &valid_image(BLOCK));
-        st.fail_commit = true;
-        assert_manifest_fails(&mut m, &mut st, DfuStatus::ErrWrite);
-    }
-
-    #[test]
-    fn clr_status_recovers_and_a_fresh_download_restarts_at_block_zero() {
-        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-        assert!(!m.dnload(&mut st, 0, &[])); // force dfuERROR
-        assert!(!m.abort(&mut st), "ABORT is invalid in dfuERROR");
-        assert!(m.clr_status());
-        assert_eq!(m.state(), DfuState::DfuIdle);
-        assert_eq!(m.status(), DfuStatus::Ok);
-        download(&mut m, &mut st, &[0x22; BLOCK]);
-        assert_eq!(st.erase_log, vec![0]);
-    }
-
-    #[test]
-    fn abort_discards_the_download_and_the_next_one_restarts() {
-        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-        download(&mut m, &mut st, &[0x33; 2 * BLOCK]);
-        assert!(m.abort(&mut st));
-        assert_eq!(m.state(), DfuState::DfuIdle);
-        let image = valid_image(BLOCK);
-        download(&mut m, &mut st, &image);
-        assert_eq!(st.erase_log, vec![0, 1, 0]); // restarted at block 0
-        manifest(&mut m, &mut st);
-        assert_eq!(st.record(), Some((BLOCK as u32, crc32(&image))));
-    }
-
-    /// A download cut off after its first block leaves the marker,
-    /// an erased vector unit and no record — the board parks.
-    #[test]
-    fn abort_after_block_zero_leaves_nothing_bootable() {
-        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-        let image = valid_image(3 * BLOCK);
-        download(&mut m, &mut st, &image[..BLOCK]);
-        assert!(m.abort(&mut st));
-        assert!(st.marker_present());
-        assert_eq!(st.record(), None);
-        assert_eq!(st.app(VECTOR_UNIT_LEN), [0xFF; VECTOR_UNIT_LEN]);
-        assert_eq!(
-            st.app(BLOCK)[VECTOR_UNIT_LEN..],
-            image[VECTOR_UNIT_LEN..BLOCK]
-        );
-        assert!(!st.bootable());
-    }
-
-    /// The marker of an interrupted update is kept — its block is not erased
-    /// a second time — so a retry never passes through a state the SP-word
-    /// fallback would boot. The next update, over the committed image, does
-    /// erase it: the record has to go.
-    #[test]
-    fn retried_download_keeps_the_marker() {
-        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-        download(&mut m, &mut st, &valid_image(BLOCK));
-        assert!(m.abort(&mut st));
-        assert_eq!(st.metadata_erases, 1);
-        let image = valid_image(BLOCK + 16);
-        download(&mut m, &mut st, &image);
-        assert!(st.marker_present());
-        assert_eq!(st.metadata_erases, 1, "the retry kept the marker's block");
-        manifest(&mut m, &mut st);
-        assert_eq!(st.record(), Some((image.len() as u32, crc32(&image))));
-        assert!(st.bootable());
-
-        download(&mut m, &mut st, &image);
-        assert_eq!(st.metadata_erases, 2);
-        assert_eq!(st.record(), None);
-        assert!(st.marker_present() && !st.bootable());
-    }
-
-    #[test]
-    fn manifest_rejects_bad_initial_sp() {
-        for sp in [0x2000_0000, SRAM_END + 8, SRAM_END - 4, 0xFFFF_FFFF] {
+        /// A download with a short last block: the tail is padded to the write
+        /// unit, and the manifest commits the size and CRC of the bytes received.
+        #[test]
+        fn pads_tail_and_commits() {
             let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-            let image = image_with_vectors(BLOCK, sp, (APP_BASE + 8) | 1);
+            let image = valid_image(2 * BLOCK + 100);
             download(&mut m, &mut st, &image);
-            assert_manifest_fails(&mut m, &mut st, DfuStatus::ErrFirmware);
+            // Until the manifest the vector unit stays erased: nothing boots.
+            assert_eq!(st.app(VECTOR_UNIT_LEN), [0xFF; VECTOR_UNIT_LEN]);
+            assert!(!st.bootable());
+            let s = manifest(&mut m, &mut st);
+            assert_eq!(s[STATUS], DfuStatus::Ok as u8);
+            assert_eq!(s[STATE], DfuState::DfuIdle as u8);
+            // The record = (received length, CRC-32 of exactly those bytes).
+            assert_eq!(st.record(), Some((image.len() as u32, crc32(&image))));
+            assert!(st.bootable());
+            // Blocks erased in stream order; image bytes landed; tail padded
+            // with 0xFF to the 8-byte write unit (100 → 104).
+            assert_eq!(st.erase_log, vec![0, 1, 2]);
+            assert_eq!(st.app(image.len()), &image[..]);
+            assert_eq!(st.app(2 * BLOCK + 104)[2 * BLOCK + 100..], [0xFF; 4]);
         }
-    }
 
-    #[test]
-    fn manifest_rejects_bad_entry_point() {
-        let len = BLOCK as u32;
-        for entry in [
-            APP_BASE + 8,         // no Thumb bit
-            (APP_BASE + 4) | 1,   // inside the vector words
-            (APP_BASE + len) | 1, // past the image
-            0x0000_0101,          // in the bootloader
-        ] {
+        /// DNLOAD(0) straight from `dfuIDLE` is `errSTALLEDPKT`, without flash
+        /// access.
+        #[test]
+        fn zero_length_is_an_error() {
             let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-            let image = image_with_vectors(BLOCK, SRAM_END, entry);
+            assert!(!m.dnload(&mut st, 0, &[]));
+            assert_eq!(m.state(), DfuState::Error);
+            let s = m.get_status(&mut st);
+            assert_eq!(s[STATUS], DfuStatus::ErrStalledPkt as u8);
+            assert_eq!(s[STATE], DfuState::Error as u8);
+            assert_eq!(st.record(), None);
+            assert!(!st.marker_present(), "no flash access at all");
+        }
+
+        /// A download that would run past the app slot is `errADDRESS`.
+        #[test]
+        fn stops_at_slot_end() {
+            let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+            // SPEC §6.3 oversize guard (strict form): a full app slot (119
+            // blocks) is accepted; the chunk that would spill into the metadata
+            // block is rejected without any storage call.
+            let full = vec![0xAB; APP_SLOT_SIZE as usize];
+            download(&mut m, &mut st, &full);
+            assert!(!m.dnload(&mut st, APP_BLOCK_COUNT as u16, &[0u8; 8]));
+            assert_eq!(m.status(), DfuStatus::ErrAddress);
+            assert_eq!(m.state(), DfuState::Error);
+            // The metadata block was never erased or programmed through the app
+            // slot calls (the FakeStorage asserts back this up for every test).
+            assert_eq!(st.erase_log.len() as u32, APP_BLOCK_COUNT);
+            assert!(st.erase_log.iter().all(|&b| b < APP_BLOCK_COUNT));
+            assert_eq!(st.record(), None);
+        }
+
+        /// A failed marker or block erase is `errERASE`, a failed program
+        /// `errWRITE`.
+        #[test]
+        fn storage_failures_set_status() {
+            let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+            st.fail_begin = true;
+            assert!(!m.dnload(&mut st, 0, &[0u8; BLOCK]));
+            assert_eq!(m.status(), DfuStatus::ErrErase);
+            assert!(st.erase_log.is_empty(), "no app erase without the marker");
+
+            let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+            st.fail_erase = true;
+            assert!(!m.dnload(&mut st, 0, &[0u8; BLOCK]));
+            assert_eq!(m.status(), DfuStatus::ErrErase);
+
+            let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+            st.fail_program = true;
+            assert!(!m.dnload(&mut st, 0, &[0u8; BLOCK]));
+            assert_eq!(m.status(), DfuStatus::ErrWrite);
+        }
+
+        /// The marker of an interrupted update is kept — its block is not erased
+        /// a second time — so a retry never passes through a state the SP-word
+        /// fallback would boot. The next update, over the committed image, does
+        /// erase it: the record has to go.
+        #[test]
+        fn retry_keeps_the_marker() {
+            let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+            download(&mut m, &mut st, &valid_image(BLOCK));
+            assert!(m.abort(&mut st));
+            assert_eq!(st.metadata_erases, 1);
+            let image = valid_image(BLOCK + 16);
             download(&mut m, &mut st, &image);
-            assert_manifest_fails(&mut m, &mut st, DfuStatus::ErrFirmware);
+            assert!(st.marker_present());
+            assert_eq!(st.metadata_erases, 1, "the retry kept the marker's block");
+            manifest(&mut m, &mut st);
+            assert_eq!(st.record(), Some((image.len() as u32, crc32(&image))));
+            assert!(st.bootable());
+
+            download(&mut m, &mut st, &image);
+            assert_eq!(st.metadata_erases, 2);
+            assert_eq!(st.record(), None);
+            assert!(st.marker_present() && !st.bootable());
+        }
+
+        /// A download on the `@DataFlash` alt is `errTARGET`, without flash access.
+        #[test]
+        fn data_flash_alt_is_refused() {
+            let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+            m.set_alt(1);
+            assert!(!m.dnload(&mut st, 0, &[0u8; BLOCK]));
+            assert_eq!(m.status(), DfuStatus::ErrTarget);
+            assert!(!st.marker_present(), "no flash access at all");
+        }
+
+        /// A block that follows a short one is `errADDRESS`: the stream no longer
+        /// maps onto erase blocks.
+        #[test]
+        fn block_after_short_one_fails() {
+            let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+            download(&mut m, &mut st, &[0x55; 100]); // short (final-looking) chunk
+            assert!(!m.dnload(&mut st, 1, &[0x66; BLOCK])); // ...followed by more data
+            assert_eq!(m.status(), DfuStatus::ErrAddress);
+        }
+
+        /// A block the host sends again (its ACK was lost) must not be
+        /// appended as the next one.
+        #[test]
+        fn repeated_block_fails() {
+            let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+            let image = valid_image(3 * BLOCK);
+            download(&mut m, &mut st, &image[..2 * BLOCK]);
+            assert!(!m.dnload(&mut st, 1, &image[BLOCK..2 * BLOCK]));
+            assert_eq!(m.status(), DfuStatus::ErrAddress);
+            assert_eq!(m.state(), DfuState::Error);
+            assert_eq!(st.erase_log, vec![0, 1], "no flash access for the repeat");
+        }
+
+        /// A block number that skips one is `errADDRESS`, without flash access.
+        #[test]
+        fn skipped_block_fails() {
+            let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+            let image = valid_image(3 * BLOCK);
+            download(&mut m, &mut st, &image[..BLOCK]);
+            assert!(!m.dnload(&mut st, 2, &image[2 * BLOCK..]));
+            assert_eq!(m.status(), DfuStatus::ErrAddress);
+            assert_eq!(st.erase_log, vec![0]);
+        }
+
+        #[test]
+        fn must_start_at_block_zero() {
+            let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+            assert!(!m.dnload(&mut st, 1, &[0u8; BLOCK]));
+            assert_eq!(m.status(), DfuStatus::ErrAddress);
+            assert!(!st.marker_present(), "no flash access at all");
+
+            // Nor does a finished download accept a block that would follow it.
+            let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+            let image = valid_image(BLOCK);
+            download(&mut m, &mut st, &image);
+            manifest(&mut m, &mut st);
+            assert!(!m.dnload(&mut st, 1, &[0u8; BLOCK]));
+            assert_eq!(m.status(), DfuStatus::ErrAddress);
+            assert_eq!(
+                st.app(BLOCK),
+                &image[..],
+                "the committed image is untouched"
+            );
+        }
+
+        /// Block 0 in the middle of a download starts over, as in the C++.
+        #[test]
+        fn block_zero_restarts() {
+            let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+            download(&mut m, &mut st, &[0x33; 2 * BLOCK]);
+            let image = valid_image(BLOCK + 40);
+            download(&mut m, &mut st, &image);
+            assert_eq!(st.erase_log, vec![0, 1, 0, 1]);
+            manifest(&mut m, &mut st);
+            assert_eq!(st.record(), Some((image.len() as u32, crc32(&image))));
+            assert!(st.bootable());
         }
     }
 
-    /// An image shorter than its own vector unit fails the size check.
-    #[test]
-    fn manifest_rejects_image_below_minimum_size() {
-        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-        download(&mut m, &mut st, &valid_image(8)[..4]);
-        assert_manifest_fails(&mut m, &mut st, DfuStatus::ErrFirmware);
-    }
+    mod manifest {
+        use super::*;
 
-    /// Flash that does not hold the bytes received fails the commit check
-    /// with `errVERIFY`.
-    #[test]
-    fn manifest_rejects_crc_mismatch() {
-        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-        download(&mut m, &mut st, &valid_image(2 * BLOCK));
-        st.flash[APP + BLOCK + 5] ^= 0x10;
-        assert_manifest_fails(&mut m, &mut st, DfuStatus::ErrVerify);
-    }
-
-    /// The upload is the app slot, 119 blocks, and stops before the metadata
-    /// block (the C++ `tud_dfu_upload_cb`).
-    #[test]
-    fn upload_streams_the_app_slot_and_ends_with_a_short_frame() {
-        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-        for (i, byte) in st.flash.iter_mut().enumerate() {
-            *byte = (i % 249) as u8;
+        /// An image of exactly the app slot's size is committed.
+        #[test]
+        fn commits_full_slot_image() {
+            let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+            let image = valid_image(APP_SLOT_SIZE as usize);
+            download(&mut m, &mut st, &image);
+            manifest(&mut m, &mut st);
+            assert_eq!(st.record(), Some((APP_SLOT_SIZE, crc32(&image))));
+            assert!(st.bootable());
         }
-        let mut collected = Vec::new();
-        let mut buf = [0u8; TRANSFER_SIZE];
-        loop {
-            let got = m.upload(&mut st, &mut buf).expect("upload stalled");
-            collected.extend_from_slice(&buf[..got]);
-            if got < buf.len() {
-                break;
+
+        /// A commit that fails to program reports `errWRITE` (the C++
+        /// `dfu_commit_image`), and the board stays parked.
+        #[test]
+        fn commit_failure_is_write_error() {
+            let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+            download(&mut m, &mut st, &valid_image(BLOCK));
+            st.fail_commit = true;
+            assert_manifest_fails(&mut m, &mut st, DfuStatus::ErrWrite);
+        }
+
+        #[test]
+        fn rejects_bad_initial_sp() {
+            for sp in [0x2000_0000, SRAM_END + 8, SRAM_END - 4, 0xFFFF_FFFF] {
+                let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+                let image = image_with_vectors(BLOCK, sp, (APP_BASE + 8) | 1);
+                download(&mut m, &mut st, &image);
+                assert_manifest_fails(&mut m, &mut st, DfuStatus::ErrFirmware);
             }
         }
-        assert_eq!(collected, st.app(APP_SLOT_SIZE as usize));
-        assert_eq!(collected.len(), 119 * BLOCK);
-        assert_eq!(m.state(), DfuState::DfuIdle);
-    }
 
-    /// An upload returns what flash holds: while an update is staged, the
-    /// vector unit reads erased and the rest of block 0 as downloaded.
-    #[test]
-    fn upload_of_a_staged_image_reads_the_erased_vector_unit() {
-        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-        let image = valid_image(BLOCK);
-        download(&mut m, &mut st, &image);
-        assert!(m.abort(&mut st));
-        let mut buf = [0u8; TRANSFER_SIZE];
-        assert_eq!(m.upload(&mut st, &mut buf), Some(BLOCK));
-        assert_eq!(buf[..VECTOR_UNIT_LEN], [0xFF; VECTOR_UNIT_LEN]);
-        assert_eq!(buf[VECTOR_UNIT_LEN..], image[VECTOR_UNIT_LEN..]);
-    }
-
-    #[test]
-    fn upload_on_the_dataflash_alt_clamps_at_8_kib() {
-        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-        m.set_alt(1);
-        let mut collected = Vec::new();
-        let mut buf = [0u8; TRANSFER_SIZE];
-        loop {
-            let got = m.upload(&mut st, &mut buf).expect("upload stalled");
-            collected.extend_from_slice(&buf[..got]);
-            if got < buf.len() {
-                break;
+        #[test]
+        fn rejects_bad_entry_point() {
+            let len = BLOCK as u32;
+            for entry in [
+                APP_BASE + 8,         // no Thumb bit
+                (APP_BASE + 4) | 1,   // inside the vector words
+                (APP_BASE + len) | 1, // past the image
+                0x0000_0101,          // in the bootloader
+            ] {
+                let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+                let image = image_with_vectors(BLOCK, SRAM_END, entry);
+                download(&mut m, &mut st, &image);
+                assert_manifest_fails(&mut m, &mut st, DfuStatus::ErrFirmware);
             }
         }
-        assert_eq!(collected, st.data_flash);
+
+        /// An image shorter than its own vector unit fails the size check.
+        #[test]
+        fn rejects_undersized_image() {
+            let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+            download(&mut m, &mut st, &valid_image(8)[..4]);
+            assert_manifest_fails(&mut m, &mut st, DfuStatus::ErrFirmware);
+        }
+
+        /// Flash that does not hold the bytes received fails the commit check
+        /// with `errVERIFY`.
+        #[test]
+        fn rejects_crc_mismatch() {
+            let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+            download(&mut m, &mut st, &valid_image(2 * BLOCK));
+            st.flash[APP + BLOCK + 5] ^= 0x10;
+            assert_manifest_fails(&mut m, &mut st, DfuStatus::ErrVerify);
+        }
     }
 
-    #[test]
-    fn upload_read_failure_stalls_into_error() {
-        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-        st.fail_read = true;
-        assert!(m.upload(&mut st, &mut [0u8; 64]).is_none());
-        assert_eq!(m.status(), DfuStatus::ErrStalledPkt);
+    mod state_requests {
+        use super::*;
+
+        /// CLRSTATUS is the way out of `dfuERROR` (ABORT is refused there), and the
+        /// next download starts at block 0.
+        #[test]
+        fn clr_status_leaves_error() {
+            let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+            assert!(!m.dnload(&mut st, 0, &[])); // force dfuERROR
+            assert!(!m.abort(&mut st), "ABORT is invalid in dfuERROR");
+            assert!(m.clr_status());
+            assert_eq!(m.state(), DfuState::DfuIdle);
+            assert_eq!(m.status(), DfuStatus::Ok);
+            download(&mut m, &mut st, &[0x22; BLOCK]);
+            assert_eq!(st.erase_log, vec![0]);
+        }
+
+        /// ABORT returns to `dfuIDLE`; the next download starts over at block 0.
+        #[test]
+        fn abort_discards_the_download() {
+            let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+            download(&mut m, &mut st, &[0x33; 2 * BLOCK]);
+            assert!(m.abort(&mut st));
+            assert_eq!(m.state(), DfuState::DfuIdle);
+            let image = valid_image(BLOCK);
+            download(&mut m, &mut st, &image);
+            assert_eq!(st.erase_log, vec![0, 1, 0]); // restarted at block 0
+            manifest(&mut m, &mut st);
+            assert_eq!(st.record(), Some((BLOCK as u32, crc32(&image))));
+        }
+
+        /// A download cut off after its first block leaves the marker,
+        /// an erased vector unit and no record — the board parks.
+        #[test]
+        fn abort_leaves_nothing_bootable() {
+            let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+            let image = valid_image(3 * BLOCK);
+            download(&mut m, &mut st, &image[..BLOCK]);
+            assert!(m.abort(&mut st));
+            assert!(st.marker_present());
+            assert_eq!(st.record(), None);
+            assert_eq!(st.app(VECTOR_UNIT_LEN), [0xFF; VECTOR_UNIT_LEN]);
+            assert_eq!(
+                st.app(BLOCK)[VECTOR_UNIT_LEN..],
+                image[VECTOR_UNIT_LEN..BLOCK]
+            );
+            assert!(!st.bootable());
+        }
+
+        /// A request the current state does not allow stalls into `dfuERROR`, and
+        /// the first failure's status is kept.
+        #[test]
+        fn ill_timed_request_enters_error() {
+            // DNLOAD while uploading.
+            let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+            let mut buf = [0u8; 64];
+            m.upload(&mut st, &mut buf).expect("upload");
+            assert_eq!(m.state(), DfuState::UploadIdle);
+            assert!(!m.dnload(&mut st, 0, &[0u8; 8]));
+            assert_eq!(m.state(), DfuState::Error);
+
+            // UPLOAD mid-download; the first failure's code is kept.
+            let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+            download(&mut m, &mut st, &[0x77; BLOCK]);
+            assert!(m.upload(&mut st, &mut buf).is_none());
+            assert_eq!(m.status(), DfuStatus::ErrStalledPkt);
+            st.fail_erase = true;
+            assert!(!m.dnload(&mut st, 1, &[0u8; 8]));
+            assert_eq!(m.status(), DfuStatus::ErrStalledPkt); // first cause kept
+        }
+
+        /// A bus reset mid-download returns to `dfuIDLE` with status OK.
+        #[test]
+        fn bus_reset_returns_to_idle() {
+            let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+            download(&mut m, &mut st, &[0x88; BLOCK]);
+            m.bus_reset(&mut st);
+            assert_eq!(m.state(), DfuState::DfuIdle);
+            assert_eq!(m.status(), DfuStatus::Ok);
+            assert_eq!(m.received_len(), 0);
+        }
+
+        /// In a stable state GETSTATUS and GETSTATE only report; CLRSTATUS outside
+        /// `dfuERROR` stalls.
+        #[test]
+        fn get_status_only_reports() {
+            let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+            let s = m.get_status(&mut st);
+            assert_eq!(s, [0, 0, 0, 0, DfuState::DfuIdle as u8, 0]);
+            assert_eq!(m.get_state(), DfuState::DfuIdle as u8);
+            assert!(!m.clr_status(), "CLRSTATUS outside dfuERROR stalls");
+        }
     }
 
-    #[test]
-    fn download_on_the_dataflash_alt_is_rejected() {
-        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-        m.set_alt(1);
-        assert!(!m.dnload(&mut st, 0, &[0u8; BLOCK]));
-        assert_eq!(m.status(), DfuStatus::ErrTarget);
-        assert!(!st.marker_present(), "no flash access at all");
+    mod upload {
+        use super::*;
+
+        /// The upload is the app slot, 119 blocks, and stops before the metadata
+        /// block (the C++ `tud_dfu_upload_cb`).
+        #[test]
+        fn streams_slot_then_short_frame() {
+            let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+            for (i, byte) in st.flash.iter_mut().enumerate() {
+                *byte = (i % 249) as u8;
+            }
+            let mut collected = Vec::new();
+            let mut buf = [0u8; TRANSFER_SIZE];
+            loop {
+                let got = m.upload(&mut st, &mut buf).expect("upload stalled");
+                collected.extend_from_slice(&buf[..got]);
+                if got < buf.len() {
+                    break;
+                }
+            }
+            assert_eq!(collected, st.app(APP_SLOT_SIZE as usize));
+            assert_eq!(collected.len(), 119 * BLOCK);
+            assert_eq!(m.state(), DfuState::DfuIdle);
+        }
+
+        /// An upload returns what flash holds: while an update is staged, the
+        /// vector unit reads erased and the rest of block 0 as downloaded.
+        #[test]
+        fn staged_vector_unit_reads_erased() {
+            let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+            let image = valid_image(BLOCK);
+            download(&mut m, &mut st, &image);
+            assert!(m.abort(&mut st));
+            let mut buf = [0u8; TRANSFER_SIZE];
+            assert_eq!(m.upload(&mut st, &mut buf), Some(BLOCK));
+            assert_eq!(buf[..VECTOR_UNIT_LEN], [0xFF; VECTOR_UNIT_LEN]);
+            assert_eq!(buf[VECTOR_UNIT_LEN..], image[VECTOR_UNIT_LEN..]);
+        }
+
+        /// The `@DataFlash` alt uploads the 8 KiB data flash and stops.
+        #[test]
+        fn data_flash_stops_at_end() {
+            let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+            m.set_alt(1);
+            let mut collected = Vec::new();
+            let mut buf = [0u8; TRANSFER_SIZE];
+            loop {
+                let got = m.upload(&mut st, &mut buf).expect("upload stalled");
+                collected.extend_from_slice(&buf[..got]);
+                if got < buf.len() {
+                    break;
+                }
+            }
+            assert_eq!(collected, st.data_flash);
+        }
+
+        /// A storage read failure stalls the upload into `dfuERROR`.
+        #[test]
+        fn read_failure_stalls() {
+            let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+            st.fail_read = true;
+            assert!(m.upload(&mut st, &mut [0u8; 64]).is_none());
+            assert_eq!(m.status(), DfuStatus::ErrStalledPkt);
+        }
     }
 
-    #[test]
-    fn data_after_a_short_mid_stream_chunk_is_an_address_error() {
-        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-        download(&mut m, &mut st, &[0x55; 100]); // short (final-looking) chunk
-        assert!(!m.dnload(&mut st, 1, &[0x66; BLOCK])); // ...followed by more data
-        assert_eq!(m.status(), DfuStatus::ErrAddress);
+    mod ownership {
+        use super::*;
+
+        /// Block 0 fails with `errWRITE`, before any flash access,
+        /// while the CAN transport owns flash.
+        #[test]
+        fn refused_while_can_owns() {
+            let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+            st.can_owns = true;
+            assert!(!m.dnload(&mut st, 0, &valid_image(BLOCK)));
+            assert_eq!(m.status(), DfuStatus::ErrWrite);
+            assert_eq!(m.state(), DfuState::Error);
+            assert!(!st.owns_flash());
+            assert!(!st.marker_present() && st.erase_log.is_empty());
+        }
+
+        /// The download owns flash from block 0 until its manifest has run.
+        #[test]
+        fn held_until_manifest() {
+            let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+            assert!(!st.owns_flash());
+            download(&mut m, &mut st, &valid_image(2 * BLOCK));
+            assert!(st.owns_flash());
+            assert!(m.dnload(&mut st, 0, &[]));
+            assert!(st.owns_flash(), "still owned until the manifest has run");
+            m.get_status(&mut st);
+            assert!(!st.owns_flash());
+            assert!(st.bootable());
+        }
+
+        #[test]
+        fn failed_manifest_releases() {
+            let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+            download(&mut m, &mut st, &image_with_vectors(BLOCK, 0, 0));
+            assert_manifest_fails(&mut m, &mut st, DfuStatus::ErrFirmware);
+            assert!(!st.owns_flash());
+        }
+
+        #[test]
+        fn abort_and_reset_release() {
+            let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+            download(&mut m, &mut st, &valid_image(BLOCK));
+            assert!(m.abort(&mut st));
+            assert!(!st.owns_flash());
+
+            download(&mut m, &mut st, &valid_image(BLOCK));
+            m.bus_reset(&mut st);
+            assert!(!st.owns_flash());
+        }
+
+        #[test]
+        fn every_failure_releases() {
+            // The marker could not be put in place.
+            let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+            st.fail_begin = true;
+            assert!(!m.dnload(&mut st, 0, &[0u8; BLOCK]));
+            assert!(!st.owns_flash());
+
+            // A flash failure mid-download.
+            let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+            download(&mut m, &mut st, &valid_image(BLOCK));
+            st.fail_program = true;
+            assert!(!m.dnload(&mut st, 1, &[0u8; BLOCK]));
+            assert!(!st.owns_flash());
+
+            // A block out of order.
+            let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+            download(&mut m, &mut st, &valid_image(BLOCK));
+            assert!(!m.dnload(&mut st, 5, &[0u8; BLOCK]));
+            assert!(!st.owns_flash());
+
+            // A request invalid mid-download.
+            let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+            download(&mut m, &mut st, &valid_image(BLOCK));
+            assert!(m.upload(&mut st, &mut [0u8; 64]).is_none());
+            assert!(!st.owns_flash());
+        }
+
+        /// Once ownership ended (the caller's timeout, VBUS removal) the next
+        /// block is `errADDRESS` and a manifest `errNOTDONE`, without flash
+        /// access (the fake asserts ownership on every flash call).
+        #[test]
+        fn lost_ownership_stops_download() {
+            let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+            let image = valid_image(2 * BLOCK);
+            download(&mut m, &mut st, &image[..BLOCK]);
+            st.release_flash();
+            assert!(!m.dnload(&mut st, 1, &image[BLOCK..]));
+            assert_eq!(m.status(), DfuStatus::ErrAddress);
+
+            let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+            download(&mut m, &mut st, &image);
+            st.release_flash();
+            assert_manifest_fails(&mut m, &mut st, DfuStatus::ErrNotDone);
+        }
     }
 
-    /// A block the host sends again (its ACK was lost) must not be
-    /// appended as the next one.
-    #[test]
-    fn repeated_block_is_an_address_error() {
-        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-        let image = valid_image(3 * BLOCK);
-        download(&mut m, &mut st, &image[..2 * BLOCK]);
-        assert!(!m.dnload(&mut st, 1, &image[BLOCK..2 * BLOCK]));
-        assert_eq!(m.status(), DfuStatus::ErrAddress);
-        assert_eq!(m.state(), DfuState::Error);
-        assert_eq!(st.erase_log, vec![0, 1], "no flash access for the repeat");
-    }
+    mod string_descriptor {
+        use super::*;
 
-    #[test]
-    fn skipped_block_is_an_address_error() {
-        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-        let image = valid_image(3 * BLOCK);
-        download(&mut m, &mut st, &image[..BLOCK]);
-        assert!(!m.dnload(&mut st, 2, &image[2 * BLOCK..]));
-        assert_eq!(m.status(), DfuStatus::ErrAddress);
-        assert_eq!(st.erase_log, vec![0]);
-    }
-
-    #[test]
-    fn download_must_start_at_block_zero() {
-        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-        assert!(!m.dnload(&mut st, 1, &[0u8; BLOCK]));
-        assert_eq!(m.status(), DfuStatus::ErrAddress);
-        assert!(!st.marker_present(), "no flash access at all");
-
-        // Nor does a finished download accept a block that would follow it.
-        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-        let image = valid_image(BLOCK);
-        download(&mut m, &mut st, &image);
-        manifest(&mut m, &mut st);
-        assert!(!m.dnload(&mut st, 1, &[0u8; BLOCK]));
-        assert_eq!(m.status(), DfuStatus::ErrAddress);
-        assert_eq!(
-            st.app(BLOCK),
-            &image[..],
-            "the committed image is untouched"
-        );
-    }
-
-    /// Block 0 fails with `errWRITE`, before any flash access,
-    /// while the CAN transport owns flash.
-    #[test]
-    fn download_refused_while_can_owns_flash() {
-        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-        st.can_owns = true;
-        assert!(!m.dnload(&mut st, 0, &valid_image(BLOCK)));
-        assert_eq!(m.status(), DfuStatus::ErrWrite);
-        assert_eq!(m.state(), DfuState::Error);
-        assert!(!st.owns_flash());
-        assert!(!st.marker_present() && st.erase_log.is_empty());
-    }
-
-    #[test]
-    fn download_owns_flash_until_the_manifest() {
-        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-        assert!(!st.owns_flash());
-        download(&mut m, &mut st, &valid_image(2 * BLOCK));
-        assert!(st.owns_flash());
-        assert!(m.dnload(&mut st, 0, &[]));
-        assert!(st.owns_flash(), "still owned until the manifest has run");
-        m.get_status(&mut st);
-        assert!(!st.owns_flash());
-        assert!(st.bootable());
-    }
-
-    #[test]
-    fn failed_manifest_releases_flash() {
-        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-        download(&mut m, &mut st, &image_with_vectors(BLOCK, 0, 0));
-        assert_manifest_fails(&mut m, &mut st, DfuStatus::ErrFirmware);
-        assert!(!st.owns_flash());
-    }
-
-    #[test]
-    fn abort_and_bus_reset_release_flash() {
-        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-        download(&mut m, &mut st, &valid_image(BLOCK));
-        assert!(m.abort(&mut st));
-        assert!(!st.owns_flash());
-
-        download(&mut m, &mut st, &valid_image(BLOCK));
-        m.bus_reset(&mut st);
-        assert!(!st.owns_flash());
-    }
-
-    #[test]
-    fn every_download_failure_releases_flash() {
-        // The marker could not be put in place.
-        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-        st.fail_begin = true;
-        assert!(!m.dnload(&mut st, 0, &[0u8; BLOCK]));
-        assert!(!st.owns_flash());
-
-        // A flash failure mid-download.
-        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-        download(&mut m, &mut st, &valid_image(BLOCK));
-        st.fail_program = true;
-        assert!(!m.dnload(&mut st, 1, &[0u8; BLOCK]));
-        assert!(!st.owns_flash());
-
-        // A block out of order.
-        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-        download(&mut m, &mut st, &valid_image(BLOCK));
-        assert!(!m.dnload(&mut st, 5, &[0u8; BLOCK]));
-        assert!(!st.owns_flash());
-
-        // A request invalid mid-download.
-        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-        download(&mut m, &mut st, &valid_image(BLOCK));
-        assert!(m.upload(&mut st, &mut [0u8; 64]).is_none());
-        assert!(!st.owns_flash());
-    }
-
-    /// Once ownership ended (the caller's timeout, VBUS removal) the next
-    /// block is `errADDRESS` and a manifest `errNOTDONE`, without flash
-    /// access (the fake asserts ownership on every flash call).
-    #[test]
-    fn download_without_ownership_cannot_continue() {
-        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-        let image = valid_image(2 * BLOCK);
-        download(&mut m, &mut st, &image[..BLOCK]);
-        st.release_flash();
-        assert!(!m.dnload(&mut st, 1, &image[BLOCK..]));
-        assert_eq!(m.status(), DfuStatus::ErrAddress);
-
-        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-        download(&mut m, &mut st, &image);
-        st.release_flash();
-        assert_manifest_fails(&mut m, &mut st, DfuStatus::ErrNotDone);
-    }
-
-    /// Block 0 in the middle of a download starts over, as in the C++.
-    #[test]
-    fn block_zero_restarts_the_download() {
-        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-        download(&mut m, &mut st, &[0x33; 2 * BLOCK]);
-        let image = valid_image(BLOCK + 40);
-        download(&mut m, &mut st, &image);
-        assert_eq!(st.erase_log, vec![0, 1, 0, 1]);
-        manifest(&mut m, &mut st);
-        assert_eq!(st.record(), Some((image.len() as u32, crc32(&image))));
-        assert!(st.bootable());
-    }
-
-    #[test]
-    fn requests_invalid_in_the_current_state_stall_into_error() {
-        // DNLOAD while uploading.
-        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-        let mut buf = [0u8; 64];
-        m.upload(&mut st, &mut buf).expect("upload");
-        assert_eq!(m.state(), DfuState::UploadIdle);
-        assert!(!m.dnload(&mut st, 0, &[0u8; 8]));
-        assert_eq!(m.state(), DfuState::Error);
-
-        // UPLOAD mid-download; the first failure's code is kept.
-        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-        download(&mut m, &mut st, &[0x77; BLOCK]);
-        assert!(m.upload(&mut st, &mut buf).is_none());
-        assert_eq!(m.status(), DfuStatus::ErrStalledPkt);
-        st.fail_erase = true;
-        assert!(!m.dnload(&mut st, 1, &[0u8; 8]));
-        assert_eq!(m.status(), DfuStatus::ErrStalledPkt); // first cause kept
-    }
-
-    #[test]
-    fn bus_reset_returns_to_idle_from_anywhere() {
-        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-        download(&mut m, &mut st, &[0x88; BLOCK]);
-        m.bus_reset(&mut st);
-        assert_eq!(m.state(), DfuState::DfuIdle);
-        assert_eq!(m.status(), DfuStatus::Ok);
-        assert_eq!(m.received_len(), 0);
-    }
-
-    #[test]
-    fn get_status_reports_without_side_effects_in_stable_states() {
-        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-        let s = m.get_status(&mut st);
-        assert_eq!(s, [0, 0, 0, 0, DfuState::DfuIdle as u8, 0]);
-        assert_eq!(m.get_state(), DfuState::DfuIdle as u8);
-        assert!(!m.clr_status(), "CLRSTATUS outside dfuERROR stalls");
-    }
-
-    /// bLength is one byte, so 126 bytes of text is the most a
-    /// string descriptor holds; longer text is refused, never wrapped.
-    #[test]
-    fn string_descriptor_refuses_text_beyond_its_length_byte() {
-        let mut buf = [0u8; TRANSFER_SIZE];
-        let longest = [b'a'; 126];
-        let descriptor = string_descriptor(&mut buf, &longest).expect("fits");
-        assert_eq!(descriptor.len(), 254);
-        assert_eq!(descriptor[..4], [254, DESC_STRING, b'a', 0]);
-        assert_eq!(string_descriptor(&mut buf, &[b'a'; 127]), None);
-        assert_eq!(string_descriptor(&mut buf, &[b'a'; 2000]), None);
+        /// bLength is one byte, so 126 bytes of text is the most a
+        /// string descriptor holds; longer text is refused, never wrapped.
+        #[test]
+        fn refuses_overlong_text() {
+            let mut buf = [0u8; TRANSFER_SIZE];
+            let longest = [b'a'; 126];
+            let descriptor = string_descriptor(&mut buf, &longest).expect("fits");
+            assert_eq!(descriptor.len(), 254);
+            assert_eq!(descriptor[..4], [254, DESC_STRING, b'a', 0]);
+            assert_eq!(string_descriptor(&mut buf, &[b'a'; 127]), None);
+            assert_eq!(string_descriptor(&mut buf, &[b'a'; 2000]), None);
+        }
     }
 
     mod in_packets {
@@ -1924,30 +1971,35 @@ mod tests {
             assert_eq!(shape(128, 64), (1, false));
         }
 
+        /// A reply shorter than requested ends with its short packet.
         #[test]
-        fn short_reply_ends_with_short_packet() {
+        fn short_reply_is_one_packet() {
             assert_eq!(shape(18, 64), (1, false));
             assert_eq!(shape(18, 255), (1, false));
         }
 
+        /// A reply of exactly the requested length needs no zero-length packet.
         #[test]
-        fn exact_length_needs_no_zero_packet() {
+        fn exact_length_adds_no_packet() {
             assert_eq!(shape(64, 64), (1, false));
         }
 
+        /// A reply of whole packets, shorter than requested, ends with a
+        /// zero-length packet.
         #[test]
-        fn whole_packets_below_requested_add_zero_packet() {
+        fn whole_packets_add_zero_packet() {
             assert_eq!(shape(64, 255), (2, true));
             assert_eq!(shape(128, 255), (3, true));
         }
 
         #[test]
-        fn empty_reply_is_one_zero_packet() {
+        fn empty_reply_is_zero_packet() {
             assert_eq!(shape(0, 64), (1, true));
         }
 
+        /// A request for 0 bytes has no data stage at all.
         #[test]
-        fn zero_length_request_has_no_data_stage() {
+        fn zero_length_request_sends_nothing() {
             assert_eq!(in_packets(&[1, 2, 3], 0).count(), 0);
         }
     }
@@ -2015,7 +2067,7 @@ mod tests {
         }
 
         #[test]
-        fn serves_the_standard_and_class_requests() {
+        fn serves_standard_and_class_requests() {
             let config = DfuConfig::default();
             let served = [
                 setup_bytes(IN, REQ_GET_DESCRIPTOR, 0x0100, 0, 18),
@@ -2086,8 +2138,9 @@ mod tests {
             }
         }
 
+        /// The device descriptor is the C++ bootloader's, byte for byte.
         #[test]
-        fn device_descriptor_is_the_cpp_identity() {
+        fn device_descriptor_matches_cpp() {
             let config = DfuConfig::default();
             let mut device = DfuDevice::new(&config, UNIQUE_ID);
             let raw = setup_bytes(IN, REQ_GET_DESCRIPTOR, 0x0100, 0, 64);
@@ -2098,8 +2151,10 @@ mod tests {
             );
         }
 
+        /// The configuration descriptor: one DFU interface with two alt settings
+        /// and the functional descriptor.
         #[test]
-        fn configuration_descriptor_declares_two_alt_settings() {
+        fn configuration_declares_two_alts() {
             let config = DfuConfig::default();
             let mut device = DfuDevice::new(&config, UNIQUE_ID);
             let raw = setup_bytes(IN, REQ_GET_DESCRIPTOR, 0x0200, 0, 255);
@@ -2116,8 +2171,10 @@ mod tests {
             );
         }
 
+        /// The language ID, the default manufacturer and product names, and the
+        /// two memory-layout strings.
         #[test]
-        fn string_descriptors_default_names_and_layouts() {
+        fn strings_default_names_and_layouts() {
             let config = DfuConfig::default();
             let mut device = DfuDevice::new(&config, UNIQUE_ID);
             let raw = setup_bytes(IN, REQ_GET_DESCRIPTOR, 0x0300, 0, 255);
@@ -2141,7 +2198,7 @@ mod tests {
         /// digits per word (the C++ `idString`): 66 bytes, so more than one
         /// EP0 packet.
         #[test]
-        fn serial_string_is_the_unique_id_in_hex() {
+        fn serial_is_unique_id_hex() {
             let config = DfuConfig::default();
             let mut device = DfuDevice::new(&config, UNIQUE_ID);
             assert_eq!(
@@ -2155,8 +2212,9 @@ mod tests {
             );
         }
 
+        /// The config block's names replace the default ones.
         #[test]
-        fn string_descriptors_use_config_block_names() {
+        fn strings_use_config_names() {
             let mut config = DfuConfig::default();
             config.manufacturer[..4].copy_from_slice(b"Acme");
             config.manufacturer_len = 4;
@@ -2267,8 +2325,9 @@ mod tests {
             assert!(!st.owns_flash());
         }
 
+        /// DFU_DETACH is handed to the caller, which resets.
         #[test]
-        fn detach_is_reported_to_the_caller() {
+        fn detach_reaches_the_caller() {
             let config = DfuConfig::default();
             let (mut device, mut st) = (DfuDevice::new(&config, UNIQUE_ID), FakeStorage::new());
             let req = device
@@ -2283,7 +2342,7 @@ mod tests {
         /// A DNLOAD longer than wTransferSize is stalled, and
         /// the download it belonged to ends in `dfuERROR`.
         #[test]
-        fn download_longer_than_transfer_size_stalls_into_error() {
+        fn oversized_download_stalls_into_error() {
             let config = DfuConfig::default();
             let (mut device, mut st) = (DfuDevice::new(&config, UNIQUE_ID), FakeStorage::new());
             let get_status = setup_bytes(IN | 0x21, DFU_GETSTATUS, 0, 0, 6);
@@ -2316,7 +2375,7 @@ mod tests {
         /// A DNLOAD announced with `wLength` > 0 whose data stage the host
         /// ended early is neither a short block nor the end of the download.
         #[test]
-        fn download_data_stage_shorter_than_wlength_stalls_into_error() {
+        fn short_data_stage_fails_download() {
             let config = DfuConfig::default();
             let dnload = |block, len| setup_bytes(0x21, DFU_DNLOAD, block, 0, len);
             let get_status = setup_bytes(IN | 0x21, DFU_GETSTATUS, 0, 0, 6);
@@ -2358,7 +2417,7 @@ mod tests {
         /// `wLength` 0 is what completes a download: the next GETSTATUS runs
         /// the manifest.
         #[test]
-        fn download_with_wlength_zero_reaches_the_manifest() {
+        fn zero_wlength_reaches_manifest() {
             let config = DfuConfig::default();
             let (mut device, mut st) = (DfuDevice::new(&config, UNIQUE_ID), FakeStorage::new());
             let image = super::valid_image(64);
@@ -2388,7 +2447,7 @@ mod tests {
         /// Any other request with a data stage shorter than announced is
         /// stalled without touching the DFU state.
         #[test]
-        fn other_out_data_stage_shorter_than_wlength_stalls() {
+        fn other_short_data_stage_stalls() {
             let config = DfuConfig::default();
             let (mut device, mut st) = (DfuDevice::new(&config, UNIQUE_ID), FakeStorage::new());
             let req = device
@@ -2409,7 +2468,7 @@ mod tests {
         /// Any other host-to-device request with a data stage that long is
         /// stalled without touching the DFU state.
         #[test]
-        fn other_out_data_stage_longer_than_transfer_size_stalls() {
+        fn other_oversized_data_stage_stalls() {
             let config = DfuConfig::default();
             let (mut device, mut st) = (DfuDevice::new(&config, UNIQUE_ID), FakeStorage::new());
             assert!(device

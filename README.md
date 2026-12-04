@@ -27,7 +27,7 @@ built on).
 memory map: bootloader at `0x0000`–`0x3FFF`, application slot at `0x4000`, metadata record in the
 last flash block. The image-validity check, the state the application is entered in, and the
 enter-bootloader handoff match the C++ bootloader, so an application image built for one runs under
-the other. The lean `bootloader.bin` is 15,260 B of the 16,384 B size gate.
+the other. The lean `bootloader.bin` is 15,320 B of the 16,384 B size gate.
 
 **Not yet run on hardware.** To fit 16 KB, issue #51 replaced three things the hardware results
 below were obtained with, and none of the replacements has run on silicon:
@@ -301,6 +301,13 @@ against the C++ bootloader can be.
 - **No CAN idle reset in CAN-only mode.** The C++ bootloader resets out of CAN update mode after
   20 s without an accepted protocol frame. This bootloader stays in CAN-only update mode until GO
   or a reset.
+- **One re-ACK for a resent final DATA window.** When the host resends a final window of more
+  than 256 frames after a lost ACK, this bootloader acknowledges it once, at its end. The C++
+  bootloader matches the sequence number modulo 256 and so acknowledges it twice. Windows of up
+  to 256 frames are answered identically.
+- **Start-up waits end in a reset.** The waits for the battery-backup, HOCO and operating-mode
+  flags are bounded; if a flag never sets, the bootloader resets and tries again. The C++
+  bootloader's FSP start-up waits without limit.
 - **DFU `wTransferSize` is 2048, not 64.** The C++ bootloader's DFU functional descriptor
   advertises 64-byte transfers; this one advertises 2048 (one flash block per download request).
   Plain `dfu-util -a0 -D <file>` reads the descriptor and works with both. A host script that pins
@@ -313,10 +320,12 @@ against the C++ bootloader can be.
 - **DFU state machine is stricter than TinyUSB's.**
   - A zero-length DNLOAD from `dfuIDLE` stalls and enters `dfuERROR`; TinyUSB accepts it, and the
     C++ manifest then reports `errNOTDONE`.
-  - A DNLOAD or UPLOAD in a state that does not allow it, or a DNLOAD longer than
-    `wTransferSize`, stalls and enters `dfuERROR` with `errSTALLEDPKT`. TinyUSB stalls such a
-    DNLOAD without changing state and serves an UPLOAD in any state.
+  - A DNLOAD or UPLOAD in a state that does not allow it, a DNLOAD longer than
+    `wTransferSize`, or a DNLOAD whose data stage is shorter than its `wLength`, stalls and
+    enters `dfuERROR` with `errSTALLEDPKT`. TinyUSB stalls such a DNLOAD without changing state
+    and serves an UPLOAD in any state.
   - CLRSTATUS outside `dfuERROR` and ABORT inside it stall; TinyUSB accepts both in any state.
+  - SET_INTERFACE does not reset the DFU state; TinyUSB's does.
 - **DFU upload.** UPLOAD streams the region from its start and ignores `wValue`; the C++
   bootloader reads at block number × length on every request. Alt 1 uploads the 8 KB data flash;
   the C++ bootloader returns the application slot on either alt setting.
@@ -403,8 +412,8 @@ application nor completes an update:
 
 | Flavor | Command | `bootloader.bin` | Logging | Panic |
 |--------|---------|------------------|---------|-------|
-| **Lean** (shipped) | `cargo build --release -p bootloader` | **15,260 B** | none: defmt is absent from the graph | reset (`SCB::sys_reset`) |
-| **Debug** (bring-up only) | `cargo build --release -p bootloader --features defmt` | 22,824 B, larger than the 16 KB region | `defmt` over RTT | `panic-probe` (log, then reset) |
+| **Lean** (shipped) | `cargo build --release -p bootloader` | **15,320 B** | none: defmt is absent from the graph | reset (`SCB::sys_reset`) |
+| **Debug** (bring-up only) | `cargo build --release -p bootloader --features defmt` | 22,864 B, larger than the 16 KB region | `defmt` over RTT | `panic-probe` (log, then reset) |
 
 Only the lean build fits the 16,384 B (`0x4000`) bootloader region, and only it is size-gated (CI
 and `scripts/build-out.*`). The debug image links into `0x0000`–`0x7FFF`, over the start of the
@@ -465,7 +474,8 @@ it, on **`embassy-ra4m1-v*` tag pushes (releases)** and on manual `workflow_disp
   fetch the private `ra4m1-embassy` git dependency (a pull request from a fork gets no secrets, so
   its run fails at this step)
 - `cargo fmt --all -- --check`
-- `cargo clippy -- -D warnings` (firmware members on the target triple, `boot-logic` on the host)
+- `cargo clippy -- -D warnings` (firmware members on the target triple, the bootloader again with
+  `--features defmt`, `boot-logic` on the host)
 - `cargo test -p boot-logic` (host)
 - `cargo build --release` for `thumbv7em-none-eabihf`, then a hard **16,384 B** size gate on the
   lean `bootloader.bin` (the job fails above it) and a byte-check of the OFS0/OFS1/Security-MPU

@@ -190,11 +190,24 @@ fn prepare_for_48mhz(system: &ra4m1::SYSTEM) {
     system.prcr.write(|w| unsafe { w.bits(PRCR_LOCK) });
 }
 
-/// Spin until `settled` holds, without a limit, as FSP's start-up waits on
-/// the same flags. Going on after a timeout would be worse than waiting: the
-/// part would run at 48 MHz in the wrong operating mode, or use the backup
-/// domain before it is valid. Nothing resets a wait that never ends: the
-/// option bytes keep both watchdogs off (`ofs.rs`).
+/// How long [`spin_until`] polls a start-up flag before it gives up: about a
+/// second on the 8 MHz clock the part resets to, where each of these flags
+/// settles within milliseconds.
+const SETTLE_SPINS: u32 = 1_000_000;
+
+/// Spin until `settled` holds; reset the chip if it never does.
+///
+/// FSP's start-up waits on the same flags without a limit. Here both
+/// watchdogs are off (`ofs.rs`), so a flag that never sets would hang the
+/// board before the boot decision, with nothing to end the wait. Going on
+/// after a timeout would be worse than either: the part would run at 48 MHz
+/// in the wrong operating mode, or use the backup domain before it is valid.
+/// The reset runs the start-up again from the top — a retry.
 fn spin_until(mut settled: impl FnMut() -> bool) {
-    while !settled() {}
+    for _ in 0..SETTLE_SPINS {
+        if settled() {
+            return;
+        }
+    }
+    cortex_m::peripheral::SCB::sys_reset()
 }

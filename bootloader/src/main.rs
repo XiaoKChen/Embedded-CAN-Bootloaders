@@ -69,6 +69,7 @@ use boot_logic::image_meta;
 use boot_logic::memory_map::APP_BASE;
 use core::sync::atomic::{AtomicU8, Ordering};
 use cortex_m::peripheral::scb::SystemHandler;
+use cortex_m::peripheral::syst::SystClkSource;
 use cortex_m_rt::entry;
 use embassy_executor::Executor;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
@@ -98,9 +99,12 @@ const DOUBLE_TAP_MAGIC: u32 = 0x0773_8135;
 /// App-requested CAN-update handoff magic in `VBTBKR[4..8]` (SPEC §1.4).
 const CAN_UPDATE_MAGIC: u32 = 0xB007_CAFE;
 
-/// SPEC §2 step 3 (R9): the double-tap arming window — 500 ms at ICLK
-/// 48 MHz (`cortex_m::asm::delay` waits at least this many cycles).
-const DOUBLE_TAP_WINDOW_CYCLES: u32 = clocks::ICLK_HZ / 2;
+/// SPEC §2 step 3 (R9): the double-tap window, in SysTick periods of 1 ms —
+/// the C++ waits until its millisecond tick reads 500.
+const DOUBLE_TAP_WINDOW_MS: u32 = 500;
+
+/// SysTick reload value for a 1 ms period on the processor clock (ICLK).
+const SYSTICK_RELOAD_1MS: u32 = clocks::ICLK_HZ / 1000 - 1;
 
 /// NVIC enable/pending words the jump sequence clears: all 240 lines the
 /// architecture allows, as the C++ `boot5` loop over CMSIS `NVIC->ICER[8]`
@@ -232,20 +236,21 @@ fn main() -> ! {
         run_update_mode(board, EntryMode::CanOnly);
     }
 
-    // SPEC §2 step 3 (R9): a non-power-on reset arms the double-tap window —
-    // magic in, 500 ms wait, magic out. A second reset tap inside the window
-    // leaves the magic set and re-enters step 1 on the next boot. The
-    // busy-wait is the documented pre-executor exception (docs/plan.md §4):
-    // no executor exists yet, so there is nothing to starve.
+    // SPEC §2 step 3 (R9), in the C++ `main`'s order: a reset other than
+    // power-on arms the magic; then EVERY boot waits out the 500 ms window
+    // and clears the word. A second reset tap inside the window finds the
+    // magic still set and re-enters step 1 on the next boot. The busy-wait
+    // is the documented pre-executor exception (docs/plan.md §4): no
+    // executor exists yet, so there is nothing to starve.
     if board.system.rstsr0.read().porf().bit_is_clear() {
         vbtbkr::write_word(
             &board.system,
             vbtbkr::DOUBLE_TAP_WORD_OFFSET,
             DOUBLE_TAP_MAGIC,
         );
-        cortex_m::asm::delay(DOUBLE_TAP_WINDOW_CYCLES);
-        vbtbkr::clear_word(&board.system, vbtbkr::DOUBLE_TAP_WORD_OFFSET);
     }
+    wait_double_tap_window();
+    vbtbkr::clear_word(&board.system, vbtbkr::DOUBLE_TAP_WORD_OFFSET);
 
     // SPEC §2 step 4 (R10/R11): full metadata validation with the stock
     // SP-word fallback only when there is neither a record nor the
@@ -322,6 +327,27 @@ fn run_update_mode(board: board::Board, mode: EntryMode) -> ! {
                 .spawn(led::blink(board.pfs, board.pmisc).expect("led pool empty: spawned twice"));
         }
     })
+}
+
+/// Busy-wait the 500 ms double-tap window on SysTick, as the C++ times it
+/// (`while (board_millis() < 500)`): 500 periods of 1 ms on the processor
+/// clock, counted by polling COUNTFLAG — no interrupt, so nothing depends on
+/// how fast this loop runs from flash.
+///
+/// Leaves SysTick stopped with its interrupt off. `jump_to_app` then zeroes
+/// its registers; update mode never uses it.
+fn wait_double_tap_window() {
+    // SAFETY: transient core-singleton acquisition before the executor
+    // exists; nothing else uses SysTick (the time base is GPT320).
+    let mut syst = unsafe { cortex_m::Peripherals::steal() }.SYST;
+    syst.set_clock_source(SystClkSource::Core);
+    syst.set_reload(SYSTICK_RELOAD_1MS);
+    syst.clear_current();
+    syst.enable_counter();
+    for _ in 0..DOUBLE_TAP_WINDOW_MS {
+        while !syst.has_wrapped() {}
+    }
+    syst.disable_counter();
 }
 
 /// Data-flash gate + config-block load (R34/R40), run once at update-mode
@@ -412,9 +438,10 @@ fn jump_to_app(board: board::Board) -> ! {
     // Monitor); this project never enables it.
     p.SPMON.mspmpuctl.write(|w| unsafe { w.bits(0) });
 
-    // SysTick stopped, cleared and not pending. This bootloader never starts
-    // it (its time base is GPT320); the C++ one runs it as its millisecond
-    // tick and leaves its exception at the lowest priority
+    // SysTick stopped, cleared and not pending. This bootloader runs it
+    // only to time the double-tap window, without its interrupt, and stops
+    // it there (its time base is GPT320); the C++ one runs it as its
+    // millisecond tick and leaves its exception at the lowest priority
     // (`SysTick_Config`), so that is set here too.
     // SAFETY: plain register writes — 0 stops the counter and its interrupt;
     // the priority byte is the SysTick handler's own.

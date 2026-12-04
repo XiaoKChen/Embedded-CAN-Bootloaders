@@ -7,11 +7,11 @@
 //!
 //! Owns:        the boot decision (double-tap and CAN-update magics, the 500 ms double-tap
 //!              window, app validation), the jump sequence to `APP_BASE` (R12), the thread-mode
-//!              `EXECUTOR`, the shared `FLASH` driver, its owner latch [`FLASH_OWNER`] and
-//!              `CONFIG`, and per-mode task spawning.
+//!              `EXECUTOR`, the shared `FLASH` driver, the one instance of its owner latch
+//!              ([`FLASH_OWNER`]) and `CONFIG`, and per-mode task spawning.
 //! Not here:    clock bring-up and peripheral singletons (`board.rs`); the transceiver-rail
 //!              power-up (`drivers/usb_rail.rs`); the CAN, USB DFU and LED task bodies
-//!              (`tasks/`); image validation logic (`boot_logic`).
+//!              (`tasks/`); image validation logic and the owner latch's rules (`boot_logic`).
 //! Invariants:  the boot decision and `jump_to_app` run pre-executor and never return into the
 //!              bootloader; the application is entered in the state the C++ bootloader's
 //!              `boot5` leaves (interrupts masked — see `jump_to_app`); the config block is
@@ -65,9 +65,10 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
 mod fmt;
 
 use boot_logic::dfu_config::{self, DfuConfig};
+pub use boot_logic::flash_owner::FlashOwner;
+use boot_logic::flash_owner::FlashOwnerLatch;
 use boot_logic::image_meta;
 use boot_logic::memory_map::APP_BASE;
-use core::sync::atomic::{AtomicU8, Ordering};
 use cortex_m::peripheral::scb::SystemHandler;
 use cortex_m::peripheral::syst::SystClkSource;
 use cortex_m_rt::entry;
@@ -138,50 +139,9 @@ pub type FlashMutex = Mutex<NoopRawMutex, FlashLp>;
 /// (docs/plan.md §4). Initialized once via `StaticCell` at update-mode entry.
 static FLASH: StaticCell<FlashMutex> = StaticCell::new();
 
-/// An update transport that can own flash (see [`FLASH_OWNER`]).
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum FlashOwner {
-    /// The CAN update session (`tasks/can_update.rs`).
-    Can = 1,
-    /// The USB DFU download (`tasks/usb_dfu.rs`).
-    Dfu = 2,
-}
-
-/// Which update transport, if any, owns flash. See [`FLASH_OWNER`].
-pub struct FlashOwnerLatch(AtomicU8);
-
-impl FlashOwnerLatch {
-    /// No transport owns flash.
-    const FREE: u8 = 0;
-
-    /// Take ownership for `who`. True when `who` now owns flash (it was
-    /// free, or `who` already held it); false when the other transport does.
-    pub fn try_take(&self, who: FlashOwner) -> bool {
-        self.held_by(who)
-            || self
-                .0
-                .compare_exchange(Self::FREE, who as u8, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-    }
-
-    /// Give ownership up. Does nothing unless `who` holds it, so a transport
-    /// may release without checking and can never release the other's hold.
-    pub fn release(&self, who: FlashOwner) {
-        // An `Err` only says `who` was not the holder: nothing to release.
-        let _ =
-            self.0
-                .compare_exchange(who as u8, Self::FREE, Ordering::Relaxed, Ordering::Relaxed);
-    }
-
-    /// True while `who` owns flash.
-    pub fn held_by(&self, who: FlashOwner) -> bool {
-        self.0.load(Ordering::Relaxed) == who as u8
-    }
-}
-
 /// Flash-owner latch between the two update transports of parked mode (the
-/// C++ `dfu_owns_flash` / `can_update_owns_flash` pair).
+/// C++ `dfu_owns_flash` / `can_update_owns_flash` pair); the latch itself is
+/// `boot_logic::flash_owner`.
 ///
 /// [`FlashMutex`] serializes single block operations only; both tasks yield
 /// between blocks. This latch gives one transport the whole erase → program
@@ -199,14 +159,15 @@ impl FlashOwnerLatch {
 ///   fails the download with `errWRITE` before any flash access. Every
 ///   later block and the manifest commit require `held_by(Dfu)`. It
 ///   releases at manifest (passed or failed), abort, any download failure,
-///   a USB reset or unmount, and its ownership timeout.
+///   a USB reset, any change of configuration, VBUS removal, and its
+///   ownership timeout.
 ///
 /// A transport that goes silent must not lock the other out until a reset:
 /// each releases after [`FLASH_OWNER_IDLE_TIMEOUT`] without an accepted
 /// frame (CAN) or block (DFU). Nothing is erased then; the
 /// update-in-progress marker keeps the board parked until an update
 /// completes.
-pub static FLASH_OWNER: FlashOwnerLatch = FlashOwnerLatch(AtomicU8::new(FlashOwnerLatch::FREE));
+pub static FLASH_OWNER: FlashOwnerLatch = FlashOwnerLatch::new();
 
 /// How long a silent transport keeps [`FLASH_OWNER`] (the C++
 /// `CAN_UPDATE_IDLE_TIMEOUT_MS`).

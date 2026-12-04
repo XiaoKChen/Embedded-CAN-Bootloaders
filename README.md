@@ -27,23 +27,42 @@ built on).
 memory map: bootloader at `0x0000`–`0x3FFF`, application slot at `0x4000`, metadata record in the
 last flash block. The image-validity check, the state the application is entered in, and the
 enter-bootloader handoff match the C++ bootloader, so an application image built for one runs under
-the other. The lean `bootloader.bin` is 13,388 B of the 16,384 B size gate.
+the other. The lean `bootloader.bin` is 15,260 B of the 16,384 B size gate.
 
 **Not yet run on hardware.** To fit 16 KB, issue #51 replaced three things the hardware results
 below were obtained with, and none of the replacements has run on silicon:
 
-- **USB DFU** is served by a hand-written EP0-only USB device stack
-  (`bootloader/src/drivers/usbfs.rs`, `bootloader/src/tasks/usb_dfu.rs`). `embassy-usb` is no
-  longer linked into the bootloader, and the parked-mode LED is a GPIO blink instead of the GPT
-  PWM fade.
+- **USB DFU, the whole path.** A hand-written EP0-only USB device stack serves it: the register
+  layer in `bootloader/src/drivers/usbfs.rs`, the transfers and flash in
+  `bootloader/src/tasks/usb_dfu.rs`, the descriptors, requests and DFU state machine in
+  `crates/boot-logic/src/dfu.rs`. `embassy-usb` is no longer linked into the bootloader, and the
+  parked-mode LED is a GPIO blink instead of the GPT PWM fade. No part of it has met a real host:
+  enumeration with the chip's unique ID as the serial-number string, the D+ pull-up following
+  VBUS, suspend and resume, a download with its deferred commit, an upload that ends in a
+  zero-length packet, DFU_DETACH, and the flash-owner latch shared with the CAN transport.
 - **Start-up** now makes the battery-backup domain valid and switches the chip from its reset
-  low-voltage operating mode to high-speed mode before it raises the clock
-  (`bootloader/src/board.rs`).
+  low-voltage operating mode to high-speed mode before it raises the clock, and routes the USB
+  pins on every boot path (`bootloader/src/board.rs`).
 - **The jump** enters the application with interrupts disabled and in the chip state listed under
   [One application image for both bootloaders](#one-application-image-for-both-bootloaders).
 
 These paths are covered by the host tests, the CI gates and the Renode suites only; Renode has no
 USBFS model, and emulation does not stand in for silicon on the other two.
+
+A suggested bench order, each step relying on the ones before it:
+
+1. **Enumeration.** `dfu-util -l` lists `2341:0369` with both alt settings and a serial number of
+   32 hex digits.
+2. **Bus events.** Unplug and replug the cable; suspend and resume the host port.
+3. **Download.** A small image, then one that fills all 119 blocks, each through the manifest and
+   `dfu-util -e` (detach, reset, boot).
+4. **Upload.** `dfu-util -a0 -U` returns the 243,712 B application slot and ends.
+5. **Fault injection.** Pull the cable after block 0: the board parks. Download an image with a
+   bad initial SP: the manifest reports `errFIRMWARE` and the board parks.
+6. **Interlock.** A DFU download started during a CAN session fails with `errWRITE`; the SIZE
+   of a CAN session started during a DFU download is NAKed `ERR_STATE`; an owner that goes
+   silent for 20 s lets the other transport in.
+7. **CAN.** The full flow with the unmodified `can_flash.py`.
 
 The milestone notes below are dated records of how the work got here. Their hardware results
 describe the firmware of their date (the `embassy-usb` DFU stack, the LED-fade task, the
@@ -163,7 +182,7 @@ bootloader region, byte-identical to stock. Every application (the demo app incl
 **Migrating a board that ran the earlier 32 KB Rust bootloader.** Erase the whole chip before
 flashing this one, or at least erase `0x4000`–`0x7FFF` and the metadata block
 (`0x3F800`–`0x3FFFF`). The earlier bootloader occupied `0x0000`–`0x7FFF`. A flashing tool that
-erases only the sectors it writes replaces the first 16 KB with the new 13 KB image and leaves
+erases only the sectors it writes replaces the first 16 KB with the new image and leaves
 the old bootloader's code in `0x4000`–`0x7FFF`, which is now the start of the application slot.
 With no valid metadata record and no update-in-progress marker, the stock SP-word fallback reads
 that leftover code as an application vector table and may jump into it. A metadata record left
@@ -189,15 +208,17 @@ bootloaders keep the same contract:
   | Record present (magic and header CRC good), a later check fails | Park in the bootloader. |
   | No record (wrong magic or header CRC), marker set | Park: an update was interrupted. The SP-word fallback is not tried. |
   | No record, no marker | Boot if the SP word at `0x4000` reads `0x20xx_xxxx` (the stock fallback), else park. This is how an image flashed over SWD into an erased metadata block starts. |
-- **State at entry** (`jump_to_app` in `bootloader/src/main.rs`, the C++ `boot5`):
+- **State at entry** (`board::init` in `bootloader/src/board.rs`, which runs on every boot path,
+  then `jump_to_app` in `bootloader/src/main.rs`; the C++ start-up and `boot5`):
   - *Core.* Interrupts disabled (PRIMASK set), every NVIC line disabled and not pending, SysTick
-    stopped and not pending, VTOR at `0x4000`, CONTROL = 0 (privileged thread mode on the main
-    stack, no floating-point context), MSP loaded from the image's first word.
+    stopped and not pending with its exception at the lowest priority, VTOR at `0x4000`,
+    CONTROL = 0 (privileged thread mode on the main stack, no floating-point context), MSP loaded
+    from the image's first word.
   - *Clocks and power.* The HOCO 48 MHz clock tree (ICLK 48 / PCLKA 48 / PCLKB 24 / FCLK 24 MHz),
     the USB clock on HOCO, high-speed operating mode, the flash cache enabled, the battery-backup
     domain valid.
-  - *Peripherals.* The USB FS pins (P407, P914, P915) routed to USBFS, USBFS itself
-    module-stopped, the LED pin (P111) an output driving low, the main-stack monitor off.
+  - *Peripherals.* The USB FS pins (P407, P914, P915) routed to USBFS since start-up, USBFS
+    itself module-stopped, the LED pin (P111) an output driving low, the main-stack monitor off.
 
   The application enables interrupts itself: `demo-app` and the `ra4m1-hal` examples do it as the
   first statement of `main`.
@@ -216,27 +237,59 @@ as FSP-based start-up code does (the Arduino core included):
   programmed (`MSPMPUOAD`, `MSPMPUSA`, `MSPMPUEA`, and `NMIER.SPEEN`). This bootloader leaves them
   at their reset values. Both bootloaders hand over with the monitor itself disabled.
 
-### An update over CAN, step by step
+### An update over CAN or USB DFU, step by step
 
-The CAN update follows the C++ bootloader's sequence, so that a reset at any instant leaves the
-old application bootable or the board parked in the bootloader, and never a partial image
-running:
+Both transports follow the C++ bootloader's sequence and run the same two flash routines for its
+first and last step (`mark_update_pending` and `commit_image` in
+`bootloader/src/tasks/can_update.rs`), so that a reset at any instant leaves the old application
+bootable or the board parked in the bootloader, and never a partial image running:
 
-1. **Only protocol frames are answered.** A command frame's unused bytes must carry the `0xFF`
-   fill; any other frame on the command ID is taken for application traffic and ignored.
-2. **SIZE** below 8 bytes (the two vector words) or above the slot's 243,712 B is refused with
-   `ERR_SIZE`.
-3. **ERASE** puts the update-in-progress marker in place before it erases the application
-   slot: it erases the metadata block and programs the marker (a marker left by an interrupted
-   update is kept as it is). If the slot was not bootable, the block at `0x4000` is erased
-   first and read back, so the SP-word fallback finds no SP word. The 119 application blocks
-   are then erased from the first one up.
-4. **DATA** programs the image without its first 8 bytes. The initial SP and the reset vector
+1. **The marker goes in before the application slot changes.** The metadata block is erased and
+   the update-in-progress marker programmed (a marker left by an interrupted update is kept as
+   it is). If the slot was not bootable, the block at `0x4000` is erased first and read back, so
+   the SP-word fallback finds no SP word.
+2. **The image is programmed without its first 8 bytes.** The initial SP and the reset vector
    stay in the bootloader's RAM, so the SP word in flash reads erased over a partial image.
-5. **VERIFY** runs the boot-time SP and reset-vector checks on the 8 bytes it holds, then the
-   CRC-32 over those bytes followed by flash. A failure is answered `ERR_CRC` and writes
-   nothing. On a match the 8 bytes are programmed at `0x4000`, then the record: the record is
-   written last.
+3. **The commit check** runs the boot-time size, SP and reset-vector checks on the 8 bytes held
+   in RAM, then the CRC-32 over those bytes followed by flash. A failure writes nothing: the
+   marker stays and the board parks until an update completes.
+4. **The commit** programs the 8 bytes at `0x4000`, then the record: the record is written last.
+
+One transport owns flash from its first step to its last. In parked mode, where both run, a
+flash-owner latch refuses the other one meanwhile, and an owner that accepts no frame (CAN) or
+block (DFU) for 20 s loses it without anything being erased.
+
+**Over CAN** (CAN Update Protocol v1, `can_flash.py`):
+
+- Only protocol frames are answered. A command frame's unused bytes must carry the `0xFF` fill;
+  any other frame on the command ID is taken for application traffic and ignored.
+- **SIZE** below 8 bytes (the two vector words) or above the slot's 243,712 B is refused with
+  `ERR_SIZE`. An accepted SIZE takes flash; while a DFU download owns it, SIZE, ERASE, DATA and
+  VERIFY are NAKed `ERR_STATE`.
+- **ERASE** does step 1, then erases the 119 application blocks from the first one up.
+- **DATA** does step 2.
+- **VERIFY** does step 3 against the CRC-32 the host sent, and on a match step 4. A failure is
+  answered `ERR_CRC`.
+
+**Over USB DFU** (`dfu-util -a0 -D <file>`):
+
+- **DNLOAD block 0** takes flash and does step 1. While a CAN session owns flash it fails with
+  `errWRITE` before any flash access.
+- **Every DNLOAD** carries one 2 KB flash block, which is erased, programmed (step 2 for the
+  first) and read back before the request completes. `wValue` is the block number: blocks must
+  arrive in order and full-size except the last, and stay inside the 119-block slot, or the
+  download ends with `errADDRESS`. A download to alt 1 (`@DataFlash`) ends with `errTARGET`.
+- **The manifest** (the GETSTATUS after the zero-length DNLOAD) does step 3 and, when it passes,
+  step 4. The host sends no CRC: the bootloader keeps one over the bytes as they arrive and
+  step 3 compares it with what flash holds. A size, SP or reset-vector failure is `errFIRMWARE`,
+  a CRC mismatch `errVERIFY`, a failed commit `errWRITE`.
+- **The download ends**, and gives flash up, at the manifest (passed or failed), DFU_ABORT, any
+  failure, a USB bus reset, a change of configuration, VBUS removal, or the 20 s timeout. A
+  later block or manifest without ownership is refused (`errADDRESS`, `errNOTDONE`).
+- **DFU_DETACH** (`dfu-util -e`) resets the board 100 ms later into the boot decision, which
+  validates the new image before it boots it.
+- **UPLOAD** returns the 119-block application slot as flash holds it on alt 0 (the metadata
+  block is not served) and the 8 KB data flash on alt 1.
 
 ### Known remaining differences from the C++ bootloader
 
@@ -252,6 +305,27 @@ against the C++ bootloader can be.
   advertises 64-byte transfers; this one advertises 2048 (one flash block per download request).
   Plain `dfu-util -a0 -D <file>` reads the descriptor and works with both. A host script that pins
   the C++ value with `-t 64` fails here.
+- **DFU flash work finishes inside the request.** A block is erased and programmed before its
+  DNLOAD completes, so a failed block stalls that DNLOAD, and `dfuDNBUSY` and `dfuMANIFEST` are
+  never reported. The C++ bootloader ACKs the DNLOAD, does the flash work after the following
+  GETSTATUS (which reports `dfuDNBUSY`, or `dfuMANIFEST` for the manifest) and reports a failure
+  on a later GETSTATUS. `bwPollTimeout` is 0 in both.
+- **DFU state machine is stricter than TinyUSB's.**
+  - A zero-length DNLOAD from `dfuIDLE` stalls and enters `dfuERROR`; TinyUSB accepts it, and the
+    C++ manifest then reports `errNOTDONE`.
+  - A DNLOAD or UPLOAD in a state that does not allow it, or a DNLOAD longer than
+    `wTransferSize`, stalls and enters `dfuERROR` with `errSTALLEDPKT`. TinyUSB stalls such a
+    DNLOAD without changing state and serves an UPLOAD in any state.
+  - CLRSTATUS outside `dfuERROR` and ABORT inside it stall; TinyUSB accepts both in any state.
+- **DFU upload.** UPLOAD streams the region from its start and ignores `wValue`; the C++
+  bootloader reads at block number × length on every request. Alt 1 uploads the 8 KB data flash;
+  the C++ bootloader returns the application slot on either alt setting.
+- **USB standard requests.** SET_CONFIGURATION with a value of 2 or more, SET_INTERFACE with an
+  alt setting of 2 or more, and SET_FEATURE / CLEAR_FEATURE stall; TinyUSB accepts them.
+- **When a DFU download gives flash up.** Here also at a USB bus reset and when VBUS goes; the
+  C++ bootloader's stack reports neither, so it releases at the next enumeration or after its
+  20 s timeout. When the 20 s timeout fires here, a control transfer in flight at that moment is
+  cut off, and the host's next SETUP starts a new one.
 - **Residual chip state at the jump.** The ICU `IELSR0`–`IELSR3` links and the stack-monitor
   registers, as listed under
   [One application image for both bootloaders](#one-application-image-for-both-bootloaders).
@@ -262,7 +336,7 @@ against the C++ bootloader can be.
 crates/
   boot-logic/       pure logic (no_std, zero HAL/PAC/executor deps, host-testable):
                      memory map, CRC32, image metadata, CAN Update Protocol v1 engine,
-                     DFU config parsing
+                     USB DFU device logic, DFU config parsing
   ra4m1-embassy/     shared chip runtime: clock bring-up, custom embassy-time driver
                      (GPT320), VBTBKR backup-register access, PFS pin-function writes,
                      and the RA4M1 USBFS embassy-usb-driver (`usb` feature)
@@ -328,8 +402,8 @@ application nor completes an update:
 
 | Flavor | Command | `bootloader.bin` | Logging | Panic |
 |--------|---------|------------------|---------|-------|
-| **Lean** (shipped) | `cargo build --release -p bootloader` | **13,388 B** | none: defmt is absent from the graph | reset (`SCB::sys_reset`) |
-| **Debug** (bring-up only) | `cargo build --release -p bootloader --features defmt` | larger than 16 KB | `defmt` over RTT | `panic-probe` (log, then reset) |
+| **Lean** (shipped) | `cargo build --release -p bootloader` | **15,260 B** | none: defmt is absent from the graph | reset (`SCB::sys_reset`) |
+| **Debug** (bring-up only) | `cargo build --release -p bootloader --features defmt` | 22,824 B, larger than the 16 KB region | `defmt` over RTT | `panic-probe` (log, then reset) |
 
 Only the lean build fits the 16,384 B (`0x4000`) bootloader region, and only it is size-gated (CI
 and `scripts/build-out.*`). The debug image links into `0x0000`–`0x7FFF`, over the start of the

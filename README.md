@@ -165,9 +165,9 @@ flashing this one, or at least erase `0x4000`–`0x7FFF` and the metadata block
 (`0x3F800`–`0x3FFFF`). The earlier bootloader occupied `0x0000`–`0x7FFF`. A flashing tool that
 erases only the sectors it writes replaces the first 16 KB with the new 13 KB image and leaves
 the old bootloader's code in `0x4000`–`0x7FFF`, which is now the start of the application slot.
-With no valid metadata record, the stock SP-word fallback reads that leftover code as an
-application vector table and may jump into it. A metadata record left from the old map describes
-an image at `0x8000`, so it must go too.
+With no valid metadata record and no update-in-progress marker, the stock SP-word fallback reads
+that leftover code as an application vector table and may jump into it. A metadata record left
+from the old map describes an image at `0x8000`, so it must go too.
 
 ### One application image for both bootloaders
 
@@ -179,9 +179,16 @@ bootloaders keep the same contract:
   `image_crc32`, and `header_crc32` over the first 12 bytes. `image_size` is in [8, 243,712]; the
   initial SP is 8-byte aligned and inside `(0x2000_0000, 0x2000_8000]`; the reset vector has the
   Thumb bit set and points inside the image, past the two vector words; the CRC-32 covers
-  `[0x4000, 0x4000 + image_size)`. With no valid record (wrong magic or header CRC) an image whose
-  SP word reads `0x20xx_xxxx` still boots, which is how an SWD-flashed image without a record
-  starts; a record that fails any later check parks the board in the bootloader.
+  `[0x4000, 0x4000 + image_size)`.
+- **Boot decision** (`image_meta::app_bootable`, the C++ `boot_decide`). Next to the record, at
+  `0x0003_F810`, sits the 8-byte update-in-progress marker: `0xB007F1A5` and its complement.
+
+  | Metadata block | Decision |
+  |---|---|
+  | Record valid | Boot. The marker is not looked at. |
+  | Record present (magic and header CRC good), a later check fails | Park in the bootloader. |
+  | No record (wrong magic or header CRC), marker set | Park: an update was interrupted. The SP-word fallback is not tried. |
+  | No record, no marker | Boot if the SP word at `0x4000` reads `0x20xx_xxxx` (the stock fallback), else park. This is how an image flashed over SWD into an erased metadata block starts. |
 - **State at entry** (`jump_to_app` in `bootloader/src/main.rs`, the C++ `boot5`):
   - *Core.* Interrupts disabled (PRIMASK set), every NVIC line disabled and not pending, SysTick
     stopped and not pending, VTOR at `0x4000`, CONTROL = 0 (privileged thread mode on the main
@@ -209,6 +216,28 @@ as FSP-based start-up code does (the Arduino core included):
   programmed (`MSPMPUOAD`, `MSPMPUSA`, `MSPMPUEA`, and `NMIER.SPEEN`). This bootloader leaves them
   at their reset values. Both bootloaders hand over with the monitor itself disabled.
 
+### An update over CAN, step by step
+
+The CAN update follows the C++ bootloader's sequence, so that a reset at any instant leaves the
+old application bootable or the board parked in the bootloader, and never a partial image
+running:
+
+1. **Only protocol frames are answered.** A command frame's unused bytes must carry the `0xFF`
+   fill; any other frame on the command ID is taken for application traffic and ignored.
+2. **SIZE** below 8 bytes (the two vector words) or above the slot's 243,712 B is refused with
+   `ERR_SIZE`.
+3. **ERASE** puts the update-in-progress marker in place before it erases the application
+   slot: it erases the metadata block and programs the marker (a marker left by an interrupted
+   update is kept as it is). If the slot was not bootable, the block at `0x4000` is erased
+   first and read back, so the SP-word fallback finds no SP word. The 119 application blocks
+   are then erased from the first one up.
+4. **DATA** programs the image without its first 8 bytes. The initial SP and the reset vector
+   stay in the bootloader's RAM, so the SP word in flash reads erased over a partial image.
+5. **VERIFY** runs the boot-time SP and reset-vector checks on the 8 bytes it holds, then the
+   CRC-32 over those bytes followed by flash. A failure is answered `ERR_CRC` and writes
+   nothing. On a match the 8 bytes are programmed at `0x4000`, then the record: the record is
+   written last.
+
 ### Known remaining differences from the C++ bootloader
 
 The application contract above is the same under both bootloaders. This list covers the
@@ -226,7 +255,6 @@ against the C++ bootloader can be.
 - **Residual chip state at the jump.** The ICU `IELSR0`–`IELSR3` links and the stack-monitor
   registers, as listed under
   [One application image for both bootloaders](#one-application-image-for-both-bootloaders).
-- TBD-MARKER
 
 ## Repo layout
 
@@ -294,9 +322,9 @@ option bytes.
 
 ### Build flavors: lean (default) vs debug (`defmt`)
 
-`defmt` is an optional bootloader feature, **off by default**. The two flavors run the same code
-paths (CAN flashing, USB-DFU, CRC/metadata validation, the full boot decision); the debug flavor
-adds diagnostic logging and no longer fits the bootloader region:
+`defmt` is an optional bootloader feature, **off by default**. The debug flavor adds diagnostic
+logging and no longer fits the bootloader region, so it is a bench build that neither boots an
+application nor completes an update:
 
 | Flavor | Command | `bootloader.bin` | Logging | Panic |
 |--------|---------|------------------|---------|-------|
@@ -304,9 +332,12 @@ adds diagnostic logging and no longer fits the bootloader region:
 | **Debug** (bring-up only) | `cargo build --release -p bootloader --features defmt` | larger than 16 KB | `defmt` over RTT | `panic-probe` (log, then reset) |
 
 Only the lean build fits the 16,384 B (`0x4000`) bootloader region, and only it is size-gated (CI
-and `scripts/build-out.*`). The debug image reaches past `0x4000` into the application slot: use it
-to bring the bootloader up on a board with no application, never to flash one (an erase of the app
-slot would blank the debug image's own code) and never as a release image. The
+and `scripts/build-out.*`). The debug image links into `0x0000`–`0x7FFF`, over the start of the
+application slot. It never boots an application: its boot decision does not read the slot,
+because its own code lies at `0x4000`, and always parks. Its flash driver refuses to erase or
+program below `0x8000`, so an update is refused at its first erase there instead of erasing the
+code that performs it. Use it to bring the bootloader up over SWD and to watch the paths that
+stop short of an update, never as a release image. The
 `-Tdefmt.x` link argument is emitted from each binary's `build.rs`, not `.cargo/config.toml`,
 because `defmt.x` only exists when the `defmt` crate is in the graph. The bootloader emits it
 only under its `defmt` feature, and `demo-app` (always defmt) emits it unconditionally.

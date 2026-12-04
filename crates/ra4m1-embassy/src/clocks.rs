@@ -30,6 +30,12 @@ pub(crate) const PRCR_PRC0_CLOCKS: u16 = 0x0001;
 /// PRCR protocol lives in one place).
 pub(crate) const PRCR_PRC1_LPM_VBT: u16 = 0x0002;
 
+/// SCKDIVCR bits 18:16 for PCLKB /2. The RA4M1 requires these bits to hold
+/// the same value as the PCKB field (FSP
+/// `BSP_FEATURE_CGC_SCKDIVCR_BCLK_MATCHES_PCLKB`); the `ra4m1` PAC has no
+/// field for them, and their reset value (0b100) does not match PCKB = 0b001.
+const SCKDIVCR_B18_16_MIRROR_PCKB_DIV2: u32 = 0b001 << 16;
+
 /// System (CPU) clock after [`init_hoco_48mhz`], in Hz.
 pub const ICLK_HZ: u32 = 48_000_000;
 /// Peripheral module clock A after [`init_hoco_48mhz`], in Hz.
@@ -87,6 +93,10 @@ pub fn init_hoco_48mhz(system: &SYSTEM) {
     // Dividers before the source switch so no domain overshoots its limit
     // when SCKSCR flips to the faster oscillator.
     system.sckdivcr.write(|w| {
+        // SAFETY: sets only bits 18:16, to the PCLKB divider value the part
+        // requires there (see the constant); every divider field of the
+        // register is written right below.
+        unsafe { w.bits(SCKDIVCR_B18_16_MIRROR_PCKB_DIV2) };
         w.ick()._000(); // ICLK  /1 -> 48 MHz
         w.pcka()._000(); // PCLKA /1 -> 48 MHz
         w.pckb()._001(); // PCLKB /2 -> 24 MHz

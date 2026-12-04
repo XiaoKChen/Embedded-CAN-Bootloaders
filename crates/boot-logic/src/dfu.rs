@@ -128,8 +128,8 @@ const DEFAULT_PRODUCT: &str = "UNO R4 Minima DFU";
 /// - `8*2Ka` read-only blocks = `BOOT_SIZE / FLASH_BLOCK_SIZE` = 16 KB / 2 KB = 8;
 /// - `119*2Kg` erase/write blocks = the app slot (`APP_BLOCK_COUNT`), where downloads clamp
 ///   (the machine's SPEC §6.3 oversize guard);
-/// - `1*2Ka` read-only block = the metadata block: uploads read through it, and only the
-///   update marker and the manifest's commit write it;
+/// - `1*2Ka` read-only block = the metadata block: only the update marker and the
+///   manifest's commit write it, and uploads stop before it, as the C++'s do;
 /// - 8 + 119 + 1 = 128 blocks = the whole 256 KB code flash.
 ///
 /// Const-asserted below so a memory-map edit cannot silently desync it.
@@ -146,8 +146,8 @@ const _: () = assert!(
     "CODE_FLASH_LAYOUT '8*2Ka' desynced from the bootloader region"
 );
 const _: () = assert!(
-    APP_BLOCK_COUNT == 119 && WRITABLE_BLOCKS == 119 + 1,
-    "CODE_FLASH_LAYOUT '119*2Kg,1*2Ka' desynced from the app slot + metadata block"
+    APP_BLOCK_COUNT == 119,
+    "CODE_FLASH_LAYOUT '119*2Kg' desynced from the app slot"
 );
 const _: () = assert!(
     (8 + 119 + 1) * FLASH_BLOCK_SIZE == CODE_FLASH_SIZE,
@@ -683,16 +683,6 @@ impl<'a> DfuDevice<'a> {
 
 // --- The state machine -----------------------------------------------------
 
-/// The `119*2Kg,1*2Ka` region of the layout string: the 119 app blocks
-/// plus the metadata block. This is the *descriptor/upload* extent only —
-/// downloads clamp at [`APP_SLOT_SIZE`] (the SPEC §6.3 oversize guard),
-/// so the metadata block is readable over DFU but written exclusively by
-/// [`DfuStorage::begin_update`] and [`DfuStorage::commit`].
-pub const WRITABLE_BLOCKS: u32 = APP_BLOCK_COUNT + 1;
-
-/// Byte size of the `@CodeFlash` upload region (offset 0 = `APP_BASE`).
-pub const WRITABLE_SIZE: u32 = WRITABLE_BLOCKS * FLASH_BLOCK_SIZE;
-
 /// Data-flash size: 8 KB (SPEC §1.2) — the `@DataFlash` upload clamp.
 pub const DATA_FLASH_SIZE: u32 = 8 * 1024;
 
@@ -715,8 +705,8 @@ pub enum BeginError {
 /// Which memory the host is addressing = the interface alt setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DfuAlt {
-    /// Alt 0 `@CodeFlash`: offset 0 = `APP_BASE`. Downloads clamp at
-    /// the 119-block app slot; uploads span the full 120-block window.
+    /// Alt 0 `@CodeFlash`: offset 0 = `APP_BASE`. Downloads and uploads
+    /// both end with the 119-block app slot.
     CodeFlash,
     /// Alt 1 `@DataFlash`: offset 0 = data-flash base. Upload only —
     /// downloads are rejected (`errTARGET`). Deviation from the C, which
@@ -1038,7 +1028,10 @@ impl DfuMachine {
         true
     }
 
-    /// DFU_UPLOAD: fill `buf` from the current alt's region. Returns
+    /// DFU_UPLOAD: fill `buf` from the current alt's region — for
+    /// `@CodeFlash` the app slot as flash holds it, the C++
+    /// `tud_dfu_upload_cb`'s extent: the vector unit reads erased while an
+    /// update is staged, and the metadata block is not served. Returns
     /// `Some(count)` to reply with `count` bytes (`count < buf.len()`
     /// is the short frame that ends the upload) or `None` to stall.
     pub fn upload<S: DfuStorage>(&mut self, storage: &mut S, buf: &mut [u8]) -> Option<usize> {
@@ -1054,7 +1047,7 @@ impl DfuMachine {
             }
         }
         let region_size = match self.alt {
-            DfuAlt::CodeFlash => WRITABLE_SIZE,
+            DfuAlt::CodeFlash => APP_SLOT_SIZE,
             DfuAlt::DataFlash => DATA_FLASH_SIZE,
         };
         // Clamp at the region end (the C read unbounded past flash —
@@ -1551,8 +1544,10 @@ mod tests {
         assert_manifest_fails(&mut m, &mut st, DfuStatus::ErrVerify);
     }
 
+    /// The upload is the app slot, 119 blocks, and stops before the metadata
+    /// block (the C++ `tud_dfu_upload_cb`).
     #[test]
-    fn upload_streams_code_flash_and_short_frames_at_the_window_end() {
+    fn upload_streams_the_app_slot_and_ends_with_a_short_frame() {
         let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
         for (i, byte) in st.flash.iter_mut().enumerate() {
             *byte = (i % 249) as u8;
@@ -1566,8 +1561,23 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(collected, st.app(WRITABLE_SIZE as usize)); // exactly the window
+        assert_eq!(collected, st.app(APP_SLOT_SIZE as usize));
+        assert_eq!(collected.len(), 119 * BLOCK);
         assert_eq!(m.state(), DfuState::DfuIdle);
+    }
+
+    /// An upload returns what flash holds: while an update is staged, the
+    /// vector unit reads erased and the rest of block 0 as downloaded.
+    #[test]
+    fn upload_of_a_staged_image_reads_the_erased_vector_unit() {
+        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+        let image = valid_image(BLOCK);
+        download(&mut m, &mut st, &image);
+        assert!(m.abort(&mut st));
+        let mut buf = [0u8; TRANSFER_SIZE];
+        assert_eq!(m.upload(&mut st, &mut buf), Some(BLOCK));
+        assert_eq!(buf[..VECTOR_UNIT_LEN], [0xFF; VECTOR_UNIT_LEN]);
+        assert_eq!(buf[VECTOR_UNIT_LEN..], image[VECTOR_UNIT_LEN..]);
     }
 
     #[test]

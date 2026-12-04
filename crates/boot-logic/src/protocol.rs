@@ -44,8 +44,8 @@
 //! The host resends a command whose ACK it did not see, and treats any NAK as fatal. An exact
 //! repeat of the previous command is therefore re-ACKed without acting again: SIZE with the
 //! same size while `Sized`, ERASE while `Transfer` holds no data yet, the final DATA window
-//! while `Transferred` (only its last frame is answered), and VERIFY with the committed CRC
-//! while `Verified`.
+//! while `Transferred` (only its last frame is answered, once: `Engine::on_resent_data`), and
+//! VERIFY with the committed CRC while `Verified`.
 //!
 //! # Flash ownership (C++ `can_update_owns_flash`, `hal->flash_locked`)
 //!
@@ -120,7 +120,11 @@ const FILL_MASKS: [u8; 7] = [
 ];
 
 /// Image payload bytes carried per DATA frame (bytes 2..8, SPEC §4.4).
-pub const DATA_BYTES_PER_FRAME: usize = 6;
+pub const DATA_BYTES_PER_FRAME: usize = DATA_BYTES_PER_FRAME_U32 as usize;
+/// [`DATA_BYTES_PER_FRAME`] for arithmetic on image sizes.
+const DATA_BYTES_PER_FRAME_U32: u32 = 6;
+/// Distinct DATA sequence numbers: the seq is one byte and wraps.
+const SEQ_COUNT: u32 = 256;
 /// Frames in the INFO reply: 1 header + 4 name frames (SPEC §4.7).
 pub const INFO_REPLY_FRAMES: usize = 5;
 
@@ -280,6 +284,9 @@ pub struct Engine {
     /// Seq of the current window's first frame — the `ERR_SEQ` rewind
     /// target; in `Transferred`, still the last window's first seq.
     window_start_seq: u8,
+    /// In `Transferred`: frames of the resent last window taken so far, 0
+    /// when none is under way. Always below `last_window_frames`.
+    resent_frames: u32,
     /// The image's vector unit, held from block 0 until the commit.
     vector_unit: [u8; VECTOR_UNIT_LEN],
     window: [u8; BLOCK_SIZE as usize],
@@ -300,6 +307,7 @@ impl Engine {
             window_fill: 0,
             expected_seq: 0,
             window_start_seq: 0,
+            resent_frames: 0,
             vector_unit: [FILL; VECTOR_UNIT_LEN],
             window: [FILL; BLOCK_SIZE as usize],
         }
@@ -452,16 +460,7 @@ impl Engine {
                 Output::reply(ack(CMD_ERASE, 0))
             }
             (CMD_DATA, Phase::Transfer) => self.on_data(frame),
-            // `accepts_frame` admits only the last window's seqs here: the
-            // host resends that window when its ACK was lost. Nothing is
-            // programmed again; its final frame is re-ACKed.
-            (CMD_DATA, Phase::Transferred) => {
-                if frame[1].wrapping_add(1) == self.expected_seq {
-                    Output::reply(ack(CMD_DATA, frame[1]))
-                } else {
-                    Output::none()
-                }
-            }
+            (CMD_DATA, Phase::Transferred) => self.on_resent_data(frame[1]),
             (CMD_VERIFY, Phase::Transferred) => self.on_verify(frame),
             // `Verified` is reached only by committing `expected_crc`.
             (CMD_VERIFY, Phase::Verified) if le_u32(frame, 2) == self.expected_crc => {
@@ -475,15 +474,55 @@ impl Engine {
         }
     }
 
-    /// True for a seq of the last DATA window. `Transferred` keeps
-    /// `window_start_seq` at that window's first seq and `expected_seq` one
-    /// past its final seq.
+    /// True for a seq of the last DATA window: every seq when that window
+    /// has 256 frames or more. `Transferred` keeps `window_start_seq` at the
+    /// window's first seq.
     fn in_last_window(&self, seq: u8) -> bool {
-        seq.wrapping_sub(self.window_start_seq)
-            <= self
-                .expected_seq
-                .wrapping_sub(1)
-                .wrapping_sub(self.window_start_seq)
+        u32::from(seq.wrapping_sub(self.window_start_seq)) < self.last_window_frames()
+    }
+
+    /// Frames in the image's last DATA window: 1..=342.
+    fn last_window_frames(&self) -> u32 {
+        let bytes = self.image_size.saturating_sub(1) % BLOCK_SIZE + 1;
+        bytes.div_ceil(DATA_BYTES_PER_FRAME_U32)
+    }
+
+    /// A DATA frame of the last window while `Transferred` (`accepts_frame`
+    /// admits no other): the host resends that window when it missed the
+    /// ACK. Nothing is programmed again; the window's final frame is
+    /// re-ACKed, and no other frame is answered.
+    ///
+    /// A seq names one frame only in a window of up to 256 frames, and a
+    /// full window has 342: there the final frame shares its seq with the
+    /// frame 256 before it. The C++ engine goes by the seq alone
+    /// (`can_update_handle_frame`), so it ACKs both, the first in the middle
+    /// of the burst. Here a frame past the window's 256th is recognised by
+    /// arriving in order after the ones before it:
+    ///
+    /// - A frame in order continues the count, also across the wrap.
+    /// - Any other frame is taken for what its seq says within the first
+    ///   256. So a lost frame there costs nothing, a resend started over
+    ///   is counted from its start, and a window of up to 256 frames is
+    ///   answered exactly as in the C++, by the seq of its final frame.
+    /// - A frame lost past the 256th leaves the count short, the window
+    ///   unanswered, and the host to time out and resend it whole.
+    ///
+    /// One case the seq cannot settle: a resend given up after exactly 256
+    /// frames and started over reads as going on, and is answered early as
+    /// in the C++. The ACK is still true — the window was programmed.
+    fn on_resent_data(&mut self, seq: u8) -> Output {
+        let by_seq = u32::from(seq.wrapping_sub(self.window_start_seq));
+        let index = if by_seq == self.resent_frames % SEQ_COUNT {
+            self.resent_frames
+        } else {
+            by_seq
+        };
+        self.resent_frames = index + 1;
+        if self.resent_frames < self.last_window_frames() {
+            return Output::none();
+        }
+        self.resent_frames = 0;
+        Output::reply(ack(CMD_DATA, seq))
     }
 
     fn on_hello(&mut self, frame: &[u8; 8]) -> Output {
@@ -684,6 +723,7 @@ impl Engine {
         self.window_fill = 0;
         self.expected_seq = 0;
         self.window_start_seq = 0;
+        self.resent_frames = 0;
     }
 }
 
@@ -1129,22 +1169,111 @@ mod tests {
         );
     }
 
-    /// The last window's seqs may wrap past 255.
+    /// The last window's seqs may wrap past 255. In a window of up to 256
+    /// frames the seq names the frame, so the final one is answered even
+    /// alone (as in the C++).
     #[test]
     fn resent_final_window_wraps_mod_256() {
         // A full block is 342 frames, so block 2 (the third) starts at seq
-        // 684 % 256 = 172 and ends at 172 + 341 = 513 % 256 = 1.
-        let img = make_image(3 * BLOCK_SIZE as usize);
-        let mut e = engine();
-        enter_transfer(&mut e, img.len() as u32);
-        transfer_image(&mut e, &img);
+        // 684 % 256 = 172; its 600 bytes are 100 frames, ending at seq
+        // 172 + 99 = 271 % 256 = 15.
+        let mut e = transferred(2 * BLOCK_SIZE as usize + 600);
         assert!(e.accepts_frame(CMD_ID, &data_frame(172, &[0; 6])));
         assert!(e.accepts_frame(CMD_ID, &data_frame(255, &[0; 6])));
         assert!(e.accepts_frame(CMD_ID, &data_frame(0, &[0; 6])));
         assert!(!e.accepts_frame(CMD_ID, &data_frame(171, &[0; 6])));
-        assert!(!e.accepts_frame(CMD_ID, &data_frame(2, &[0; 6])));
-        let out = e.handle_frame(CMD_ID, &data_frame(1, &[0; 6]));
-        assert_eq!(out, Output::reply(ack(CMD_DATA, 1)));
+        assert!(!e.accepts_frame(CMD_ID, &data_frame(16, &[0; 6])));
+        let out = e.handle_frame(CMD_ID, &data_frame(15, &[0; 6]));
+        assert_eq!(out, Output::reply(ack(CMD_DATA, 15)));
+        assert_eq!(resend(&mut e, 172, 0..100), [(99, ack(CMD_DATA, 15))]);
+    }
+
+    /// An engine in `Transferred` after a whole image of `len` bytes.
+    fn transferred(len: usize) -> Engine {
+        let img = make_image(len);
+        let mut e = engine();
+        enter_transfer(&mut e, img.len() as u32);
+        transfer_image(&mut e, &img);
+        e
+    }
+
+    /// Resend the frames `indexes` of a last window whose first seq is
+    /// `start_seq`; every reply, with the index of the frame that drew it.
+    fn resend(
+        e: &mut Engine,
+        start_seq: u8,
+        indexes: impl IntoIterator<Item = usize>,
+    ) -> Vec<(usize, [u8; 8])> {
+        let mut replies = Vec::new();
+        for index in indexes {
+            let frame = data_frame(start_seq.wrapping_add(index as u8), &[0; 6]);
+            assert!(e.accepts_frame(CMD_ID, &frame), "frame {index} ignored");
+            let out = e.handle_frame(CMD_ID, &frame);
+            assert_eq!(out.effect, None);
+            replies.extend(out.reply.map(|reply| (index, reply)));
+        }
+        replies
+    }
+
+    /// A full last window is 342 frames, seqs 172..=255 then 0..=255 then
+    /// 0..=1: frame 85 carries the final frame's seq and draws nothing.
+    #[test]
+    fn resent_long_window_acks_once() {
+        let mut e = transferred(3 * BLOCK_SIZE as usize);
+        let at_the_end = [(341, ack(CMD_DATA, 1))];
+        assert_eq!(resend(&mut e, 172, 0..342), at_the_end);
+        // And again, should that ACK be lost too.
+        assert_eq!(resend(&mut e, 172, 0..342), at_the_end);
+        assert_eq!(
+            e.handle_frame(CMD_ID, &verify_frame(1)).effect,
+            Some(Effect::ComputeCrc {
+                len: 3 * BLOCK_SIZE
+            })
+        );
+    }
+
+    /// A frame lost among the first 256 is told by the next one's seq.
+    #[test]
+    fn resent_long_window_survives_early_loss() {
+        let mut e = transferred(3 * BLOCK_SIZE as usize);
+        let frames = (0..342).filter(|index| ![0, 85, 200].contains(index));
+        assert_eq!(resend(&mut e, 172, frames), [(341, ack(CMD_DATA, 1))]);
+    }
+
+    /// A frame lost past the 256th, or the final one, leaves the window
+    /// unanswered; the host times out and resends it whole.
+    #[test]
+    fn resent_long_window_lost_frame_recovers() {
+        for lost in [256, 300, 341] {
+            let mut e = transferred(3 * BLOCK_SIZE as usize);
+            let frames = (0..342).filter(|&index| index != lost);
+            assert_eq!(resend(&mut e, 172, frames), [], "frame {lost} lost");
+            assert_eq!(
+                resend(&mut e, 172, 0..342),
+                [(341, ack(CMD_DATA, 1))],
+                "frame {lost} lost"
+            );
+        }
+    }
+
+    /// A resend given up part-way is counted from its start when it comes
+    /// again.
+    #[test]
+    fn resent_long_window_restarts_cleanly() {
+        let mut e = transferred(3 * BLOCK_SIZE as usize);
+        assert_eq!(resend(&mut e, 172, 0..100), []);
+        assert_eq!(resend(&mut e, 172, 0..342), [(341, ack(CMD_DATA, 1))]);
+        assert_eq!(resend(&mut e, 172, 0..300), []);
+        assert_eq!(resend(&mut e, 172, 0..342), [(341, ack(CMD_DATA, 1))]);
+    }
+
+    /// A last window of exactly 256 frames holds every seq once.
+    #[test]
+    fn resent_256_frame_window_acks_once() {
+        // 256 frames carry 1531..=1536 bytes.
+        let mut e = transferred(BLOCK_SIZE as usize + 1536);
+        assert_eq!(resend(&mut e, 86, 0..256), [(255, ack(CMD_DATA, 85))]);
+        assert_eq!(resend(&mut e, 86, 0..256), [(255, ack(CMD_DATA, 85))]);
     }
 
     #[test]

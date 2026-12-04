@@ -354,9 +354,10 @@ fn on_interrupt() {
     }
     if is0 & INTSTS0_BEMP != 0 {
         let s = usb.bempsts.read().bits();
-        // SAFETY: W0C — write 0 to clear every latched BEMP bit (TinyUSB
-        // clears all). R01UM0007 §28, BEMPSTS.
-        usb.bempsts.write(|w| unsafe { w.bits(0) });
+        // SAFETY: W0C — clear only the bits just read (0), preserve the rest
+        // (1), so a bit latched between the read and this write survives.
+        // R01UM0007 §28, BEMPSTS.
+        usb.bempsts.write(|w| unsafe { w.bits(!s) });
         if s & PIPE0 != 0 {
             flags |= F_EP0_BEMP;
         }

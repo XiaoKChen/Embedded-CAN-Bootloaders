@@ -551,11 +551,24 @@ impl Usbfs {
         usb.dcpmaxp
             .write(|w| unsafe { w.bits(EP0_MAX_PACKET_SIZE as u16) });
 
+        // Route USBFS INT → IEL1 before any source is armed, as FSP links
+        // its events before `dcd_init` runs: the ICU then latches a request
+        // for every status bit that sets from here on. The write also clears
+        // IR, and the NVIC line is still masked (R01UM0007 ICU chapter:
+        // IELSR only changes with the IRQ disabled).
+        // SAFETY: whole-register IELSR write of the documented event value;
+        // slot 1 is this driver's own.
+        let icu = unsafe { &*ra4m1::ICU::PTR };
+        icu.ielsr[USB_IELSR_SLOT].write(|w| unsafe { w.bits(IELSR_USBFS_INT) });
+        let _ = icu.ielsr[USB_IELSR_SLOT].read(); // read-back so the write lands
+
         // Enable the interrupt sources the ISR handles (INTENB0), plus the
         // DCP's BRDY/BEMP so control data/completion interrupts fire.
         // SAFETY: INTSTS0 whole-register clear (W0C: 0 everywhere) before
-        // arming, so no stale event fires on enable. The NVIC line is still
-        // masked: this runs once, and nothing can be latched yet to lose.
+        // arming, so no stale event fires on enable. A status bit that sets
+        // between this clear and the INTENB0 write is not lost: arming its
+        // source raises the request in the ICU slot linked above, and the
+        // handler runs for it once the NVIC line is unmasked below.
         usb.intsts0.write(|w| unsafe { w.bits(0) });
         usb.intenb0.write(|w| {
             w.vbse()
@@ -574,12 +587,7 @@ impl Usbfs {
         usb.bempenb.write(|w| w.pipe0bempe()._1());
         usb.brdyenb.write(|w| w.pipe0brdye()._1());
 
-        // Route USBFS INT → IEL1 while the NVIC line is still masked
-        // (R01UM0007 ICU chapter: IELSR only changes with the IRQ disabled).
-        // SAFETY: whole-register IELSR write of the documented event value.
-        let icu = unsafe { &*ra4m1::ICU::PTR };
-        icu.ielsr[USB_IELSR_SLOT].write(|w| unsafe { w.bits(IELSR_USBFS_INT) });
-
+        // Last: the NVIC line.
         // SAFETY: priority-set + unmask of this driver's own, just-configured
         // vector. Critical sections are PRIMASK-based, so NVIC unmasking
         // cannot break them.

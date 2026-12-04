@@ -9,7 +9,7 @@
 //! `flash_ownership_timeouts`).
 //!
 //! Owns:        the CAN session loop: CAN0 bring-up (250 kbit/s, RX-filtered to the effective
-//!              cmd ID), RX polling cadence, ERASE/VERIFY chunking, and the terminal resets;
+//!              cmd ID), RX polling cadence, ERASE chunking, and the terminal resets;
 //!              and the two flash sequences every update transport shares,
 //!              [`mark_update_pending`] and [`commit_image`].
 //! Not here:    rail power-up and config load (`main::run_update_mode`, once, pre-executor); the
@@ -27,8 +27,9 @@
 //!              never held across an await, so `try_lock` always succeeds on this one
 //!              executor. During ERASE the task yields to the executor once after every step
 //!              (`yield_now`), so `usb_dfu` and `led` are polled between block erases (R39);
-//!              each block erase itself, a window program and the commit block the executor
-//!              for their duration. Across those
+//!              each block erase itself, a window program, the VERIFY CRC over the whole
+//!              image (about 0.3 s for a full slot) and the commit block the executor for
+//!              their duration. Across those
 //!              awaits the session keeps flash through `crate::FLASH_OWNER`, which this task
 //!              holds exactly while `Engine::owns_flash()`; while USB DFU holds it the engine
 //!              refuses SIZE/ERASE/DATA/VERIFY. RX is ticker-paced
@@ -46,11 +47,10 @@
 //! mid-ERASE wait in the FIFO exactly as they did in the C bootloader, whose `handle_erase`
 //! finishes the erase inside the handler (the host stop-and-waits on the ERASE ACK).
 
-use boot_logic::crc32::Crc32;
 use boot_logic::dfu_config::{self, DfuConfig};
 use boot_logic::image_meta::{
-    update_start_plan, ImageRead, MetadataRecord, UpdateStart, PENDING_MARKER, PENDING_MARKER_ADDR,
-    VECTOR_UNIT_LEN,
+    staged_crc, update_start_plan, MetadataRecord, UpdateStart, PENDING_MARKER,
+    PENDING_MARKER_ADDR, VECTOR_UNIT_LEN,
 };
 use boot_logic::memory_map::{APP_BASE, APP_BLOCK_COUNT, FLASH_BLOCK_SIZE, METADATA_ADDR};
 use boot_logic::protocol::{build_info_reply, Effect, Engine, Event, Output};
@@ -74,10 +74,6 @@ const ERASE_STEPS: u32 = 1 + APP_BLOCK_COUNT;
 
 /// The first word of an erased code-flash block.
 const ERASED_WORD: [u8; 4] = [0xFF; 4];
-
-/// Bytes hashed per VERIFY-CRC chunk between yields: ~0.3 ms of bitwise
-/// CRC-32 at 48 MHz, so the LED blink never visibly stalls during VERIFY.
-const CRC_CHUNK: usize = 256;
 
 /// How often parked mode retries a failed CAN0 bring-up (the C++
 /// `CAN_REINIT_INTERVAL_MS`).
@@ -359,8 +355,22 @@ impl Session {
                     self.engine.handle(Event::ProgramDone(ok))
                 }
                 Effect::ComputeCrc { len } => {
-                    let crc = compute_image_crc(*self.engine.vector_unit(), len).await;
-                    self.engine.handle(Event::CrcResult(crc))
+                    // Blocking: the whole image is hashed in one piece, as
+                    // the USB DFU manifest does (`image_meta::check_staged`).
+                    match staged_crc(&CodeFlashReader, self.engine.vector_unit(), len) {
+                        Ok(crc) => self.engine.handle(Event::CrcResult(crc)),
+                        Err(_) => {
+                            // Unreachable: the engine bounds `len` to the
+                            // app slot, which lies inside code flash. Fail
+                            // closed anyway: the session is dropped with
+                            // nothing committed, and the host's VERIFY
+                            // times out.
+                            error!("can_update: flash read failed during VERIFY CRC");
+                            self.engine.end_session();
+                            self.sync_flash_owner();
+                            return SessionExit::Continue;
+                        }
+                    }
                 }
                 Effect::Commit {
                     image_size,
@@ -499,40 +509,11 @@ impl Session {
     }
 }
 
-/// Stream the CRC-32 of the image as it will read once committed (VERIFY,
-/// SPEC §4.6; the C++ `image_check_staged`): the vector unit still held in
-/// RAM, then code flash `[APP_BASE + 8, APP_BASE + len)`. Yields between
-/// [`CRC_CHUNK`]-byte chunks so the LED blink stays live through the ~0.3 s
-/// a full-slot hash takes.
-async fn compute_image_crc(vector_unit: [u8; VECTOR_UNIT_LEN], len: u32) -> u32 {
-    let reader = CodeFlashReader;
-    let mut crc = Crc32::new();
-    crc.update(&vector_unit);
-    let mut buf = [0u8; CRC_CHUNK];
-    // Lossless: VECTOR_UNIT_LEN is 8.
-    let mut offset = VECTOR_UNIT_LEN as u32;
-    while offset < len {
-        // Lossless: take ≤ CRC_CHUNK (256).
-        let take = (len - offset).min(CRC_CHUNK as u32);
-        let chunk = &mut buf[..take as usize];
-        if reader.read(APP_BASE + offset, chunk).is_err() {
-            // Unreachable: the engine bounds len ≤ APP_SLOT_SIZE, keeping
-            // the range inside code flash. Fail closed anyway: the partial
-            // CRC cannot match, so VERIFY NAKs ERR_CRC (nothing committed).
-            error!("can_update: flash read failed during VERIFY CRC");
-            break;
-        }
-        crc.update(chunk);
-        offset += take;
-        yield_now().await;
-    }
-    crc.finalize()
-}
-
 /// One-poll yield back to the executor (`embassy_futures::yield_now`'s
 /// shape, hand-rolled because embassy-futures is not among this crate's
 /// frozen dependencies): wakes itself immediately, so the task resumes on
-/// the next executor pass after other ready tasks (the LED blink) have run.
+/// the next executor pass, after the other tasks that are ready (`usb_dfu`,
+/// the LED blink) have run.
 fn yield_now() -> impl core::future::Future<Output = ()> {
     let mut yielded = false;
     core::future::poll_fn(move |cx| {

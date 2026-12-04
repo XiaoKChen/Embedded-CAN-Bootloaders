@@ -274,12 +274,28 @@ pub fn check_staged<R: ImageRead>(
     image_crc32: u32,
 ) -> Result<(), ImageError> {
     check_vectors(vector_unit, image_size)?;
-    let mut crc = Crc32::new();
-    crc.update(vector_unit);
-    if payload_crc(flash, crc, MIN_IMAGE_SIZE, image_size)? != image_crc32 {
+    if staged_crc(flash, vector_unit, image_size)? != image_crc32 {
         return Err(ImageError::PayloadCrc);
     }
     Ok(())
+}
+
+/// The CRC-32 an image will have once its vector unit is programmed: the
+/// vector unit still held in RAM, then flash
+/// `[APP_BASE + VECTOR_UNIT_LEN, APP_BASE + image_size)`. The CRC half of
+/// [`check_staged`], for the CAN path, whose engine compares the result
+/// itself (`protocol.rs`).
+///
+/// # Errors
+/// [`ReadError`] when the reader fails.
+pub fn staged_crc<R: ImageRead>(
+    flash: &R,
+    vector_unit: &[u8; VECTOR_UNIT_LEN],
+    image_size: u32,
+) -> Result<u32, ReadError> {
+    let mut crc = Crc32::new();
+    crc.update(vector_unit);
+    payload_crc(flash, crc, MIN_IMAGE_SIZE, image_size)
 }
 
 /// Continues `crc` over flash `[APP_BASE + from, APP_BASE + image_size)`,
@@ -803,6 +819,41 @@ mod tests {
         assert_eq!(
             check_staged(&flash, &unit_of(&payload), 3000, crc32(&payload)),
             Err(ImageError::PayloadCrc)
+        );
+    }
+
+    /// The CAN path's half of the check: an image spanning several erase
+    /// blocks hashes to the CRC of the bytes as sent, although its vector
+    /// unit still reads erased in flash.
+    #[test]
+    fn staged_crc_covers_multi_block_image() {
+        let size = 3 * crate::memory_map::FLASH_BLOCK_SIZE + 100;
+        let payload = valid_payload(size as usize);
+        let flash = flash_with_staged_image(&payload);
+        assert_eq!(
+            staged_crc(&flash, &unit_of(&payload), size),
+            Ok(crc32(&payload))
+        );
+        // The flash bytes under the vector unit are not part of it.
+        let mut written = flash_with_staged_image(&payload);
+        written.data[APP_BASE as usize] = 0x00;
+        assert_eq!(
+            staged_crc(&written, &unit_of(&payload), size),
+            Ok(crc32(&payload))
+        );
+        // Every block after the first is: a flipped bit in the last one shows.
+        written.data[(APP_BASE + size) as usize - 1] ^= 0x01;
+        assert_ne!(
+            staged_crc(&written, &unit_of(&payload), size),
+            Ok(crc32(&payload))
+        );
+        let faulty = FaultyFrom {
+            inner: &flash,
+            fail_from: APP_BASE + 2 * crate::memory_map::FLASH_BLOCK_SIZE,
+        };
+        assert_eq!(
+            staged_crc(&faulty, &unit_of(&payload), size),
+            Err(ReadError::OutOfBounds)
         );
     }
 

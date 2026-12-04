@@ -321,7 +321,8 @@ against the C++ bootloader can be.
   bootloader reads at block number × length on every request. Alt 1 uploads the 8 KB data flash;
   the C++ bootloader returns the application slot on either alt setting.
 - **USB standard requests.** SET_CONFIGURATION with a value of 2 or more, SET_INTERFACE with an
-  alt setting of 2 or more, and SET_FEATURE / CLEAR_FEATURE stall; TinyUSB accepts them.
+  alt setting of 2 or more, and SET_FEATURE / CLEAR_FEATURE (remote wakeup, endpoint halt)
+  stall; TinyUSB accepts them.
 - **When a DFU download gives flash up.** Here also at a USB bus reset and when VBUS goes; the
   C++ bootloader's stack reports neither, so it releases at the next enumeration or after its
   20 s timeout. When the 20 s timeout fires here, a control transfer in flight at that moment is

@@ -30,6 +30,12 @@ pub(crate) const PRCR_PRC0_CLOCKS: u16 = 0x0001;
 /// PRCR protocol lives in one place).
 pub(crate) const PRCR_PRC1_LPM_VBT: u16 = 0x0002;
 
+/// SCKDIVCR bits 18:16 for PCLKB /2. The RA4M1 requires these bits to hold
+/// the same value as the PCKB field (FSP
+/// `BSP_FEATURE_CGC_SCKDIVCR_BCLK_MATCHES_PCLKB`); the `ra4m1` PAC has no
+/// field for them, and their reset value (0b100) does not match PCKB = 0b001.
+const SCKDIVCR_B18_16_MIRROR_PCKB_DIV2: u32 = 0b001 << 16;
+
 /// System (CPU) clock after [`init_hoco_48mhz`], in Hz.
 pub const ICLK_HZ: u32 = 48_000_000;
 /// Peripheral module clock A after [`init_hoco_48mhz`], in Hz.
@@ -51,6 +57,13 @@ pub const USBCLK_HZ: u32 = 48_000_000;
 /// divider tree above. Call exactly once, before anything derives timing
 /// from the clock tree.
 ///
+/// Precondition: OPCCR must already select high-speed operating mode. The
+/// chip resets into low-voltage mode (OPCCR = 0x02, 4 MHz at most), and this
+/// function does not leave it. Both bootloaders provide it: each switches
+/// OPCCR to high-speed mode in its own start-up, before it jumps to the
+/// application, so the applications and examples that call this function
+/// behind a bootloader meet the precondition.
+///
 /// Blocking (oscillation-stabilization poll) — allowed here because no
 /// executor is running yet (docs/plan.md §4). The HOCO ready flag has no
 /// documented failure mode short of a silicon defect; FSP waits unbounded
@@ -71,12 +84,19 @@ pub fn init_hoco_48mhz(system: &SYSTEM) {
 
     // One flash-read wait state, required before ICLK exceeds 32 MHz
     // (R01UM0007 MEMWAIT: clearing it is prohibited while ICLK > 32 MHz;
-    // must be set beforehand, in high-speed mode — the reset default).
+    // it must be set beforehand, and the write is valid in high-speed
+    // operating mode only). High-speed mode is NOT the reset state: the
+    // chip resets into low-voltage mode (OPCCR = 0x02). This function does
+    // not switch it — see the precondition in its doc comment.
     system.memwait.write(|w| w.memwait()._1());
 
     // Dividers before the source switch so no domain overshoots its limit
     // when SCKSCR flips to the faster oscillator.
     system.sckdivcr.write(|w| {
+        // SAFETY: sets only bits 18:16, to the PCLKB divider value the part
+        // requires there (see the constant); every divider field of the
+        // register is written right below.
+        unsafe { w.bits(SCKDIVCR_B18_16_MIRROR_PCKB_DIV2) };
         w.ick()._000(); // ICLK  /1 -> 48 MHz
         w.pcka()._000(); // PCLKA /1 -> 48 MHz
         w.pckb()._001(); // PCLKB /2 -> 24 MHz

@@ -5,11 +5,12 @@ Boots the **real** `ra4m1-hal` example ELFs and the bootloader ELF in the
 linked into firmware) and proves the async executor, the peripheral drivers, and the boot/flash/CAN
 protocols run against register-level models — headless and deterministically, without hardware.
 
-This is the **full per-peripheral coverage** of `docs/plan-m2.5-renode.md`: **12 cases across 4
-Robot suites** (`smoke`, `analog`, `serial`, `bootloader`), all green on Renode **v1.16.1**.
+This is the **full per-peripheral coverage** of `docs/plan-m2.5-renode.md`: **13 cases across 4
+Robot suites** (`smoke` 2, `analog` 2, `serial` 4, `bootloader` 5), all green on Renode **v1.16.1**.
 Coverage: GPT time base + GPIO (smoke), DAC12 + ADC14 (analog), SPI + I2C/RIIC + UART/SCI (serial),
-and FACI-LP flash P/E + CAN0 + VBTBKR-across-reset (bootloader). USB DFU stays out of scope (Renode
-USB is export-only; there is no RA4M1 USBFS device model).
+and FACI-LP flash P/E + CAN0 + VBTBKR-across-reset + the handoff to an application at `0x4000`
+(bootloader). USB DFU stays out of scope (Renode USB is export-only; there is no RA4M1 USBFS device
+model).
 
 ## Files
 
@@ -23,7 +24,7 @@ USB is export-only; there is no RA4M1 USBFS device model).
 | `Ra4m1FlashLp.cs` | FACI-LP flash P/E @ `0x407E_C000` (FENTRYR mode, FSTATR1.FRDY, FCR erase/program into backing code-flash). Models no P/E timing or fetch-stall hazard (bench-only). |
 | `Ra4m1Can0.cs` | CAN0 @ `0x4005_0000` bridged to the stock `CANHub`. Frame-level, not bit-level. |
 | `MockI2CSlave.cs` | Register-file I2C slave @ `0x50` for the RIIC scan/read-back cases. |
-| `smoke` / `analog` / `serial` / `bootloader` `.robot` | The four pass/fail suites (run via `renode-test`) — 12 cases total, each mirroring a bench behaviour. |
+| `smoke` / `analog` / `serial` / `bootloader` `.robot` | The four pass/fail suites (run via `renode-test`) — 13 cases total, each mirroring a bench behaviour. |
 | `smoke` / `analog` / `serial` / `bootloader` `.resc` | Generic loaders for manual/interactive runs. |
 
 ## Why the custom GPT model exists
@@ -78,18 +79,24 @@ against a pinned Renode. To reproduce a CI-equivalent run on a dev box:
 2. **Build the ELFs the suites `LoadELF`** (from the repo root):
    ```sh
    cargo build --release --target thumbv7em-none-eabihf -p ra4m1-hal --examples
-   cargo build --release --target thumbv7em-none-eabihf -p bootloader --features defmt  # suites read RTT
+   cargo build --release --target thumbv7em-none-eabihf -p bootloader   # lean: flash/CAN/VBTBKR cases
+   cargo build --release --target thumbv7em-none-eabihf -p bootloader --features defmt \
+     --target-dir target/defmt                                          # debug: the RTT log-line case
    ```
+   `bootloader.robot` loads the lean (shipped) ELF for every case that updates flash or boots an
+   application: the `--features defmt` image links into `0x0000`–`0x7FFF`, over the start of the
+   app slot, so it refuses to erase or program below `0x8000` and never boots an application (it
+   always parks). The separate `--target-dir` keeps the two ELFs from overwriting each other.
 3. **Run from a checkout path with NO spaces or parentheses.** Renode's monitor cannot tokenize
    `@paths` containing them, and the suites resolve their `.cs`/`.repl`/ELF assets through
    `${CURDIR}` (an absolute path). If your working copy lives under such a path (e.g.
    `…\Work ( Normal Corporation )\…`), run the suites from a clean-path **copy** of `renode/` plus
-   the built `target/…` ELFs — a junction does **not** help because Robot resolves `${CURDIR}` back
+   the built `target/…` ELFs (`target/defmt/…` included) — a junction does **not** help because Robot resolves `${CURDIR}` back
    to the real path. Then:
    ```sh
    <renode-portable>/renode-test renode/smoke.robot renode/analog.robot renode/serial.robot renode/bootloader.robot
    ```
-   All 12 cases pass; a wedged machine fails on the per-test timeout rather than hanging.
+   All 13 cases pass; a wedged machine fails on the per-test timeout rather than hanging.
 
 ## Run it (manual / interactive)
 
@@ -110,6 +117,18 @@ cd <repo-root>
 - **Irq Smoke Heartbeat Advances** — a software-pended `IEL2` wakes a task, then the 1 s
   `embassy-time` heartbeat keeps logging: `defmt-rtt` WrOff strictly grows. Mirrors bench **S2
   "uptime heartbeat"** / spike **S-A** "time still ticking".
+- **Bootloader Hands Off To An App That Needs Interrupts** (`bootloader.robot`) — the lean
+  bootloader and the `irq_smoke` example at `0x4000`, with a blank metadata block. The bootloader
+  takes the SP-word fallback and jumps with interrupts masked, as the C++ `boot5` does: a CPU hook
+  at the application's reset handler reads PRIMASK = 1 (it is 0 out of reset, so this also proves
+  the bootloader ran first). The application enables interrupts itself, and its heartbeat then
+  advances. Mirrors the boot of an SWD-flashed application without a metadata record.
+- **FACI Erase Then Program Reads Back** (`bootloader.robot`) — one whole CAN update of a 16-byte
+  image, each step read back from flash: ERASE programs the update-in-progress marker at
+  `0x3F810` and blanks the app slot; DATA programs the image without its first 8 bytes (SP and
+  reset vector), so `0x4000`/`0x4004` still read erased; VERIFY with the right CRC-32 commits
+  those 8 bytes and then the record at `0x3F800`. Every command frame carries the `0xFF` fill in
+  its unused bytes — the engine ignores a frame without it, as the C++ bootloader does.
 
 ## Honesty boundaries — what this does NOT catch (stays the HIL bench's job)
 
@@ -139,7 +158,9 @@ into CI — the `bootloader.robot` CAN case is frame-level (HELLO → reply) via
 
 All four suites run in CI as a **`renode` job** (`needs: firmware-build`) in the pinned
 `antmicro/renode:1.16.1` container (`.github/workflows/ci.yml`), which rebuilds the `ra4m1-hal`
-example + bootloader ELFs the suites `LoadELF`. The suites use `${CURDIR}`-relative absolute paths
+example ELFs and both bootloader ELFs (lean, and `--features defmt` under `target/defmt`) the suites
+`LoadELF`. The suites use `${CURDIR}`-relative absolute paths
 (clean in a CI checkout), the C# models compile at runtime (no Renode rebuild), and each run is
-headless, bounded (per-test timeout), and deterministic (virtual time). CI now runs only on `embassy-ra4m1-v*` tag
-pushes and manual `workflow_dispatch`. Renode version pinned: **v1.16.1**.
+headless, bounded (per-test timeout), and deterministic (virtual time). CI runs on pushes to
+`version/embassy/ra4m1`, on pull requests that target it, on `embassy-ra4m1-v*` tag pushes and on
+manual `workflow_dispatch`. Renode version pinned: **v1.16.1**.

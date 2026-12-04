@@ -1,16 +1,21 @@
-/* ==========================================================================
- * device.x — ra4m1-embassy (U0.3, spike S2)
+/*
+ * Weak interrupt-vector aliases for the RA4M1's 32 ICU NVIC lines, consumed via cortex-m-rt's
+ * link.x.
  *
- * Weak aliases for the RA4M1's 32 ICU NVIC lines (IELSR0..31), consumed by
- * cortex-m-rt 0.7's link.x when its `device` feature is enabled (this crate
- * enables it — see Cargo.toml). Pairs with the hand-written `__INTERRUPTS`
- * table in src/time_driver.rs. The `ra4m1` PAC ships an identical file
- * behind its `rt` feature, which stays OFF (it drags in the conflicting
- * cortex-m-rt 0.6 runtime).
+ * cortex-m-rt 0.7's link.x includes this file when its `device` feature is enabled (this crate
+ * enables it, see Cargo.toml). Each `IELn` falls back to cortex-m-rt's DefaultHandler unless
+ * the linked binary defines a strong symbol of that name. Pairs with the hand-written
+ * `__INTERRUPTS` table in src/time_driver.rs.
  *
- * IEL0 is strongly defined by the time driver (the project's only
- * interrupt); every other line falls back to cortex-m-rt's DefaultHandler.
- * ========================================================================== */
+ * Owns:        the weak `IEL0`..`IEL31` aliases (U0.3, spike S2).
+ * Not here:    the vector table (`__INTERRUPTS`, src/time_driver.rs); the strong handlers: IEL0
+ *              in src/time_driver.rs, IEL1 in each USB binary, the rest through ra4m1-hal's
+ *              `bind_interrupts!`.
+ * Invariants:  the `ra4m1` PAC ships an identical file behind its `rt` feature, which stays OFF:
+ *              it drags in the conflicting cortex-m-rt 0.6 runtime.
+ * See also:    build.rs (copies this file to OUT_DIR); src/time_driver.rs.
+ */
+
 PROVIDE(IEL0 = DefaultHandler);
 PROVIDE(IEL1 = DefaultHandler);
 PROVIDE(IEL2 = DefaultHandler);

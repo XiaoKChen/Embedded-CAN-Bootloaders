@@ -51,12 +51,13 @@
 //! `llvm-nm` (leaf symbols must resolve to `0x2000_xxxx`) independent of how the tasks happen to
 //! call the driver.
 //!
-//! # Preconditions (owned by `ra4m1_embassy::clocks::init_hoco_48mhz`)
+//! # Preconditions (owned by `board::init`)
 //!
-//! - FCLK = 24 MHz ([`FCLK_HZ`]) — notified to the sequencer via `FISR.PCKA`.
+//! - FCLK = 24 MHz ([`FCLK_HZ`], set by `ra4m1_embassy::clocks::init_hoco_48mhz`) — notified
+//!   to the sequencer via `FISR.PCKA`.
 //! - High-speed operating mode (`OPCCR.OPCM = 0`; mandatory for ICLK 48 MHz), so the FPMCR
 //!   sequences below never need the LVPE variants (FSP `r_flash_lp_cf_enter_pe_mode`, the
-//!   `OPCM == 0` branch).
+//!   `OPCM == 0` branch). The part resets into low-voltage mode; `board::init` switches it.
 //!
 //! # What data-flash **P/E** would need (not in v1)
 //!
@@ -193,8 +194,11 @@ const STATUS_EXIT_TIMEOUT: u32 = 1 << 9;
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[non_exhaustive]
 pub enum FlashError {
-    /// R3 guard (tightened, plan §8): erase/program below `APP_BASE`
-    /// (`0x8000`) refused — the bootloader never writes its own region.
+    /// R3 guard: erase/program below the end of the region the bootloader
+    /// links into refused — the bootloader never writes its own code. That
+    /// end is `APP_BASE` (`0x4000`) in the shipped image, and
+    /// `__bootloader_flash_end` (`0x8000`, `memory.x`) in the `defmt` debug
+    /// flavor, which therefore cannot update the start of the app slot.
     Protected,
     /// Address/length not aligned to the required unit (8 B program,
     /// 2 KB erase).
@@ -428,6 +432,25 @@ mod faci {
             ((FISR as *mut u32).write_volatile((old & !super::FISR_PCKA_MASK) | pcka));
         }
     }
+}
+
+/// Invalidate, then enable, the flash cache (FSP `R_BSP_FlashCacheEnable`).
+///
+/// The C++ bootloader's start-up ends its clock init with this, so its
+/// applications start with the cache on. Call it on the way to the
+/// application only: while this bootloader runs, the cache stays in its
+/// reset state, off.
+pub fn enable_flash_cache() {
+    // SAFETY: the cache is off here (reset state; a P/E session restores the
+    // state it found), and the invalidate completes or times out before the
+    // enable, per the accessor docs.
+    unsafe { fcache::start_invalidate() };
+    let mut n = FENTRYR_TIMEOUT_LOOPS;
+    while fcache::read_invalidate() != 0 && n != 0 {
+        n -= 1;
+    }
+    // SAFETY: as above.
+    unsafe { fcache::write_enable(1) };
 }
 
 /// `R_FCACHE` @ `0x4001_C000` (R7FA4M1AB.h `R_FCACHE_BASE`). The flash cache
@@ -868,16 +891,39 @@ impl FlashLp {
         })
     }
 
-    /// R3 guard (tightened): erase/program must stay inside
-    /// `[APP_BASE, CODE_FLASH_SIZE)` — app slot + metadata block; the
-    /// metadata block is the last block, so its end is the flash end
-    /// (const-asserted in `boot_logic::memory_map`).
+    /// Lowest code-flash address erase/program may touch: the end of the
+    /// region this image links into.
+    #[cfg(not(feature = "defmt"))]
+    fn pe_floor() -> u32 {
+        // The shipped image is bounded to `APP_BASE` by the linker (`memory.x`).
+        APP_BASE
+    }
+
+    /// Lowest code-flash address erase/program may touch: the end of the
+    /// region this image links into. The debug flavor's code runs past
+    /// `APP_BASE`, so the floor is the linker's own end of FLASH rather than
+    /// a second copy of that length.
+    #[cfg(feature = "defmt")]
+    fn pe_floor() -> u32 {
+        extern "C" {
+            /// `ORIGIN(FLASH) + LENGTH(FLASH)`, defined in `memory.x`.
+            static __bootloader_flash_end: u8;
+        }
+        // Only the symbol's address is used; nothing is read through it.
+        // Lossless: a flash address on a 32-bit target.
+        core::ptr::addr_of!(__bootloader_flash_end) as u32
+    }
+
+    /// R3 guard: erase/program must stay inside
+    /// `[pe_floor(), CODE_FLASH_SIZE)` — app slot + metadata block in the
+    /// shipped image; the metadata block is the last block, so its end is
+    /// the flash end (const-asserted in `boot_logic::memory_map`).
     fn check_pe_range(addr: u32, len: u32) -> Result<(), FlashError> {
         debug_assert!(
             addr >= APP_BASE,
             "R3 violation: P/E below APP_BASE (bootloader region)"
         );
-        if addr < APP_BASE {
+        if addr < Self::pe_floor() {
             return Err(FlashError::Protected);
         }
         let end = addr.checked_add(len).ok_or(FlashError::OutOfBounds)?;

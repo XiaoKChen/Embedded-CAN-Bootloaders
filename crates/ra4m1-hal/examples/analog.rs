@@ -14,7 +14,7 @@
 //! Wire A0 to a potentiometer / voltage and scope DA0 to see it track.
 //!
 //! Run on silicon: `cargo run --example analog --release` (probe-rs runner from
-//! `.cargo/config.toml`; links at the app base 0x8000 via this crate's
+//! `.cargo/config.toml`; links at the app base 0x4000 via this crate's
 //! `memory.x`).
 
 #![no_std]
@@ -46,6 +46,13 @@ bind_interrupts!(struct Irqs { IEL2 => AdcScanInterruptHandler<ADC_SLOT>; });
 
 #[entry]
 fn main() -> ! {
+    // The bootloader jumps here with interrupts disabled (PRIMASK set), as the C++ bootloader's
+    // `boot5()` does; the time driver needs them.
+    // SAFETY: first statement of `#[entry]`, so no critical section is active, and the
+    // bootloader's jump left every NVIC line masked and unpended: no handler runs until a
+    // driver unmasks its own line.
+    unsafe { cortex_m::interrupt::enable() };
+
     // SAFETY: sole PAC-singleton acquisition, once, from `#[entry]`.
     let p = unsafe { ra4m1::Peripherals::steal() };
 

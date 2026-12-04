@@ -27,8 +27,8 @@ docs/
 
 | Doc | What |
 |---|---|
-| [plan.md](plan.md) | Master plan (M0–M2): memory map, workspace layout, concurrency architecture, spikes S0–S5, milestone/unit tables, verification strategy. The plan of record cited throughout the source. |
-| [plan-m2.5-renode.md](plan-m2.5-renode.md) | M2.5 — validate the firmware in the Renode emulator. Per-peripheral feasibility, C#-model scope, CI plan, spikes S-R1..S-R5. **Delivered** — the harness (custom C# models + 4 Robot suites, 12 cases green on Renode v1.16.1) lives in [`../renode/`](../renode/); see [`../renode/README.md`](../renode/README.md). |
+| [plan.md](plan.md) | Master plan (M0–M2): memory map, workspace layout, concurrency architecture, spikes S0–S5, milestone/unit tables, verification strategy. The plan of record cited throughout the source. Its 32 KB / `0x8000` memory map was superseded by issue #51 — current values in [`../crates/boot-logic/src/memory_map.rs`](../crates/boot-logic/src/memory_map.rs). |
+| [plan-m2.5-renode.md](plan-m2.5-renode.md) | M2.5 — validate the firmware in the Renode emulator. Per-peripheral feasibility, C#-model scope, CI plan, spikes S-R1..S-R5. **Delivered** — the harness (custom C# models + 4 Robot suites, 13 cases green on Renode v1.16.1) lives in [`../renode/`](../renode/); see [`../renode/README.md`](../renode/README.md). |
 | [plan-m3-hal.md](plan-m3-hal.md) | M3 — a from-scratch, LGPL-free (`ra4m1-hal`) application HAL. Crate layout, trait surface, peripheral phasing, spikes S-A..S-D. Design only. |
 
 ## Research (`docs/research/`)

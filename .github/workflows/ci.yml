@@ -1,10 +1,40 @@
+# CI for the Embassy RA4M1 bootloader: format, lint, host tests, firmware build, Renode, release.
+#
+# Runs on pushes to `version/embassy/ra4m1`, on pull requests that target it, on
+# `embassy-ra4m1-v*` tags and on manual dispatch. Builds the lean bootloader and the demo app,
+# fails the job when `bootloader.bin` exceeds the 16,384 B bootloader region or its option bytes
+# differ from the stock dump, runs the Renode robot suites, and publishes a GitHub release for a
+# tag.
+#
+# Owns:        the bootloader size gate (`SIZE_GATE_BYTES`) and the release tag and title
+#              scheme.
+# Not here:    the expected option bytes (scripts/expected-ofs.txt, which this workflow reads);
+#              the local artifact export, which applies the same size gate and reads the same
+#              file for its option-byte check (scripts/build-out.sh, scripts/build-out.ps1).
+# Invariants:  `release` needs every other job, so a tag publishes nothing when the format
+#              check, clippy, the host tests, the size gate, the option-byte check or a Renode
+#              suite fails. Only the lean (default-features) bootloader is size-gated and
+#              byte-checked: the `--features defmt` flavor is a debug build that does not fit
+#              16 KB. Clippy lints both flavors, and Renode loads both.
+# Errors:      every cargo job needs the `DEPLOY_KEY_RA4M1_EMBASSY` secret to fetch the private
+#              `ra4m1-embassy` dependency. GitHub passes no secrets to a pull request from a
+#              fork, so such a run fails in the key-wiring step; pull requests from branches of
+#              this repository get the secret.
+# See also:    crates/boot-logic/src/memory_map.rs (`BOOT_SIZE`); bootloader/memory.x;
+#              renode/README.md.
+
 name: CI
 
 on:
   push:
+    # A push runs when either filter matches. Only this bootloader's branch:
+    # other branches of this repo ship other bootloaders.
+    branches: ["version/embassy/ra4m1"]
     # Variant-prefixed: other branches of this repo ship other bootloaders,
     # so tags must not collide. v0.1.0-alpha.1 predates this (plain v* tag).
     tags: ["embassy-ra4m1-v*"]
+  pull_request:
+    branches: ["version/embassy/ra4m1"]
   workflow_dispatch:
 
 env:
@@ -14,19 +44,9 @@ env:
   # Private first-party repos in the dependency graph, each with a DEPLOY_KEY_<NAME> secret
   # on this repo (Embedded-Embassy/scripts ci-library.yml).
   PRIVATE_DEPS: "Embedded-Embassy/ra4m1-embassy"
-  # docs/plan.md §1: bootloader `.bin` hard size gate.
-  SIZE_GATE_BYTES: 32768
-  # docs/plan.md §1.5 / bootloader/src/ofs.rs: OFS0/OFS1/Security-MPU words,
-  # byte-identical to the stock Arduino bootloader dump at flash 0x400..0x43F.
-  EXPECTED_OFS_HEX: >-
-    ffffffffdfceffff
-    fcffff00ffffff00
-    fcffff00ffffff00
-    fcffff00ffffff00
-    fcff0f20ffff0f20
-    fcff7f40ffff7f40
-    fcff0d40ffff0d40
-    ffffffffffffffff
+  # Bootloader `.bin` hard size gate: the 16 KB region shared with the C++ bootloader
+  # (boot_logic::memory_map::BOOT_SIZE, issue #51). The app slot starts right after it.
+  SIZE_GATE_BYTES: 16384
 
 jobs:
   fmt:
@@ -107,6 +127,11 @@ jobs:
       # test harness, and libtest does not exist for thumbv7em-none-eabihf.
       - name: Clippy (firmware members, target triple)
         run: cargo clippy --workspace --exclude boot-logic --target thumbv7em-none-eabihf -- -D warnings
+      # The step above lints the bootloader with default features only, so code
+      # behind `cfg(feature = "defmt")` would otherwise be built for Renode
+      # without ever being linted.
+      - name: Clippy (bootloader, defmt debug flavor)
+        run: cargo clippy -p bootloader --features defmt --target thumbv7em-none-eabihf -- -D warnings
       - name: Clippy (boot-logic, host)
         run: |
           host="$(rustc -vV | sed -n 's/host: //p')"
@@ -223,7 +248,7 @@ jobs:
           done
           ls -la dist
 
-      - name: Size gate — bootloader.bin <= 32,768 B (docs/plan.md §1)
+      - name: Size gate — bootloader.bin <= 16,384 B (BOOT_SIZE, issue #51)
         run: |
           size="$(stat -c%s dist/bootloader.bin)"
           headroom=$(( SIZE_GATE_BYTES - size ))
@@ -233,10 +258,14 @@ jobs:
             exit 1
           fi
 
+      # docs/plan.md §1.5 / bootloader/src/ofs.rs: OFS0/OFS1/Security-MPU words,
+      # byte-identical to the stock Arduino bootloader dump at flash 0x400..0x43F.
+      # The expected bytes are the hex digits of scripts/expected-ofs.txt; its
+      # line breaks carry no meaning.
       - name: OFS byte-check — flash 0x400..0x43F (bootloader/src/ofs.rs, brick risk)
         run: |
           actual="$(xxd -s 1024 -l 64 -p dist/bootloader.bin | tr -d '\n')"
-          expected="$(echo "$EXPECTED_OFS_HEX" | tr -d ' \n')"
+          expected="$(tr -d ' \r\n' < scripts/expected-ofs.txt)"
           echo "expected: $expected"
           echo "actual:   $actual"
           if [ "$actual" != "$expected" ]; then
@@ -299,12 +328,16 @@ jobs:
         run: cargo build --release --target thumbv7em-none-eabihf --workspace --exclude boot-logic --exclude bootloader
       - name: Build ra4m1-hal example ELFs (loaded by the robot suites)
         run: cargo build --release --target thumbv7em-none-eabihf -p ra4m1-hal --examples
-      # The default (lean) bootloader has no defmt and so no `_SEGGER_RTT` symbol;
-      # bootloader.robot boots to the first RTT log line, so the suites need the
-      # debug flavor. This overwrites the lean ELF from the step above; the size
-      # gate builds its own lean image in the firmware-build job.
-      - name: Build the defmt bootloader ELF (loaded by bootloader.robot)
-        run: cargo build --release --target thumbv7em-none-eabihf -p bootloader --features defmt
+      # bootloader.robot runs its flash, CAN and VBTBKR cases on the lean (shipped)
+      # bootloader: the only flavor that fits the 16 KB region, so the only one an
+      # ERASE of the app slot (0x4000 up) leaves intact.
+      - name: Build the lean bootloader ELF (loaded by bootloader.robot)
+        run: cargo build --release --target thumbv7em-none-eabihf -p bootloader
+      # The lean bootloader has no defmt and so no `_SEGGER_RTT` symbol; the suite's
+      # first-log-line case needs the debug flavor. It goes to its own target
+      # directory so it does not overwrite the lean ELF.
+      - name: Build the defmt bootloader ELF (loaded by bootloader.robot's log-line case)
+        run: cargo build --release --target thumbv7em-none-eabihf -p bootloader --features defmt --target-dir target/defmt
 
       # Discover and run ALL renode/*.robot suites (smoke today; analog/serial/
       # bootloader added in parallel). The host shell expands the glob to files
@@ -336,7 +369,7 @@ jobs:
   release:
     name: Create GitHub release
     if: startsWith(github.ref, 'refs/tags/embassy-ra4m1-v')
-    needs: firmware-build
+    needs: [fmt, clippy, host-tests, firmware-build, renode]
     runs-on: ubuntu-latest
     permissions:
       contents: write

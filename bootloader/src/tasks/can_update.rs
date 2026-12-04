@@ -3,44 +3,65 @@
 //! The bootloader is a **server** (U1.4, docs/plan.md §4/§6): it parks awaiting host commands
 //! by design, executing the protocol engine's effects against the flash-LP and CAN0 drivers.
 //! Session awaits carry NO timeout; the host owns every retry/timeout budget (SPEC §4.8). The
-//! only exits are the GO reset (R13) and an external reset.
+//! only exits are the GO reset (R13) and an external reset. One clock does run: in parked mode
+//! a session that owns flash and sees no accepted frame for `FLASH_OWNER_IDLE_TIMEOUT` is
+//! dropped, so a host that walked away does not lock USB DFU out (the C++
+//! `flash_ownership_timeouts`).
 //!
 //! Owns:        the CAN session loop: CAN0 bring-up (250 kbit/s, RX-filtered to the effective
-//!              cmd ID), RX polling cadence, ERASE/VERIFY chunking, and the terminal resets.
+//!              cmd ID), RX polling cadence, ERASE chunking, and the terminal resets. Also
+//!              the two flash sequences that both update transports call, this task and
+//!              `tasks::usb_dfu`: [`mark_update_pending`] and [`commit_image`].
 //! Not here:    rail power-up and config load (`main::run_update_mode`, once, pre-executor); the
 //!              protocol state machine (`boot_logic::protocol`); the CAN register driver
 //!              (`drivers/can0.rs`); the flash sequencer (`drivers/flash_lp.rs`).
 //! Invariants:  entry order is load-bearing (SPEC §2.3): the task receives a powered rail and a
-//!              loaded [`DfuConfig`] and never re-reads the data-flash block. ERASE covers the
-//!              metadata block FIRST (fail-closed ordering, SPEC §4.5). No failure path
+//!              loaded [`DfuConfig`] and never re-reads the data-flash block. No app-slot block
+//!              is erased before the update-in-progress marker is in place, the app blocks are
+//!              erased first block first, and the image's vector unit and then its record are
+//!              programmed only at the commit — so a reset at any instant leaves the old image
+//!              intact or the board parked (`boot_logic::image_meta`). No failure path
 //!              dead-loops (R35).
 //! Concurrency: flash is the shared [`crate::FlashMutex`] (U2.3): every erase/program acquires
 //!              with `try_lock`, does one synchronous block op, and releases — the guard is
-//!              never held across an await, so `usb_dfu` and `led` stay live between blocks
-//!              (R39) and `try_lock` always succeeds on this one executor. RX is ticker-paced
-//!              polling (see [`CAN_RX_POLL`]); flash P/E and the bounded CAN TX poll are the
-//!              plan's two documented blocking exceptions.
-//! Errors:      CAN init failure: CAN-only mode resets back into the boot decision, parked mode
-//!              degrades to (USB + LED)-only (R35).
-//! Depends on:  `boot_logic`, `drivers::can0`, `FlashMutex`, `flash_read`.
+//!              never held across an await, so `try_lock` always succeeds on this one
+//!              executor. During ERASE the task yields to the executor once after every step
+//!              (`yield_now`), so `usb_dfu` and `led` are polled between block erases (R39);
+//!              each block erase itself, a window program, the VERIFY CRC over the whole
+//!              image (about 0.3 s for a full slot) and the commit block the executor for
+//!              their duration. Across those awaits the session keeps flash through
+//!              `crate::FLASH_OWNER`, which this task holds exactly while
+//!              `Engine::owns_flash()`; while USB DFU holds it the engine refuses
+//!              SIZE/ERASE/DATA/VERIFY. RX is ticker-paced polling (see [`CAN_RX_POLL`]); flash
+//!              P/E and the bounded CAN TX poll are the plan's two documented blocking
+//!              exceptions.
+//! Errors:      CAN init failure: CAN-only mode resets back into the boot decision; parked mode
+//!              retries every `CAN_REINIT_INTERVAL` while USB DFU and the LED keep running
+//!              (R35, the C++ parked loop).
+//! Depends on:  `boot_logic`, `drivers::can0`, `drivers::flash_lp`, `flash_read`, and
+//!              `main.rs` for `FlashMutex`, `FLASH_OWNER` and its idle timeout.
 //! See also:    `main.rs`; `tasks/usb_dfu.rs`; docs/plan.md §4; SPEC §2.3.
 //!
-//! RX drains the whole 4-deep hardware FIFO each tick — loss-proof at 250 kbit/s. ERASE chunks
-//! one block per task-loop iteration so the LED task stays live between blocks (R21/R39); frames
-//! arriving mid-ERASE wait in the FIFO exactly as they did in the C bootloader (the host
-//! stop-and-waits on the ERASE ACK).
+//! RX drains the 4-deep hardware FIFO each tick — loss-proof at 250 kbit/s — up to and
+//! including a frame that starts an ERASE. ERASE then runs one step per task-loop iteration with
+//! a yield after each (R21/R39), and no frame is taken until it has finished: frames arriving
+//! mid-ERASE wait in the FIFO exactly as they did in the C bootloader, whose `handle_erase`
+//! finishes the erase inside the handler (the host stop-and-waits on the ERASE ACK).
 
-use boot_logic::crc32::Crc32;
 use boot_logic::dfu_config::{self, DfuConfig};
-use boot_logic::image_meta::{ImageRead, MetadataRecord};
+use boot_logic::image_meta::{
+    staged_crc, update_start_plan, MetadataRecord, UpdateStart, PENDING_MARKER,
+    PENDING_MARKER_ADDR, PENDING_MARKER_LEN, VECTOR_UNIT_LEN,
+};
 use boot_logic::memory_map::{APP_BASE, APP_BLOCK_COUNT, FLASH_BLOCK_SIZE, METADATA_ADDR};
 use boot_logic::protocol::{build_info_reply, Effect, Engine, Event, Output};
-use embassy_time::{Duration, Ticker, Timer};
+use embassy_time::{Duration, Instant, Ticker, Timer};
 use embedded_can::StandardId;
 
 use crate::drivers::can0::{Bitrate, Can0, CanError, Frame};
+use crate::drivers::flash_lp::{FlashError, FlashLp};
 use crate::flash_read::CodeFlashReader;
-use crate::FlashMutex;
+use crate::{FlashMutex, FlashOwner, FLASH_OWNER, FLASH_OWNER_IDLE_TIMEOUT};
 
 /// RX poll cadence. Sized for 250 kbit/s + the 4-deep hardware FIFO: a
 /// DLC-8 frame occupies ≥ ~444 µs of wire time, so draining the whole FIFO
@@ -48,13 +69,16 @@ use crate::FlashMutex;
 /// deviation from interrupt-driven RX).
 const CAN_RX_POLL: Duration = Duration::from_micros(500);
 
-/// Blocks one ERASE covers: the metadata block FIRST (fail-closed ordering,
-/// SPEC §4.5), then all 111 app-slot blocks (R21, plan §1.2 values).
-const ERASE_TOTAL_BLOCKS: u32 = 1 + APP_BLOCK_COUNT;
+/// Steps of one ERASE: [`mark_update_pending`] first, then the 119 app-slot
+/// blocks from the first one up (R21, `memory_map` values).
+const ERASE_STEPS: u32 = 1 + APP_BLOCK_COUNT;
 
-/// Bytes hashed per VERIFY-CRC chunk between yields: ~0.3 ms of bitwise
-/// CRC-32 at 48 MHz, so the LED fade never visibly stalls during VERIFY.
-const CRC_CHUNK: usize = 256;
+/// The first word of an erased code-flash block.
+const ERASED_WORD: [u8; 4] = [0xFF; 4];
+
+/// How often parked mode retries a failed CAN0 bring-up (the C++
+/// `CAN_REINIT_INTERVAL_MS`).
+const CAN_REINIT_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Awaited before terminal resets so the probe-rs host drains the RTT
 /// buffer and the last log line survives.
@@ -68,8 +92,9 @@ pub enum EntryMode {
     /// `VBTBKR[4]` CAN magic: CAN is the only transport; a board that
     /// cannot bring CAN up is useless here → reset on init failure (R35).
     CanOnly,
-    /// Double-tap magic or no valid app: recovery mode. CAN failure
-    /// degrades to LED-only parking; never a dead board (R35).
+    /// Double-tap magic or no valid app: recovery mode. A CAN bring-up
+    /// failure is retried while USB DFU and the LED keep running; never a
+    /// dead board (R35).
     Parked,
 }
 
@@ -97,9 +122,75 @@ struct Session {
     /// proved readability AND the config block parsed valid.
     info_name: [u8; dfu_config::NAME_LEN],
     info_name_len: u8,
-    /// ERASE progress: `Some(n)` = next block to erase (0 = metadata block,
-    /// 1..=111 = app block n−1); `None` = no erase in flight (R21 chunking).
+    /// ERASE progress: `Some(n)` = next step (0 = [`mark_update_pending`],
+    /// 1..=119 = app block n−1); `None` = no erase in flight (R21 chunking).
     erase_next: Option<u32>,
+}
+
+/// Leave the update-in-progress marker programmed and the record area blank
+/// (the C++ `flash_mark_update_pending`) — the first flash step of every
+/// update, CAN ERASE and USB DFU block 0 alike.
+///
+/// No app-slot block may be erased unless this returned `Ok`: until then a
+/// reset still boots the old app, or parks. `update_start_plan` keeps the
+/// marker of an interrupted update, and has the `APP_BASE` block erased first
+/// when the slot is not bootable, so that no prefix of these steps hands a
+/// partial image to the SP-word fallback.
+///
+/// Blocking: at most two block erases and one program, after the boot
+/// decision's payload CRC when no marker is in place yet (about 0.3 s for a
+/// full slot).
+///
+/// # Errors
+/// The [`FlashError`] of the erase or program that failed;
+/// [`FlashError::VerifyMismatch`] when the `APP_BASE` word does not read
+/// erased after its erase, or the marker does not read back.
+pub fn mark_update_pending(flash: &mut FlashLp) -> Result<(), FlashError> {
+    // `CodeFlashReader` fails only on a range outside code flash.
+    let plan = update_start_plan(&CodeFlashReader).map_err(|_| FlashError::OutOfBounds)?;
+    if plan == UpdateStart::MarkerInPlace {
+        return Ok(());
+    }
+    if plan == UpdateStart::EraseAppThenMetadata {
+        flash.erase_block(APP_BASE)?;
+        // The SP-word fallback reads only the first word: it must read
+        // erased before the marker's block may be erased.
+        flash.verify(APP_BASE, &ERASED_WORD)?;
+    }
+    flash.erase_block(METADATA_ADDR)?;
+    // The source must be in RAM: code flash is not readable while it is in
+    // P/E mode, and the constant itself lives there (the C++ fills a
+    // non-const stack array). A volatile write is a store the compiler has to
+    // make to this stack slot, so the address passed on cannot be folded back
+    // into the constant's.
+    let mut marker = [0; PENDING_MARKER_LEN];
+    // SAFETY: `marker` is a live local with no other borrow.
+    unsafe { core::ptr::from_mut(&mut marker).write_volatile(PENDING_MARKER) };
+    flash.program_verified(PENDING_MARKER_ADDR, &marker)
+}
+
+/// The commit of an update (SPEC §4.6, R15; the tail of the C++
+/// `handle_verify` and `dfu_commit_image`): program the image's vector unit
+/// at `APP_BASE`, then the 16-byte metadata record — the record last.
+///
+/// Call it only after the commit check passed (`image_meta::check_vectors`
+/// and the payload CRC over the vector unit followed by flash). A reset
+/// between the two programs leaves the marker and no record: the board
+/// parks. `vector_unit` must lie in SRAM (it is read while code flash is in
+/// P/E mode).
+///
+/// # Errors
+/// The [`FlashError`] of the program or read-back that failed. Either area
+/// may then be partly written, and needs an erase before the next attempt.
+pub fn commit_image(
+    flash: &mut FlashLp,
+    vector_unit: &[u8; VECTOR_UNIT_LEN],
+    image_size: u32,
+    image_crc: u32,
+) -> Result<(), FlashError> {
+    flash.program_verified(APP_BASE, vector_unit)?;
+    let record = MetadataRecord::for_image(image_size, image_crc).to_bytes();
+    flash.program_verified(METADATA_ADDR, &record)
 }
 
 #[embassy_executor::task]
@@ -113,29 +204,27 @@ pub async fn run(mode: EntryMode, flash: &'static FlashMutex, config: &'static D
     // dfu_config guarantees IDs ≤ 0x7FF, so `new` cannot fail here.
     let cmd_id = StandardId::new(config.cmd_id).unwrap_or(StandardId::ZERO);
     let reply_id = StandardId::new(config.reply_id).unwrap_or(StandardId::ZERO);
-    let mut can = match Can0::init(Bitrate::Kbit250, cmd_id) {
-        Ok(can) => can,
-        Err(err) => match mode {
-            EntryMode::CanOnly => {
-                // R35: reset back into the normal boot decision.
-                error!(
-                    "can_update: CAN init failed ({}) in CAN-only mode — resetting",
-                    err
-                );
-                Timer::after(RTT_FLUSH_DELAY).await;
-                cortex_m::peripheral::SCB::sys_reset();
-            }
-            EntryMode::Parked => {
-                error!(
-                    "can_update: CAN init failed ({}) — parked without CAN (R35)",
-                    err
-                );
-                // R35: degrade — park this task forever (the LED task keeps
-                // fading; recovery is an external reset). Typed as `Can0`
-                // only to satisfy the match: the future never resolves.
-                core::future::pending().await
-            }
-        },
+    let mut can = loop {
+        match Can0::init(Bitrate::Kbit250, cmd_id) {
+            Ok(can) => break can,
+            Err(err) => match mode {
+                EntryMode::CanOnly => {
+                    // R35: reset back into the normal boot decision.
+                    error!(
+                        "can_update: CAN init failed ({}) in CAN-only mode — resetting",
+                        err
+                    );
+                    Timer::after(RTT_FLUSH_DELAY).await;
+                    cortex_m::peripheral::SCB::sys_reset();
+                }
+                EntryMode::Parked => {
+                    // R35: USB DFU and the LED keep running; CAN comes back
+                    // as soon as a bring-up succeeds (C++ parked loop).
+                    warn!("can_update: CAN init failed ({}) — retrying", err);
+                    Timer::after(CAN_REINIT_INTERVAL).await;
+                }
+            },
+        }
     };
 
     let mut session = Session {
@@ -152,33 +241,57 @@ pub async fn run(mode: EntryMode, flash: &'static FlashMutex, config: &'static D
     // No timeout on any await below BY DESIGN: the device is the server and
     // parks forever awaiting commands; the host owns retries (plan §4).
     let mut ticker = Ticker::every(CAN_RX_POLL);
+    // When the last accepted protocol frame had been handled.
+    let mut last_frame = Instant::now();
     'serve: loop {
         ticker.next().await;
 
-        // One erase block per loop iteration (R21/R39): the ticker await
-        // above is the yield that keeps the LED task live between blocks.
-        // RX is deliberately NOT drained mid-ERASE (C parity): frames wait
-        // in the 4-deep FIFO until the erase completes.
+        // One erase step per loop iteration (R21/R39). RX is deliberately
+        // NOT drained mid-ERASE (C parity): frames wait in the 4-deep FIFO
+        // until the erase completes.
         if session.erase_next.is_some() {
             if let Some(out) = session.erase_step() {
                 // Skip the ticker backlog the seconds-long erase built up.
                 ticker.reset();
+                // The ERASE frame has been handled only now.
+                last_frame = Instant::now();
                 if session.handle_output(&mut can, out).await == SessionExit::Reset {
                     break 'serve;
                 }
             }
+            // The ticker await above does not suspend while the ticker is
+            // behind, which it is after every block erase: this is the
+            // yield that lets `usb_dfu` and `led` run between steps. CAN
+            // holds `FLASH_OWNER` throughout, so a DFU block 0 that gets in
+            // here is refused.
+            yield_now().await;
             continue 'serve;
         }
 
-        // Drain the whole FIFO each tick (loss-proof: module docs).
+        // Drain the FIFO each tick (loss-proof: module docs).
         loop {
             match can.try_receive() {
                 Ok(Some(frame)) => {
-                    let out = session
-                        .engine
-                        .handle_frame(frame.id().as_raw(), frame.data());
+                    let (id, data) = (frame.id().as_raw(), frame.data());
+                    // App traffic on the command ID is not session activity.
+                    let accepted = session.engine.accepts_frame(id, data);
+                    let out = session.engine.handle(Event::Frame {
+                        id,
+                        data,
+                        flash_locked: FLASH_OWNER.held_by(FlashOwner::Dfu),
+                    });
                     if session.handle_output(&mut can, out).await == SessionExit::Reset {
                         break 'serve;
+                    }
+                    if accepted {
+                        last_frame = Instant::now();
+                    }
+                    // An ERASE is queued: take no further frame until it has
+                    // finished. A HELLO handled now would end the session,
+                    // and with it the hold on `FLASH_OWNER`, while the erase
+                    // steps still ran.
+                    if session.erase_next.is_some() {
+                        break;
                     }
                 }
                 Ok(None) => break,
@@ -194,6 +307,18 @@ pub async fn run(mode: EntryMode, flash: &'static FlashMutex, config: &'static D
                     break;
                 }
             }
+        }
+
+        // Parked mode shares flash with USB DFU: a host that walked away
+        // must not hold it until a reset (C++ `flash_ownership_timeouts`).
+        // Nothing is erased; the marker keeps the board parked.
+        if mode == EntryMode::Parked
+            && session.engine.owns_flash()
+            && last_frame.elapsed() >= FLASH_OWNER_IDLE_TIMEOUT
+        {
+            warn!("can_update: session idle — flash ownership released");
+            session.engine.end_session();
+            session.sync_flash_owner();
         }
     }
 
@@ -214,6 +339,8 @@ impl Session {
     /// are drained, so `ERR_STATE`-while-pending is unreachable in practice.
     async fn handle_output(&mut self, can: &mut Can0, mut out: Output) -> SessionExit {
         loop {
+            // Every engine step ends up here before the next await.
+            self.sync_flash_owner();
             if let Some(reply) = out.reply {
                 self.send_reply(can, &reply);
             }
@@ -222,29 +349,41 @@ impl Session {
             };
             out = match effect {
                 Effect::EraseAll => {
-                    // Deferred: erase_step() runs one block per task-loop
-                    // iteration (R21) and feeds EraseDone when finished.
-                    info!(
-                        "can_update: ERASE start ({=u32} blocks, metadata first)",
-                        ERASE_TOTAL_BLOCKS
-                    );
+                    // Deferred: erase_step() runs one step per task-loop
+                    // iteration (R21) and feeds EraseDone when finished; the
+                    // RX drain stops until then.
+                    info!("can_update: ERASE start (marker, then the app slot)");
                     self.erase_next = Some(0);
                     return SessionExit::Continue;
                 }
-                Effect::ProgramBlock { index } => {
-                    let ok = self.program_window(index);
+                Effect::Program { offset } => {
+                    let ok = self.program_window(offset);
                     self.engine.handle(Event::ProgramDone(ok))
                 }
                 Effect::ComputeCrc { len } => {
-                    let crc = compute_app_crc(len).await;
-                    self.engine.handle(Event::CrcResult(crc))
+                    // Blocking: the whole image is hashed in one piece, as
+                    // the USB DFU manifest does (`image_meta::check_staged`).
+                    match staged_crc(&CodeFlashReader, self.engine.vector_unit(), len) {
+                        Ok(crc) => self.engine.handle(Event::CrcResult(crc)),
+                        Err(_) => {
+                            // Unreachable: the engine bounds `len` to the
+                            // app slot, which lies inside code flash. Fail
+                            // closed anyway: the session is dropped with
+                            // nothing committed, and the host's VERIFY
+                            // times out.
+                            error!("can_update: flash read failed during VERIFY CRC");
+                            self.engine.end_session();
+                            self.sync_flash_owner();
+                            return SessionExit::Continue;
+                        }
+                    }
                 }
-                Effect::WriteMetadata {
+                Effect::Commit {
                     image_size,
                     image_crc,
                 } => {
-                    let ok = self.write_metadata(image_size, image_crc);
-                    self.engine.handle(Event::MetadataDone(ok))
+                    let ok = self.commit(image_size, image_crc);
+                    self.engine.handle(Event::CommitDone(ok))
                 }
                 Effect::SendInfo => {
                     self.send_info(can);
@@ -255,30 +394,43 @@ impl Session {
         }
     }
 
-    /// One R21 erase chunk: erase the next block (metadata block first,
-    /// SPEC §4.5), returning the engine's output when the sequence finishes
-    /// or fails. `None` = more blocks remain (or nothing in flight).
+    /// Hold [`FLASH_OWNER`] exactly while the session owns flash (the C++
+    /// `can_update_owns_flash`). Called after every engine step, before any
+    /// await, so `usb_dfu` never sees a session that owns flash without the
+    /// latch.
+    fn sync_flash_owner(&self) {
+        if self.engine.owns_flash() {
+            // Always granted: the engine refuses SIZE while DFU holds the
+            // latch, and DFU cannot take it while this task does.
+            let _granted = FLASH_OWNER.try_take(FlashOwner::Can);
+        } else {
+            FLASH_OWNER.release(FlashOwner::Can);
+        }
+    }
+
+    /// One R21 erase chunk: put the marker in place, then erase the next
+    /// app block (first block first), returning the engine's output when
+    /// the sequence finishes or fails. `None` = more steps remain (or
+    /// nothing in flight).
     fn erase_step(&mut self) -> Option<Output> {
         let step = self.erase_next?;
-        let addr = if step == 0 {
-            METADATA_ADDR
-        } else {
-            APP_BASE + (step - 1) * FLASH_BLOCK_SIZE
-        };
-        // Acquire → one block erase → release. `try_lock` is total here:
-        // guards are never held across an await, so no other task holds it.
+        // Acquire → one step → release. `try_lock` is total here: guards
+        // are never held across an await, so no other task holds it.
         let result = {
             let Ok(mut flash) = self.flash.try_lock() else {
                 self.erase_next = None;
                 error!("can_update: flash busy during erase (unreachable on one executor)");
                 return Some(self.engine.handle(Event::EraseDone(false)));
             };
-            flash.erase_block(addr)
+            match step.checked_sub(1) {
+                None => mark_update_pending(&mut flash),
+                Some(block) => flash.erase_block(APP_BASE + block * FLASH_BLOCK_SIZE),
+            }
         };
         match result {
             Ok(()) => {
                 let next = step + 1;
-                if next == ERASE_TOTAL_BLOCKS {
+                if next == ERASE_STEPS {
                     self.erase_next = None;
                     info!("can_update: ERASE complete");
                     Some(self.engine.handle(Event::EraseDone(true)))
@@ -289,18 +441,19 @@ impl Session {
             }
             Err(err) => {
                 self.erase_next = None;
-                error!("can_update: erase at {=u32:#x} failed ({})", addr, err);
+                error!("can_update: erase step {=u32} failed ({})", step, err);
                 Some(self.engine.handle(Event::EraseDone(false)))
             }
         }
     }
 
-    /// Program + read-back-verify the engine's tail-padded window at app
-    /// block `index` (R22). One IRQ-masked RAM-resident critical section —
-    /// safe because the windowed protocol guarantees no frame arrives
-    /// mid-program (mid-window frames are unACKed; SPEC §9.1.4).
-    fn program_window(&mut self, index: u32) -> bool {
-        let addr = APP_BASE + index * FLASH_BLOCK_SIZE;
+    /// Program + read-back-verify the engine's tail-padded window at
+    /// `APP_BASE + offset` (R22; block 0 starts after its vector unit). One
+    /// IRQ-masked RAM-resident critical section — safe because the windowed
+    /// protocol guarantees no frame arrives mid-program (mid-window frames
+    /// are unACKed; SPEC §9.1.4).
+    fn program_window(&mut self, offset: u32) -> bool {
+        let addr = APP_BASE + offset;
         let Ok(mut flash) = self.flash.try_lock() else {
             error!("can_update: flash busy during program (unreachable on one executor)");
             return false;
@@ -310,24 +463,24 @@ impl Session {
         match flash.program_verified(addr, self.engine.window()) {
             Ok(()) => true,
             Err(err) => {
-                error!("can_update: program block {=u32} failed ({})", index, err);
+                error!("can_update: program at {=u32:#x} failed ({})", addr, err);
                 false
             }
         }
     }
 
-    /// Commit point (SPEC §4.6, R15): build and program the 16-byte
-    /// metadata record at `METADATA_ADDR` (erased earlier by EraseAll).
-    fn write_metadata(&mut self, image_size: u32, image_crc: u32) -> bool {
-        let record = MetadataRecord::for_image(image_size, image_crc).to_bytes();
+    /// Commit point (SPEC §4.6, R15): [`commit_image`] with the vector unit
+    /// the engine held back. The engine lives in this task's static future,
+    /// so the unit is in SRAM.
+    fn commit(&mut self, image_size: u32, image_crc: u32) -> bool {
         let Ok(mut flash) = self.flash.try_lock() else {
-            error!("can_update: flash busy during metadata write (unreachable)");
+            error!("can_update: flash busy during commit (unreachable)");
             return false;
         };
-        match flash.program_verified(METADATA_ADDR, &record) {
+        match commit_image(&mut flash, self.engine.vector_unit(), image_size, image_crc) {
             Ok(()) => true,
             Err(err) => {
-                error!("can_update: metadata write failed ({})", err);
+                error!("can_update: commit failed ({})", err);
                 false
             }
         }
@@ -362,36 +515,11 @@ impl Session {
     }
 }
 
-/// Stream CRC-32 over code flash `[APP_BASE, APP_BASE + len)` (VERIFY,
-/// SPEC §4.6), yielding between [`CRC_CHUNK`]-byte chunks so the LED fade
-/// stays live through the ~0.3 s a full-slot hash takes.
-async fn compute_app_crc(len: u32) -> u32 {
-    let reader = CodeFlashReader;
-    let mut crc = Crc32::new();
-    let mut buf = [0u8; CRC_CHUNK];
-    let mut offset = 0u32;
-    while offset < len {
-        // Lossless: take ≤ CRC_CHUNK (256).
-        let take = (len - offset).min(CRC_CHUNK as u32);
-        let chunk = &mut buf[..take as usize];
-        if reader.read(APP_BASE + offset, chunk).is_err() {
-            // Unreachable: the engine bounds len ≤ APP_SLOT_SIZE, keeping
-            // the range inside code flash. Fail closed anyway: the partial
-            // CRC cannot match, so VERIFY NAKs ERR_CRC (metadata untouched).
-            error!("can_update: flash read failed during VERIFY CRC");
-            break;
-        }
-        crc.update(chunk);
-        offset += take;
-        yield_now().await;
-    }
-    crc.finalize()
-}
-
 /// One-poll yield back to the executor (`embassy_futures::yield_now`'s
 /// shape, hand-rolled because embassy-futures is not among this crate's
 /// frozen dependencies): wakes itself immediately, so the task resumes on
-/// the next executor pass after other ready tasks (the LED fade) have run.
+/// the next executor pass, after the other tasks that are ready (`usb_dfu`,
+/// the LED blink) have run.
 fn yield_now() -> impl core::future::Future<Output = ()> {
     let mut yielded = false;
     core::future::poll_fn(move |cx| {

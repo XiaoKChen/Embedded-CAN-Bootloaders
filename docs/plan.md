@@ -6,6 +6,11 @@
 conflict, the locked decisions in §1 win. Everything else in SPEC's 43-item checklist (SPEC §10)
 is binding.
 
+> **Superseded memory map (issue #51).** This plan is a dated record. Its 32 KB bootloader region
+> and `0x8000` app base (§1.2 and every value derived from it) were replaced by the C++ bootloader's
+> map: a 16 KB bootloader, the app slot at `0x4000`, 119 app blocks. The current values live in
+> `crates/boot-logic/src/memory_map.rs` and the root `README.md` § Memory map.
+
 > **Milestone 3 (application HAL)** is planned separately — see `docs/plan-m3-hal.md` (summarized
 > under §6, "M3").
 >
@@ -25,6 +30,9 @@ flash, 8 KB data flash, 32 KB SRAM). Triple `thumbv7em-none-eabihf`. probe-rs ch
    update task (M1) and later a USB DFU task (M2) write directly into one app slot. NOT
    embassy-boot, no A/B swap, no rollback (overrides ECO §3's Option A recommendation).
 2. **Bootloader region grows 16 KB → 32 KB.** New code-flash map (supersedes SPEC §1.1 / R1):
+
+   > Superseded by issue #51: the region is 16 KB again and the app base is `0x4000`. Current
+   > values: `crates/boot-logic/src/memory_map.rs`.
 
    | Region | Range | Size | 2 KB blocks |
    |---|---|---|---|

@@ -226,8 +226,9 @@ mod tests {
         out
     }
 
+    /// A valid v1 block yields its names and the default CAN IDs.
     #[test]
-    fn v1_valid_block_yields_names_and_default_ids() {
+    fn v1_block_gets_default_ids() {
         let block = build_block(b"Normal Lab", b"Airform R4", None);
         let cfg = parse(&block).expect("valid v1 block");
         assert_eq!(cfg.manufacturer, padded_name(b"Normal Lab"));
@@ -238,8 +239,9 @@ mod tests {
         assert_eq!(cfg.reply_id, DEFAULT_REPLY_ID);
     }
 
+    /// A valid v2 block yields its names and the CAN IDs it carries.
     #[test]
-    fn v2_valid_block_yields_names_and_override_ids() {
+    fn v2_block_gets_override_ids() {
         let block = build_block(b"Mfr", b"Prod", Some((0x123, 0x124)));
         let cfg = parse(&block).expect("valid v2 block");
         assert_eq!(cfg.cmd_id, 0x123);
@@ -256,8 +258,10 @@ mod tests {
         assert_eq!(cfg.reply_id, 0x7FF);
     }
 
+    /// An out-of-range v2 ID falls back to its default, whatever the other
+    /// ID holds.
     #[test]
-    fn v2_out_of_range_ids_fall_back_independently() {
+    fn v2_ids_fall_back_independently() {
         // cmd unset (0xFFFF), reply valid.
         let cfg = parse(&build_block(b"", b"", Some((0xFFFF, 0x321)))).expect("valid");
         assert_eq!(cfg.cmd_id, DEFAULT_CMD_ID);
@@ -272,8 +276,9 @@ mod tests {
         assert_eq!(cfg.reply_id, DEFAULT_REPLY_ID);
     }
 
+    /// Names are zero-padded, although flash stores `0xFF` past their lengths.
     #[test]
-    fn names_are_zero_padded_even_though_flash_stores_0xff() {
+    fn names_are_zero_padded() {
         // build_block leaves 0xFF past the name lengths, like real flash.
         let block = build_block(b"AB", b"C", Some((0x123, 0x124)));
         assert_eq!(block[MFR_OFFSET + 2], 0xFF);
@@ -282,16 +287,18 @@ mod tests {
         assert_eq!(&cfg.product[1..], &[0x00; 31]);
     }
 
+    /// Names of the full 32 bytes are accepted.
     #[test]
-    fn full_32_byte_names_are_accepted() {
+    fn full_length_names_are_accepted() {
         let name = [b'x'; NAME_LEN];
         let cfg = parse(&build_block(&name, &name, None)).expect("valid");
         assert_eq!(cfg.manufacturer, name);
         assert_eq!(cfg.manufacturer_len, 32);
     }
 
+    /// A wrong magic is rejected, blank flash included.
     #[test]
-    fn wrong_magic_rejected_including_blank_flash() {
+    fn wrong_magic_rejected() {
         let mut block = build_block(b"a", b"b", None);
         block[0] ^= 0x01;
         assert_eq!(parse(&block), Err(ParseError::Magic));
@@ -317,8 +324,9 @@ mod tests {
         }
     }
 
+    /// A CRC mismatch is rejected in a v1 and in a v2 block.
     #[test]
-    fn crc_mismatch_rejected_for_both_versions() {
+    fn crc_mismatch_rejected() {
         let mut v1 = build_block(b"a", b"b", None);
         v1[MFR_OFFSET] ^= 0x01; // corrupt a covered byte
         assert_eq!(parse(&v1), Err(ParseError::Crc));
@@ -357,8 +365,9 @@ mod tests {
         assert_eq!(parse(&block), Err(ParseError::Len));
     }
 
+    /// Bytes beyond the block are ignored.
     #[test]
-    fn trailing_bytes_beyond_the_block_are_ignored() {
+    fn trailing_bytes_are_ignored() {
         // e.g. the caller hands the whole 1 KB data-flash region.
         let mut region = vec![0xFF_u8; 1024];
         let block = build_block(b"Mfr", b"Prod", Some((0x100, 0x101)));

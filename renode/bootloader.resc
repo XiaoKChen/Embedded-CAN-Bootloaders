@@ -2,7 +2,9 @@
 :
 : Boots the REAL bootloader release ELF on the UNO R4 Minima platform with the custom GPT320
 : time base plus the FACI-LP flash sequencer and CAN0 FIFO-mailbox models, so the M0-M2
-: boot/flash/CAN paths run hardware-free.
+: boot/flash/CAN paths run hardware-free. Use the lean (default) ELF for anything that updates
+: flash or boots an application: the `--features defmt` image links into 0x0000..0x7FFF, over
+: the start of the app slot, so it refuses to erase or program below 0x8000 and always parks.
 :
 : Owns:        the CANHub (`canHub`) wired to sysbus.can0, and the VBTBKR backup memory.
 : Not here:    starting the run (the caller issues `start` or `emulation RunFor`); the

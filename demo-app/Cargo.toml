@@ -1,8 +1,8 @@
 # =============================================================================
 # Cargo.toml — demo-app
 # =============================================================================
-# Demo app linked at 0x8000 (docs/plan.md §1.2 consequence: stock Arduino
-# IDE sketches relink here too): USB-CDC serial (virtual COM port) + defmt
+# Demo app linked at 0x4000, the app base of the C++ bootloader and of stock
+# Arduino IDE sketches (issue #51): USB-CDC serial (virtual COM port) + defmt
 # version-banner heartbeat + LED double-blink. No boot-to-bootloader trigger
 # pin — re-entry is the bootloader-side double-tap reset (U1.6, docs/plan.md §6).
 # =============================================================================

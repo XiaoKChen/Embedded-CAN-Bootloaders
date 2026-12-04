@@ -13,14 +13,16 @@
 //! Not here:    moving EP0 packets (`bootloader/src/drivers/usbfs.rs`); flash access, the LED
 //!              and the DETACH reset (`bootloader/src/tasks/usb_dfu.rs`); reading the config
 //!              block (`dfu_config`, `bootloader/src/main.rs`).
-//! Invariants:  downloads clamp at the 119-block app slot (SPEC §6.3 oversize guard); the
-//!              metadata block is written only by the manifest (R38). No request panics on any
-//!              SETUP bytes.
+//! Invariants:  downloads clamp at the 119-block app slot (SPEC §6.3 oversize guard). A download
+//!              never leaves a bootable half-written image: the update-in-progress marker is
+//!              in place before the first app-slot erase, and the image's vector unit and then
+//!              its record are programmed only by a manifest whose commit check passed
+//!              (`image_meta`). No request panics on any SETUP bytes.
 //! Errors:      a request this device does not serve is answered `None`, and the caller stalls
 //!              EP0; [`DfuMachine`] reports [`StorageError`] through DFU status codes.
 //!              The types derive plain `Debug` only, as the rest of this crate does; the
 //!              firmware logs their wire values.
-//! Depends on:  `crc32`, `dfu_config`, `memory_map`.
+//! Depends on:  `crc32`, `dfu_config`, `image_meta`, `memory_map`.
 //! See also:    `bootloader/src/tasks/usb_dfu.rs`; `image_meta.rs`; SPEC §6.
 //!
 //! # Standard requests served
@@ -41,29 +43,45 @@
 //! = 0.
 //!
 //! ```text
-//! dfuIDLE --DNLOAD(len>0: erase+program block)--> dfuDNLOAD-SYNC
+//! dfuIDLE --DNLOAD(len>0: marker, erase+program block)--> dfuDNLOAD-SYNC
 //!   dfuDNLOAD-SYNC --GETSTATUS--> dfuDNLOAD-IDLE
 //!   dfuDNLOAD-IDLE --DNLOAD(len>0)--> dfuDNLOAD-SYNC          (next block)
 //!   dfuDNLOAD-IDLE --DNLOAD(len=0)--> dfuMANIFEST-SYNC
-//!   dfuMANIFEST-SYNC --GETSTATUS: manifest (R38)--> dfuIDLE   (manifestation-tolerant)
+//!   dfuMANIFEST-SYNC --GETSTATUS: check + commit--> dfuIDLE   (manifestation-tolerant)
 //! dfuIDLE --UPLOAD--> dfuUPLOAD-IDLE --short frame--> dfuIDLE
 //! any --guard/storage failure--> dfuERROR --CLRSTATUS--> dfuIDLE
 //! any (device level) --DETACH--> the caller drains and resets (SPEC §6.1)
 //! ```
 //!
-//! Guards owned by the machine (SPEC §6.3 / R38):
+//! # Download and manifest
+//!
+//! The scheme of the C++ `tud_dfu_download_cb`, `tud_dfu_manifest_cb` and `dfu_commit_image`
+//! (`main.c`), with one flash block per DNLOAD instead of 64 bytes:
+//!
+//! - the first block puts the update-in-progress marker in place
+//!   ([`DfuStorage::begin_update`]) before its erase; a failure is `errERASE`;
+//! - every block is erased, then programmed and read back. The first block is programmed
+//!   without its first [`VECTOR_UNIT_LEN`] bytes, the image's initial SP and reset vector,
+//!   which wait in RAM;
+//! - a CRC-32 runs over the bytes as they are received;
+//! - the manifest runs `image_meta::check_staged` — size, initial SP, entry point, then that
+//!   the running CRC equals the CRC of the vector unit followed by flash — and only then
+//!   [`DfuStorage::commit`] programs the vector unit and, last, the record. A bounds failure
+//!   is `errFIRMWARE`, a CRC mismatch `errVERIFY`, a failed program `errWRITE`; nothing is
+//!   committed then, the marker stays, and the board parks until an update completes.
+//!
+//! Further guards (SPEC §6.3):
 //!
 //! - zero-length download (DNLOAD(0) straight from dfuIDLE) → `dfuERROR`;
 //! - writes beyond `APP_SLOT_SIZE` (119 blocks) → `errADDRESS`, which also keeps the metadata
-//!   block out of `erase_block` / `program_block` reach entirely;
-//! - metadata written **only** on a successful manifest of a `0 < len ≤ APP_SLOT_SIZE` image,
-//!   with the CRC-32 recomputed from flash; read-back/flash failures *skip* the write-back (the
-//!   image boots via the stock SP-check fallback — degraded validation, never a brick).
+//!   block out of `erase_block` / `program` reach entirely.
 
 use crate::crc32::Crc32;
 use crate::dfu_config::{self, DfuConfig};
+use crate::image_meta::{check_staged, ImageError, ImageRead, VECTOR_UNIT_LEN};
 use crate::memory_map::{
-    APP_BLOCK_COUNT, APP_SLOT_SIZE, BOOT_SIZE, CODE_FLASH_SIZE, FLASH_BLOCK_SIZE, FLASH_WRITE_UNIT,
+    APP_BASE, APP_BLOCK_COUNT, APP_SLOT_SIZE, BOOT_SIZE, CODE_FLASH_SIZE, FLASH_BLOCK_SIZE,
+    FLASH_WRITE_UNIT,
 };
 
 // --- Identity & descriptors (SPEC §6.1, R36) -------------------------------
@@ -96,7 +114,7 @@ const DEFAULT_PRODUCT: &str = "UNO R4 Minima DFU";
 /// - `119*2Kg` erase/write blocks = the app slot (`APP_BLOCK_COUNT`), where downloads clamp
 ///   (the machine's SPEC §6.3 oversize guard);
 /// - `1*2Ka` read-only block = the metadata block: uploads read through it, and only the
-///   machine's manifest writes it (R38);
+///   update marker and the manifest's commit write it;
 /// - 8 + 119 + 1 = 128 blocks = the whole 256 KB code flash.
 ///
 /// Const-asserted below so a memory-map edit cannot silently desync it.
@@ -505,8 +523,8 @@ impl<'a> DfuDevice<'a> {
                 1
             }
             (CLASS_INTERFACE, DFU_GETSTATUS) => {
-                // Manifestation (metadata write-back, R38) runs inside this
-                // call when a download just completed.
+                // The manifest (commit check, then the commit) runs inside
+                // this call when a download just completed.
                 let status = self.machine.get_status(storage);
                 buf[..status.len()].copy_from_slice(&status);
                 status.len()
@@ -599,7 +617,7 @@ impl<'a> DfuDevice<'a> {
 /// plus the metadata block. This is the *descriptor/upload* extent only —
 /// downloads clamp at [`APP_SLOT_SIZE`] (the SPEC §6.3 oversize guard),
 /// so the metadata block is readable over DFU but written exclusively by
-/// [`DfuStorage::write_metadata`] at manifest (R38).
+/// [`DfuStorage::begin_update`] and [`DfuStorage::commit`].
 pub const WRITABLE_BLOCKS: u32 = APP_BLOCK_COUNT + 1;
 
 /// Byte size of the `@CodeFlash` upload region (offset 0 = `APP_BASE`).
@@ -631,31 +649,40 @@ pub enum DfuAlt {
 /// flash driver and memory-mapped reads (`tasks/usb_dfu.rs`); the host tests
 /// over a fake.
 ///
-/// Addressing: `block` counts 2 KB app-slot blocks from `APP_BASE` —
-/// always < [`APP_BLOCK_COUNT`]; the machine never erases or programs
-/// the metadata block through these (only [`Self::write_metadata`]
-/// touches it). `read` offsets are bytes from the region base
-/// (`APP_BASE` / data-flash base), never past the region size.
-pub trait DfuStorage {
-    /// Erase app-slot block `block`.
+/// Code flash is read through [`ImageRead`], at offsets from the code-flash
+/// base. `erase_block` and `program` address the app slot only, from
+/// `APP_BASE`: the machine never reaches the metadata block through them.
+pub trait DfuStorage: ImageRead {
+    /// Start an update: leave the update-in-progress marker programmed and
+    /// the record area blank (`image_meta::update_start_plan`; the C++
+    /// `flash_mark_update_pending`). Called before the first app-slot erase
+    /// of every download.
+    fn begin_update(&mut self) -> Result<(), StorageError>;
+
+    /// Erase app-slot block `block` (< [`APP_BLOCK_COUNT`]).
     fn erase_block(&mut self, block: u32) -> Result<(), StorageError>;
 
-    /// Program `data` at the start of freshly-erased block `block`.
-    /// `data` is non-empty, a multiple of the 8-byte write unit,
-    /// ≤ [`TRANSFER_SIZE`], and lives in RAM (the machine's window).
-    fn program_block(&mut self, block: u32, data: &[u8]) -> Result<(), StorageError>;
+    /// Program `data` at byte `offset` of the app slot, inside a block erased
+    /// since it was last programmed, and read it back. `offset` and
+    /// `data.len()` are multiples of the 8-byte write unit, `data` is
+    /// non-empty and lives in RAM (the machine's window), and `offset` is
+    /// never 0: the vector unit is programmed by [`Self::commit`] alone.
+    fn program(&mut self, offset: u32, data: &[u8]) -> Result<(), StorageError>;
 
-    /// Fill `buf` from `offset` within `alt`'s region, returning how
-    /// many bytes were read (short reads only at a region end).
-    fn read(&mut self, alt: DfuAlt, offset: u32, buf: &mut [u8]) -> Result<usize, StorageError>;
+    /// Fill `buf` from byte `offset` of the data flash
+    /// (`offset + buf.len()` ≤ [`DATA_FLASH_SIZE`]).
+    fn read_data_flash(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), StorageError>;
 
-    /// R38 commit point: write a fresh metadata record for an image of
-    /// `image_size` bytes with payload CRC `image_crc32`. The
-    /// implementation MUST erase the metadata block before programming —
-    /// stale metadata describing a previous image must never survive a
-    /// new download (a valid-looking record with a mismatched payload
-    /// CRC would park the board on the next boot, R10/R11).
-    fn write_metadata(&mut self, image_size: u32, image_crc32: u32) -> Result<(), StorageError>;
+    /// The commit: program `vector_unit` at `APP_BASE`, then the metadata
+    /// record of an image of `image_size` bytes with payload CRC
+    /// `image_crc32` — the record last (the C++ `dfu_commit_image` tail).
+    /// `vector_unit` lives in RAM.
+    fn commit(
+        &mut self,
+        vector_unit: &[u8; VECTOR_UNIT_LEN],
+        image_size: u32,
+        image_crc32: u32,
+    ) -> Result<(), StorageError>;
 }
 
 /// DFU 1.1 device states (wire values, §A.2). Run-time (`app*`) states
@@ -671,7 +698,7 @@ pub enum DfuState {
     DnloadSync = 3,
     /// Mid-download, ready for the next chunk (or DNLOAD(0) = complete).
     DnloadIdle = 5,
-    /// Download complete; the GETSTATUS poll runs manifestation (R38).
+    /// Download complete; the GETSTATUS poll runs the manifest.
     ManifestSync = 6,
     /// Mid-upload.
     UploadIdle = 9,
@@ -687,27 +714,37 @@ pub enum DfuStatus {
     Ok = 0x00,
     /// Write to an unsupported target (download on `@DataFlash`).
     ErrTarget = 0x01,
-    /// Block program failed.
+    /// A block, the vector unit or the record failed to program.
     ErrWrite = 0x03,
-    /// Block erase failed.
+    /// A block erase failed, or the update marker could not be put in place.
     ErrErase = 0x04,
+    /// Manifest: the image in flash does not have the CRC of the bytes
+    /// received.
+    ErrVerify = 0x07,
     /// Write beyond the app slot (oversize image, SPEC §6.3) or a
     /// misaligned mid-stream chunk.
     ErrAddress = 0x08,
+    /// Manifest: the image's size, initial SP or entry point is out of bounds.
+    ErrFirmware = 0x0A,
     /// Request invalid in the current state (incl. the zero-length
     /// download guard).
     ErrStalledPkt = 0x0F,
 }
 
-/// The DFU-mode state machine. Owns the 2 KB transfer window (tail
-/// padding to the 8-byte write unit + manifest CRC read-back reuse it),
-/// mirroring the C's `aucbuffer[PROGRAM_BLOCK_SIZE]`.
+/// The DFU-mode state machine. Owns the 2 KB transfer window (tail padding
+/// to the 8-byte write unit), mirroring the C's `aucbuffer[PROGRAM_BLOCK_SIZE]`.
 pub struct DfuMachine {
     state: DfuState,
     status: DfuStatus,
     alt: DfuAlt,
-    /// Bytes accepted this download — the manifest's `image_size` (R38).
+    /// Bytes accepted this download — the manifest's `image_size`.
     received_len: u32,
+    /// CRC-32 over the bytes accepted this download (the C++
+    /// `dfu_received_crc`) — the manifest's `image_crc32`.
+    received_crc: Crc32,
+    /// The image's first write unit, held back until the manifest's commit
+    /// (the C++ `dfu_vector_unit`).
+    vector_unit: [u8; VECTOR_UNIT_LEN],
     upload_offset: u32,
     window: [u8; TRANSFER_SIZE],
 }
@@ -720,6 +757,8 @@ impl DfuMachine {
             status: DfuStatus::Ok,
             alt: DfuAlt::CodeFlash,
             received_len: 0,
+            received_crc: Crc32::new(),
+            vector_unit: [0xFF; VECTOR_UNIT_LEN],
             upload_offset: 0,
             window: [0xFF; TRANSFER_SIZE],
         }
@@ -766,8 +805,7 @@ impl DfuMachine {
                     // phase at all) is an error, never a manifest.
                     return self.fail(DfuStatus::ErrStalledPkt);
                 }
-                self.received_len = 0;
-                self.write_chunk(storage, data)
+                self.write_chunk(storage, data, true)
             }
             DfuState::DnloadIdle => {
                 if data.is_empty() {
@@ -775,21 +813,31 @@ impl DfuMachine {
                     self.state = DfuState::ManifestSync;
                     true
                 } else {
-                    self.write_chunk(storage, data)
+                    self.write_chunk(storage, data, false)
                 }
             }
             _ => self.fail(DfuStatus::ErrStalledPkt),
         }
     }
 
-    /// One DNLOAD chunk: guards, tail padding, erase + program.
-    fn write_chunk<S: DfuStorage>(&mut self, storage: &mut S, data: &[u8]) -> bool {
+    /// One DNLOAD chunk: guards, tail padding, erase + program. `first`
+    /// starts a download (the C++ `tud_dfu_download_cb`'s block 0).
+    fn write_chunk<S: DfuStorage>(&mut self, storage: &mut S, data: &[u8], first: bool) -> bool {
         if self.alt != DfuAlt::CodeFlash {
             return self.fail(DfuStatus::ErrTarget);
         }
         if data.len() > TRANSFER_SIZE {
             // Host exceeded its own advertised wTransferSize.
             return self.fail(DfuStatus::ErrStalledPkt);
+        }
+        if first {
+            // The marker before any app byte changes: until it is in place
+            // the board still boots, or parks, as before.
+            if storage.begin_update().is_err() {
+                return self.fail(DfuStatus::ErrErase);
+            }
+            self.received_len = 0;
+            self.received_crc = Crc32::new();
         }
         // Lossless: ≤ TRANSFER_SIZE (2048), checked above.
         let len = data.len() as u32;
@@ -798,14 +846,14 @@ impl DfuMachine {
             // stream no longer maps onto erase blocks.
             return self.fail(DfuStatus::ErrAddress);
         }
-        let end = self.received_len.saturating_add(len);
+        let offset = self.received_len;
+        let end = offset.saturating_add(len);
         if end > APP_SLOT_SIZE {
             // SPEC §6.3 oversize guard (strict form, plan U2.2): the
             // image would outgrow the 119-block app slot. Rejecting the
             // chunk also fences the metadata block off from downloads.
             return self.fail(DfuStatus::ErrAddress);
         }
-        let block = self.received_len / FLASH_BLOCK_SIZE;
 
         // Pad the tail to the 8-byte write unit with 0xFF (the erased-
         // flash value, C parity). padded ≤ TRANSFER_SIZE because the
@@ -815,15 +863,22 @@ impl DfuMachine {
         self.window[..data.len()].copy_from_slice(data);
         self.window[data.len()..padded].fill(0xFF);
 
-        if storage.erase_block(block).is_err() {
+        if storage.erase_block(offset / FLASH_BLOCK_SIZE).is_err() {
             return self.fail(DfuStatus::ErrErase);
         }
-        if storage
-            .program_block(block, &self.window[..padded])
-            .is_err()
-        {
+        // The first block leaves its vector unit erased and keeps it for
+        // the commit (the C++ `dfu_program_block`): the SP word reads erased
+        // until then.
+        let held_back = if offset == 0 { VECTOR_UNIT_LEN } else { 0 };
+        let (head, body) = self.window[..padded].split_at(held_back);
+        if let Ok(unit) = head.try_into() {
+            self.vector_unit = unit;
+        }
+        // Lossless: 0 or 8.
+        if !body.is_empty() && storage.program(offset + held_back as u32, body).is_err() {
             return self.fail(DfuStatus::ErrWrite);
         }
+        self.received_crc.update(data);
         self.received_len = end;
         self.state = DfuState::DnloadSync;
         true
@@ -839,11 +894,15 @@ impl DfuMachine {
                 self.state = DfuState::DnloadIdle;
             }
             DfuState::ManifestSync => {
-                // Manifestation runs here, synchronously (blocking
+                // The manifest runs here, synchronously (blocking
                 // exception: one CRC read-back pass over the image).
-                self.manifest(storage);
-                // bitManifestationTolerant: straight back to idle.
-                self.state = DfuState::DfuIdle;
+                match self.manifest(storage) {
+                    // bitManifestationTolerant: straight back to idle.
+                    DfuStatus::Ok => self.state = DfuState::DfuIdle,
+                    status => {
+                        self.fail(status);
+                    }
+                }
             }
             _ => {}
         }
@@ -905,13 +964,16 @@ impl DfuMachine {
         let got = if want == 0 {
             0
         } else {
-            match storage.read(self.alt, self.upload_offset, &mut buf[..want]) {
-                Ok(got) => got.min(want),
-                Err(StorageError) => {
-                    self.fail(DfuStatus::ErrStalledPkt);
-                    return None;
-                }
+            let chunk = &mut buf[..want];
+            let read = match self.alt {
+                DfuAlt::CodeFlash => storage.read(APP_BASE + self.upload_offset, chunk).is_ok(),
+                DfuAlt::DataFlash => storage.read_data_flash(self.upload_offset, chunk).is_ok(),
+            };
+            if !read {
+                self.fail(DfuStatus::ErrStalledPkt);
+                return None;
             }
+            want
         };
         // Lossless: got ≤ want ≤ remaining (a u32).
         self.upload_offset = self.upload_offset.saturating_add(got as u32);
@@ -921,38 +983,25 @@ impl DfuMachine {
         Some(got)
     }
 
-    /// Manifestation (R38 / SPEC §6.3): recompute the image CRC-32 from
-    /// flash and commit a fresh metadata record — or skip, leaving the
-    /// image on the stock SP-check fallback. Every early return is a
-    /// documented skip; manifestation itself never errors the session.
-    fn manifest<S: DfuStorage>(&mut self, storage: &mut S) {
-        let image_len = self.received_len;
-        // SPEC §6.3 guards, defence in depth: both are unreachable by
-        // construction — DNLOAD(0) from dfuIDLE already errored the
-        // zero-length case, and write_chunk's oversize guard bounds
-        // received_len ≤ APP_SLOT_SIZE. Kept so manifest() is safe even
-        // if the request plumbing above it ever changes.
-        if image_len == 0 || image_len > APP_SLOT_SIZE {
-            return;
+    /// The manifest (the C++ `dfu_commit_image`): the commit check on what
+    /// flash holds, then the commit. Returns the DFU status to report;
+    /// anything but `Ok` committed nothing, or — `errWRITE` — left the
+    /// commit unfinished, which parks the board just the same.
+    fn manifest<S: DfuStorage>(&mut self, storage: &mut S) -> DfuStatus {
+        let image_crc = self.received_crc.clone().finalize();
+        match check_staged(storage, &self.vector_unit, self.received_len, image_crc) {
+            Ok(()) => {}
+            Err(ImageError::PayloadCrc) => return DfuStatus::ErrVerify,
+            Err(_) => return DfuStatus::ErrFirmware,
         }
-        let mut crc = Crc32::new();
-        let mut offset = 0u32;
-        while offset < image_len {
-            let take = (image_len - offset).min(FLASH_BLOCK_SIZE);
-            // Lossless: take ≤ FLASH_BLOCK_SIZE (2048).
-            let chunk = &mut self.window[..take as usize];
-            let Ok(got) = storage.read(DfuAlt::CodeFlash, offset, chunk) else {
-                return; // R38: any flash error ⇒ skip the write-back.
-            };
-            if got != chunk.len() {
-                return; // Short read inside the image: skip.
-            }
-            crc.update(chunk);
-            offset += take;
+        // Power loss from here: marker set, no record — the board parks.
+        if storage
+            .commit(&self.vector_unit, self.received_len, image_crc)
+            .is_err()
+        {
+            return DfuStatus::ErrWrite;
         }
-        // R38 commit: only here, with the recomputed CRC. A write
-        // failure is a documented skip (SP fallback), not a DFU error.
-        let _ = storage.write_metadata(image_len, crc.finalize());
+        DfuStatus::Ok
     }
 
     /// Enter `dfuERROR` with `status` (keeping the *first* failure's
@@ -976,44 +1025,107 @@ impl Default for DfuMachine {
 mod tests {
     use super::*;
     use crate::crc32::crc32;
-    use crate::memory_map::{APP_BLOCK_COUNT, APP_SLOT_SIZE};
+    use crate::image_meta::{
+        app_bootable, MetadataRecord, ReadError, IMAGE_META_MAGIC, METADATA_LEN, PENDING_MARKER,
+        PENDING_MARKER_ADDR,
+    };
+    use crate::memory_map::{METADATA_ADDR, SRAM_END};
     use std::vec::Vec;
 
     const BLOCK: usize = TRANSFER_SIZE;
+    const APP: usize = APP_BASE as usize;
+    const META: usize = METADATA_ADDR as usize;
 
     /// GETSTATUS byte offsets.
     const STATUS: usize = 0;
     const STATE: usize = 4;
 
+    /// The whole code flash plus the data flash, with the driver's rules as
+    /// assertions: erase before program, the write unit, and the areas the
+    /// machine must never touch.
     struct FakeStorage {
-        image: Vec<u8>,
+        /// Code flash, addressed as [`ImageRead`] does. Starts zeroed, so an
+        /// erased block (`0xFF`) is told from an untouched one.
+        flash: Vec<u8>,
         data_flash: Vec<u8>,
-        erased: Vec<bool>,
-        metadata: Option<(u32, u32)>,
+        fail_begin: bool,
         fail_erase: bool,
         fail_program: bool,
         fail_read: bool,
-        fail_metadata: bool,
+        fail_commit: bool,
         erase_log: Vec<u32>,
     }
 
     impl FakeStorage {
         fn new() -> Self {
             Self {
-                image: vec![0u8; WRITABLE_SIZE as usize],
+                flash: vec![0u8; CODE_FLASH_SIZE as usize],
                 data_flash: (0..DATA_FLASH_SIZE).map(|i| (i % 251) as u8).collect(),
-                erased: vec![false; WRITABLE_BLOCKS as usize],
-                metadata: None,
+                fail_begin: false,
                 fail_erase: false,
                 fail_program: false,
                 fail_read: false,
-                fail_metadata: false,
+                fail_commit: false,
                 erase_log: Vec::new(),
             }
+        }
+
+        fn marker_present(&self) -> bool {
+            let at = PENDING_MARKER_ADDR as usize;
+            self.flash[at..at + PENDING_MARKER.len()] == PENDING_MARKER
+        }
+
+        /// `(image_size, image_crc32)` of the committed record, if any.
+        fn record(&self) -> Option<(u32, u32)> {
+            let bytes: [u8; METADATA_LEN] = self.flash[META..META + METADATA_LEN]
+                .try_into()
+                .expect("record length");
+            let record = MetadataRecord::parse(&bytes);
+            (record.magic == IMAGE_META_MAGIC).then_some((record.image_size, record.image_crc32))
+        }
+
+        /// The first `len` bytes of the app slot.
+        fn app(&self, len: usize) -> &[u8] {
+            &self.flash[APP..APP + len]
+        }
+
+        /// The boot decision's verdict on this flash.
+        fn bootable(&self) -> bool {
+            app_bootable(self).expect("readable")
+        }
+
+        fn write(&mut self, at: usize, data: &[u8]) {
+            assert!(
+                self.flash[at..at + data.len()].iter().all(|&b| b == 0xFF),
+                "program into flash that is not erased"
+            );
+            self.flash[at..at + data.len()].copy_from_slice(data);
+        }
+    }
+
+    impl ImageRead for FakeStorage {
+        fn read(&self, offset: u32, buf: &mut [u8]) -> Result<(), ReadError> {
+            let offset = offset as usize;
+            if self.fail_read || offset + buf.len() > self.flash.len() {
+                return Err(ReadError::OutOfBounds);
+            }
+            buf.copy_from_slice(&self.flash[offset..offset + buf.len()]);
+            Ok(())
         }
     }
 
     impl DfuStorage for FakeStorage {
+        fn begin_update(&mut self) -> Result<(), StorageError> {
+            if self.fail_begin {
+                return Err(StorageError);
+            }
+            if !self.marker_present() || self.record().is_some() {
+                self.flash[META..].fill(0xFF);
+                self.write(PENDING_MARKER_ADDR as usize, &PENDING_MARKER);
+            }
+            Ok(())
+        }
+
         fn erase_block(&mut self, block: u32) -> Result<(), StorageError> {
             if self.fail_erase {
                 return Err(StorageError);
@@ -1022,62 +1134,71 @@ mod tests {
                 block < APP_BLOCK_COUNT,
                 "machine must never erase the metadata block"
             );
+            assert!(self.marker_present(), "app-slot erase before the marker");
             self.erase_log.push(block);
-            self.erased[block as usize] = true;
-            let start = block as usize * BLOCK;
-            self.image[start..start + BLOCK].fill(0xFF);
+            let start = APP + block as usize * BLOCK;
+            self.flash[start..start + BLOCK].fill(0xFF);
             Ok(())
         }
 
-        fn program_block(&mut self, block: u32, data: &[u8]) -> Result<(), StorageError> {
+        fn program(&mut self, offset: u32, data: &[u8]) -> Result<(), StorageError> {
             if self.fail_program {
                 return Err(StorageError);
             }
+            let offset = offset as usize;
             assert!(
-                block < APP_BLOCK_COUNT,
+                offset >= VECTOR_UNIT_LEN,
+                "the vector unit is programmed by the commit alone"
+            );
+            assert!(
+                offset + data.len() <= APP_SLOT_SIZE as usize,
                 "machine must never program the metadata block"
             );
-            assert!(self.erased[block as usize], "program before erase");
-            assert!(!data.is_empty() && data.len() <= BLOCK);
+            assert!(!data.is_empty());
+            assert_eq!(offset % 8, 0, "machine must program at a write unit");
             assert_eq!(data.len() % 8, 0, "machine must pad to the write unit");
-            let start = block as usize * BLOCK;
-            self.image[start..start + data.len()].copy_from_slice(data);
+            self.write(APP + offset, data);
             Ok(())
         }
 
-        fn read(
-            &mut self,
-            alt: DfuAlt,
-            offset: u32,
-            buf: &mut [u8],
-        ) -> Result<usize, StorageError> {
-            if self.fail_read {
-                return Err(StorageError);
-            }
-            let region: &[u8] = match alt {
-                DfuAlt::CodeFlash => &self.image,
-                DfuAlt::DataFlash => &self.data_flash,
-            };
+        fn read_data_flash(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), StorageError> {
             let offset = offset as usize;
             assert!(
-                offset + buf.len() <= region.len(),
-                "machine read past the region"
+                offset + buf.len() <= self.data_flash.len(),
+                "machine read past the data flash"
             );
-            buf.copy_from_slice(&region[offset..offset + buf.len()]);
-            Ok(buf.len())
+            buf.copy_from_slice(&self.data_flash[offset..offset + buf.len()]);
+            Ok(())
         }
 
-        fn write_metadata(
+        fn commit(
             &mut self,
+            vector_unit: &[u8; VECTOR_UNIT_LEN],
             image_size: u32,
             image_crc32: u32,
         ) -> Result<(), StorageError> {
-            if self.fail_metadata {
+            if self.fail_commit {
                 return Err(StorageError);
             }
-            self.metadata = Some((image_size, image_crc32));
+            assert!(self.marker_present(), "commit without the marker");
+            self.write(APP, vector_unit);
+            let record = MetadataRecord::for_image(image_size, image_crc32).to_bytes();
+            self.write(META, &record);
             Ok(())
         }
+    }
+
+    /// An image of `len` bytes that passes the commit check: initial SP at
+    /// the top of SRAM, entry right behind the vector unit.
+    fn image_with_vectors(len: usize, sp: u32, entry: u32) -> Vec<u8> {
+        let mut image: Vec<u8> = (0..len).map(|i| (i % 253) as u8).collect();
+        image[..4].copy_from_slice(&sp.to_le_bytes());
+        image[4..8].copy_from_slice(&entry.to_le_bytes());
+        image
+    }
+
+    fn valid_image(len: usize) -> Vec<u8> {
+        image_with_vectors(len, SRAM_END, (APP_BASE + 8) | 1)
     }
 
     /// Drive one full chunked download (no manifest) asserting the
@@ -1099,21 +1220,36 @@ mod tests {
         m.get_status(st)
     }
 
+    /// A manifest that must fail with `status`, committing nothing.
+    fn assert_manifest_fails(m: &mut DfuMachine, st: &mut FakeStorage, status: DfuStatus) {
+        let s = manifest(m, st);
+        assert_eq!(s[STATUS], status as u8);
+        assert_eq!(s[STATE], DfuState::Error as u8);
+        assert_eq!(st.record(), None);
+        assert_eq!(st.app(VECTOR_UNIT_LEN), [0xFF; VECTOR_UNIT_LEN]);
+        assert!(st.marker_present());
+        assert!(!st.bootable());
+    }
+
     #[test]
     fn happy_download_pads_tail_and_commits_metadata_with_crc() {
         let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-        let image: Vec<u8> = (0..2 * BLOCK + 100).map(|i| (i % 253) as u8).collect();
+        let image = valid_image(2 * BLOCK + 100);
         download(&mut m, &mut st, &image);
+        // Until the manifest the vector unit stays erased: nothing boots.
+        assert_eq!(st.app(VECTOR_UNIT_LEN), [0xFF; VECTOR_UNIT_LEN]);
+        assert!(!st.bootable());
         let s = manifest(&mut m, &mut st);
         assert_eq!(s[STATUS], DfuStatus::Ok as u8);
         assert_eq!(s[STATE], DfuState::DfuIdle as u8);
-        // R38: metadata = (received length, CRC-32 of exactly those bytes).
-        assert_eq!(st.metadata, Some((image.len() as u32, crc32(&image))));
+        // The record = (received length, CRC-32 of exactly those bytes).
+        assert_eq!(st.record(), Some((image.len() as u32, crc32(&image))));
+        assert!(st.bootable());
         // Blocks erased in stream order; image bytes landed; tail padded
         // with 0xFF to the 8-byte write unit (100 → 104).
         assert_eq!(st.erase_log, vec![0, 1, 2]);
-        assert_eq!(&st.image[..image.len()], &image[..]);
-        assert_eq!(&st.image[2 * BLOCK + 100..2 * BLOCK + 104], &[0xFF; 4]);
+        assert_eq!(st.app(image.len()), &image[..]);
+        assert_eq!(st.app(2 * BLOCK + 104)[2 * BLOCK + 100..], [0xFF; 4]);
     }
 
     #[test]
@@ -1124,7 +1260,8 @@ mod tests {
         let s = m.get_status(&mut st);
         assert_eq!(s[STATUS], DfuStatus::ErrStalledPkt as u8);
         assert_eq!(s[STATE], DfuState::Error as u8);
-        assert_eq!(st.metadata, None);
+        assert_eq!(st.record(), None);
+        assert!(!st.marker_present(), "no flash access at all");
     }
 
     #[test]
@@ -1138,24 +1275,31 @@ mod tests {
         assert!(!m.dnload(&mut st, &[0u8; 8]));
         assert_eq!(m.status(), DfuStatus::ErrAddress);
         assert_eq!(m.state(), DfuState::Error);
-        // The metadata block was never erased or programmed (the FakeStorage
-        // asserts back this up for every test); only app blocks were touched.
+        // The metadata block was never erased or programmed through the app
+        // slot calls (the FakeStorage asserts back this up for every test).
         assert_eq!(st.erase_log.len() as u32, APP_BLOCK_COUNT);
         assert!(st.erase_log.iter().all(|&b| b < APP_BLOCK_COUNT));
-        assert_eq!(st.metadata, None);
+        assert_eq!(st.record(), None);
     }
 
     #[test]
     fn manifest_commits_an_image_of_exactly_app_slot_size() {
         let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-        let image = vec![0xC3; APP_SLOT_SIZE as usize];
+        let image = valid_image(APP_SLOT_SIZE as usize);
         download(&mut m, &mut st, &image);
         manifest(&mut m, &mut st);
-        assert_eq!(st.metadata, Some((APP_SLOT_SIZE, crc32(&image))));
+        assert_eq!(st.record(), Some((APP_SLOT_SIZE, crc32(&image))));
+        assert!(st.bootable());
     }
 
     #[test]
     fn storage_failures_map_to_dfu_status_codes() {
+        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+        st.fail_begin = true;
+        assert!(!m.dnload(&mut st, &[0u8; BLOCK]));
+        assert_eq!(m.status(), DfuStatus::ErrErase);
+        assert!(st.erase_log.is_empty(), "no app erase without the marker");
+
         let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
         st.fail_erase = true;
         assert!(!m.dnload(&mut st, &[0u8; BLOCK]));
@@ -1167,19 +1311,14 @@ mod tests {
         assert_eq!(m.status(), DfuStatus::ErrWrite);
     }
 
+    /// A commit that fails to program reports `errWRITE` (the C++
+    /// `dfu_commit_image`), and the board stays parked.
     #[test]
-    fn manifest_flash_failures_skip_the_write_back_without_erroring() {
-        for fail_read in [true, false] {
-            let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-            download(&mut m, &mut st, &[0x11; BLOCK]);
-            st.fail_read = fail_read;
-            st.fail_metadata = !fail_read;
-            let s = manifest(&mut m, &mut st);
-            // R38: degraded to the SP fallback, never a DFU error.
-            assert_eq!(s[STATUS], DfuStatus::Ok as u8);
-            assert_eq!(s[STATE], DfuState::DfuIdle as u8);
-            assert_eq!(st.metadata, None);
-        }
+    fn manifest_commit_failure_is_a_write_error() {
+        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+        download(&mut m, &mut st, &valid_image(BLOCK));
+        st.fail_commit = true;
+        assert_manifest_fails(&mut m, &mut st, DfuStatus::ErrWrite);
     }
 
     #[test]
@@ -1200,16 +1339,94 @@ mod tests {
         download(&mut m, &mut st, &[0x33; 2 * BLOCK]);
         assert!(m.abort());
         assert_eq!(m.state(), DfuState::DfuIdle);
-        download(&mut m, &mut st, &[0x44; BLOCK]);
+        let image = valid_image(BLOCK);
+        download(&mut m, &mut st, &image);
         assert_eq!(st.erase_log, vec![0, 1, 0]); // restarted at block 0
         manifest(&mut m, &mut st);
-        assert_eq!(st.metadata, Some((BLOCK as u32, crc32(&[0x44; BLOCK]))));
+        assert_eq!(st.record(), Some((BLOCK as u32, crc32(&image))));
+    }
+
+    /// Finding 1: a download cut off after its first block leaves the marker,
+    /// an erased vector unit and no record — the board parks.
+    #[test]
+    fn abort_after_block_zero_leaves_nothing_bootable() {
+        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+        let image = valid_image(3 * BLOCK);
+        download(&mut m, &mut st, &image[..BLOCK]);
+        assert!(m.abort());
+        assert!(st.marker_present());
+        assert_eq!(st.record(), None);
+        assert_eq!(st.app(VECTOR_UNIT_LEN), [0xFF; VECTOR_UNIT_LEN]);
+        assert_eq!(
+            st.app(BLOCK)[VECTOR_UNIT_LEN..],
+            image[VECTOR_UNIT_LEN..BLOCK]
+        );
+        assert!(!st.bootable());
+    }
+
+    /// The marker of an interrupted update is kept, so a retry never passes
+    /// through a state the SP-word fallback would boot.
+    #[test]
+    fn retried_download_keeps_the_marker() {
+        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+        download(&mut m, &mut st, &valid_image(BLOCK));
+        assert!(m.abort());
+        let image = valid_image(BLOCK + 16);
+        download(&mut m, &mut st, &image);
+        assert!(st.marker_present());
+        manifest(&mut m, &mut st);
+        assert_eq!(st.record(), Some((image.len() as u32, crc32(&image))));
+        assert!(st.bootable());
+    }
+
+    #[test]
+    fn manifest_rejects_bad_initial_sp() {
+        for sp in [0x2000_0000, SRAM_END + 8, SRAM_END - 4, 0xFFFF_FFFF] {
+            let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+            let image = image_with_vectors(BLOCK, sp, (APP_BASE + 8) | 1);
+            download(&mut m, &mut st, &image);
+            assert_manifest_fails(&mut m, &mut st, DfuStatus::ErrFirmware);
+        }
+    }
+
+    #[test]
+    fn manifest_rejects_bad_entry_point() {
+        let len = BLOCK as u32;
+        for entry in [
+            APP_BASE + 8,         // no Thumb bit
+            (APP_BASE + 4) | 1,   // inside the vector words
+            (APP_BASE + len) | 1, // past the image
+            0x0000_0101,          // in the bootloader
+        ] {
+            let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+            let image = image_with_vectors(BLOCK, SRAM_END, entry);
+            download(&mut m, &mut st, &image);
+            assert_manifest_fails(&mut m, &mut st, DfuStatus::ErrFirmware);
+        }
+    }
+
+    /// An image shorter than its own vector unit fails the size check.
+    #[test]
+    fn manifest_rejects_image_below_minimum_size() {
+        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+        download(&mut m, &mut st, &valid_image(8)[..4]);
+        assert_manifest_fails(&mut m, &mut st, DfuStatus::ErrFirmware);
+    }
+
+    /// Flash that does not hold the bytes received fails the commit check
+    /// with `errVERIFY`.
+    #[test]
+    fn manifest_rejects_crc_mismatch() {
+        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+        download(&mut m, &mut st, &valid_image(2 * BLOCK));
+        st.flash[APP + BLOCK + 5] ^= 0x10;
+        assert_manifest_fails(&mut m, &mut st, DfuStatus::ErrVerify);
     }
 
     #[test]
     fn upload_streams_code_flash_and_short_frames_at_the_window_end() {
         let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
-        for (i, byte) in st.image.iter_mut().enumerate() {
+        for (i, byte) in st.flash.iter_mut().enumerate() {
             *byte = (i % 249) as u8;
         }
         let mut collected = Vec::new();
@@ -1221,7 +1438,7 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(collected, st.image); // exactly the writable window
+        assert_eq!(collected, st.app(WRITABLE_SIZE as usize)); // exactly the window
         assert_eq!(m.state(), DfuState::DfuIdle);
     }
 
@@ -1242,11 +1459,20 @@ mod tests {
     }
 
     #[test]
+    fn upload_read_failure_stalls_into_error() {
+        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+        st.fail_read = true;
+        assert!(m.upload(&mut st, &mut [0u8; 64]).is_none());
+        assert_eq!(m.status(), DfuStatus::ErrStalledPkt);
+    }
+
+    #[test]
     fn download_on_the_dataflash_alt_is_rejected() {
         let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
         m.set_alt(1);
         assert!(!m.dnload(&mut st, &[0u8; BLOCK]));
         assert_eq!(m.status(), DfuStatus::ErrTarget);
+        assert!(!st.marker_present(), "no flash access at all");
     }
 
     #[test]

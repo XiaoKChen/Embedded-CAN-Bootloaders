@@ -13,7 +13,10 @@
 //!              the USBFS register layer (`drivers/usbfs.rs`); flash sequencing
 //!              (`drivers/flash_lp.rs`); the CAN session (`tasks/can_update.rs`); spawning
 //!              (`main.rs`).
-//! Invariants:  the DFU config block is never re-read here (R37 — `main` loads it once).
+//! Invariants:  the DFU config block is never re-read here (R37 — `main` loads it once). A
+//!              download goes through the flash sequences the CAN path uses
+//!              (`can_update::mark_update_pending`, `can_update::commit_image`), so a reset at
+//!              any instant leaves the old image intact or the board parked.
 //! Concurrency: flash is the shared `FlashMutex`; flash work runs inline in the control request.
 //!              No device-side timeouts by design: the device is a server parked on host
 //!              commands, and the host owns every retry/timeout budget. The only exits are the
@@ -29,22 +32,26 @@
 //!
 //! Flash work runs inline in the control request, exactly like the C++ TinyUSB callbacks:
 //!
+//! - the first DNLOAD chunk puts the update-in-progress marker in place first
+//!   (`can_update::mark_update_pending`: about 0.3 s at most, once per download);
 //! - each full DNLOAD chunk = one block erase + one block program (the same
 //!   bounded, IRQ-masked FACI sessions `can_update` uses; R39 granularity);
-//! - the manifest CRC pass reads back the whole image once (≤ ~0.27 s for a
-//!   full slot at 48 MHz, once per completed download).
+//! - the manifest's commit check reads back the whole image once (≤ ~0.27 s for a
+//!   full slot at 48 MHz, once per completed download), then programs the vector
+//!   unit and the record.
 
 use boot_logic::dfu::{
-    self, Accepted, DfuAlt, DfuDevice, DfuStorage, StorageError, TRANSFER_SIZE, USB_PID, USB_VID,
+    self, Accepted, DfuDevice, DfuStorage, StorageError, TRANSFER_SIZE, USB_PID, USB_VID,
 };
 use boot_logic::dfu_config::DfuConfig;
-use boot_logic::image_meta::{ImageRead, MetadataRecord};
-use boot_logic::memory_map::{APP_BASE, FLASH_BLOCK_SIZE, METADATA_ADDR};
+use boot_logic::image_meta::{ImageRead, ReadError, VECTOR_UNIT_LEN};
+use boot_logic::memory_map::{APP_BASE, FLASH_BLOCK_SIZE};
 use embassy_time::{Duration, Timer};
 
-use crate::drivers::flash_lp::DATA_FLASH_BASE;
+use crate::drivers::flash_lp::{FlashError, FlashLp, DATA_FLASH_BASE};
 use crate::drivers::usbfs::{Event, Usbfs, EP0_MAX_PACKET_SIZE};
 use crate::flash_read::CodeFlashReader;
+use crate::tasks::can_update::{commit_image, mark_update_pending};
 use crate::tasks::led;
 
 const _: () = assert!(
@@ -141,11 +148,11 @@ async fn serve_setup(
 /// flash — the seam `boot_logic::dfu`'s machine drives.
 ///
 /// Guard-span discipline (docs/plan.md §4): every method acquires with
-/// `try_lock`, does at most **one** block op (R39), and releases — never held
-/// across an await (these are synchronous `fn`s called from the request
-/// handlers). On one cooperative executor `try_lock` is total; a failure
-/// would mean a guard was held across an await, so it is logged and fails
-/// closed (the machine maps it to a DFU status code).
+/// `try_lock`, runs one flash sequence, and releases — never held across an
+/// await (these are synchronous `fn`s called from the request handlers). On
+/// one cooperative executor `try_lock` is total; a failure would mean a guard
+/// was held across an await, so it fails closed (the machine maps it to a DFU
+/// status code).
 pub struct FlashDfuStorage {
     flash: &'static crate::FlashMutex,
 }
@@ -155,82 +162,63 @@ impl FlashDfuStorage {
     pub fn new(flash: &'static crate::FlashMutex) -> Self {
         Self { flash }
     }
+
+    /// Run one flash sequence under the mutex, logging what failed.
+    fn with_flash(
+        &mut self,
+        sequence: impl FnOnce(&mut FlashLp) -> Result<(), FlashError>,
+    ) -> Result<(), StorageError> {
+        let Ok(mut flash) = self.flash.try_lock() else {
+            error!("usb_dfu: flash busy (unreachable on one executor)");
+            return Err(StorageError);
+        };
+        sequence(&mut flash).map_err(|err| {
+            error!("usb_dfu: flash operation failed ({})", err);
+            StorageError
+        })
+    }
+}
+
+impl ImageRead for FlashDfuStorage {
+    /// Code flash is memory-mapped and always readable — no mutex, no P/E.
+    fn read(&self, offset: u32, buf: &mut [u8]) -> Result<(), ReadError> {
+        CodeFlashReader.read(offset, buf)
+    }
 }
 
 impl DfuStorage for FlashDfuStorage {
+    fn begin_update(&mut self) -> Result<(), StorageError> {
+        // Blocking: see `mark_update_pending` (about 0.3 s at most).
+        self.with_flash(mark_update_pending)
+    }
+
     fn erase_block(&mut self, block: u32) -> Result<(), StorageError> {
-        // `block` < APP_BLOCK_COUNT (the machine guarantees it); offset from
-        // APP_BASE. R39: exactly one 2 KB block erase per call.
-        let addr = APP_BASE + block * FLASH_BLOCK_SIZE;
-        let Ok(mut flash) = self.flash.try_lock() else {
-            error!("usb_dfu: flash busy on erase (unreachable on one executor)");
-            return Err(StorageError);
-        };
-        flash.erase_block(addr).map_err(|err| {
-            error!("usb_dfu: erase {=u32:#x} failed ({})", addr, err);
-            StorageError
-        })
+        // `block` < APP_BLOCK_COUNT (the machine guarantees it). R39: exactly
+        // one 2 KB block erase per call.
+        self.with_flash(|flash| flash.erase_block(APP_BASE + block * FLASH_BLOCK_SIZE))
     }
 
-    fn program_block(&mut self, block: u32, data: &[u8]) -> Result<(), StorageError> {
-        // R39: one block program per call. `data` is in RAM (the machine's
-        // window) and a multiple of the 8-byte write unit, satisfying the
-        // flash driver's source-in-RAM + write-unit requirements.
-        let addr = APP_BASE + block * FLASH_BLOCK_SIZE;
-        let Ok(mut flash) = self.flash.try_lock() else {
-            error!("usb_dfu: flash busy on program (unreachable on one executor)");
-            return Err(StorageError);
-        };
-        flash.program_verified(addr, data).map_err(|err| {
-            error!("usb_dfu: program block {=u32} failed ({})", block, err);
-            StorageError
-        })
+    fn program(&mut self, offset: u32, data: &[u8]) -> Result<(), StorageError> {
+        // R39: at most one block per call. `data` is in RAM (the machine's
+        // window) and a multiple of the 8-byte write unit, as is `offset`:
+        // the flash driver's source-in-RAM and write-unit requirements.
+        self.with_flash(|flash| flash.program_verified(APP_BASE + offset, data))
     }
 
-    fn read(&mut self, alt: DfuAlt, offset: u32, buf: &mut [u8]) -> Result<usize, StorageError> {
-        let n = buf.len();
-        match alt {
-            // Code flash is memory-mapped and always readable — no mutex, no
-            // P/E. `offset` is bytes from APP_BASE (the @CodeFlash region).
-            DfuAlt::CodeFlash => CodeFlashReader
-                .read(APP_BASE + offset, buf)
-                .map(|()| n)
-                .map_err(|_| StorageError),
-            // Data flash needs the driver (the R34 gate). If unproven, the
-            // read is refused → the upload short-frames out (fail-safe).
-            DfuAlt::DataFlash => {
-                let Ok(flash) = self.flash.try_lock() else {
-                    error!("usb_dfu: flash busy on data-flash read (unreachable)");
-                    return Err(StorageError);
-                };
-                flash
-                    .read_data_flash(DATA_FLASH_BASE + offset, buf)
-                    .map(|()| n)
-                    .map_err(|_| StorageError)
-            }
-        }
+    fn read_data_flash(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), StorageError> {
+        // Data flash needs the driver (the R34 gate). If unproven, the read
+        // is refused and the upload stalls (fail-safe).
+        self.with_flash(|flash| flash.read_data_flash(DATA_FLASH_BASE + offset, buf))
     }
 
-    fn write_metadata(&mut self, image_size: u32, image_crc32: u32) -> Result<(), StorageError> {
-        // R38 commit: erase the metadata block THEN program the fresh record,
-        // so stale metadata describing a previous image never survives a new
-        // download (the trait contract). Two block ops back-to-back, both
-        // synchronous, both released before returning.
-        let record = MetadataRecord::for_image(image_size, image_crc32).to_bytes();
-        let Ok(mut flash) = self.flash.try_lock() else {
-            error!("usb_dfu: flash busy on metadata write (unreachable)");
-            return Err(StorageError);
-        };
-        flash.erase_block(METADATA_ADDR).map_err(|err| {
-            error!("usb_dfu: metadata erase failed ({})", err);
-            StorageError
-        })?;
-        flash
-            .program_verified(METADATA_ADDR, &record)
-            .map_err(|err| {
-                error!("usb_dfu: metadata write failed ({})", err);
-                StorageError
-            })
+    fn commit(
+        &mut self,
+        vector_unit: &[u8; VECTOR_UNIT_LEN],
+        image_size: u32,
+        image_crc32: u32,
+    ) -> Result<(), StorageError> {
+        // `vector_unit` is the machine's copy, in this task's future: SRAM.
+        self.with_flash(|flash| commit_image(flash, vector_unit, image_size, image_crc32))
     }
 }
 

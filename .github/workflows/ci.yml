@@ -13,8 +13,9 @@
 #              scripts/build-out.ps1).
 # Invariants:  `release` needs every other job, so a tag publishes nothing when the format
 #              check, clippy, the host tests, the size gate, the option-byte check or a Renode
-#              suite fails. Only the lean (default-features) bootloader is gated: the
-#              `--features defmt` flavor is a debug build that does not fit 16 KB.
+#              suite fails. Only the lean (default-features) bootloader is size-gated and
+#              byte-checked: the `--features defmt` flavor is a debug build that does not fit
+#              16 KB. Clippy lints both flavors, and Renode loads both.
 # Errors:      every cargo job needs the `DEPLOY_KEY_RA4M1_EMBASSY` secret to fetch the private
 #              `ra4m1-embassy` dependency. GitHub passes no secrets to a pull request from a
 #              fork, so such a run fails in the key-wiring step; pull requests from branches of
@@ -137,6 +138,11 @@ jobs:
       # test harness, and libtest does not exist for thumbv7em-none-eabihf.
       - name: Clippy (firmware members, target triple)
         run: cargo clippy --workspace --exclude boot-logic --target thumbv7em-none-eabihf -- -D warnings
+      # The step above lints the bootloader with default features only, so code
+      # behind `cfg(feature = "defmt")` would otherwise be built for Renode
+      # without ever being linted.
+      - name: Clippy (bootloader, defmt debug flavor)
+        run: cargo clippy -p bootloader --features defmt --target thumbv7em-none-eabihf -- -D warnings
       - name: Clippy (boot-logic, host)
         run: |
           host="$(rustc -vV | sed -n 's/host: //p')"

@@ -1,5 +1,5 @@
 //! Pure bootloader logic: memory map, CRC-32, image-metadata validation, the CAN update
-//! protocol engine and DFU config-block parsing.
+//! protocol engine, DFU config-block parsing and the USB DFU device logic.
 //!
 //! Zero PAC/HAL/executor dependencies (docs/plan.md §3, rules/rust.md): `no_std` in firmware
 //! builds and `std`-available under `cargo test`, so every module host-tests without hardware.
@@ -15,6 +15,7 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod crc32;
+pub mod dfu;
 pub mod dfu_config;
 pub mod image_meta;
 pub mod memory_map;

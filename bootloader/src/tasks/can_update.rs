@@ -24,8 +24,11 @@
 //!              dead-loops (R35).
 //! Concurrency: flash is the shared [`crate::FlashMutex`] (U2.3): every erase/program acquires
 //!              with `try_lock`, does one synchronous block op, and releases — the guard is
-//!              never held across an await, so `usb_dfu` and `led` stay live between blocks
-//!              (R39) and `try_lock` always succeeds on this one executor. Across those
+//!              never held across an await, so `try_lock` always succeeds on this one
+//!              executor. During ERASE the task yields to the executor once after every step
+//!              (`yield_now`), so `usb_dfu` and `led` are polled between block erases (R39);
+//!              each block erase itself, a window program and the commit block the executor
+//!              for their duration. Across those
 //!              awaits the session keeps flash through `crate::FLASH_OWNER`, which this task
 //!              holds exactly while `Engine::owns_flash()`; while USB DFU holds it the engine
 //!              refuses SIZE/ERASE/DATA/VERIFY. RX is ticker-paced
@@ -37,10 +40,11 @@
 //! Depends on:  `boot_logic`, `drivers::can0`, `FlashMutex`, `flash_read`.
 //! See also:    `main.rs`; `tasks/usb_dfu.rs`; docs/plan.md §4; SPEC §2.3.
 //!
-//! RX drains the whole 4-deep hardware FIFO each tick — loss-proof at 250 kbit/s. ERASE chunks
-//! one block per task-loop iteration so the LED task stays live between blocks (R21/R39); frames
-//! arriving mid-ERASE wait in the FIFO exactly as they did in the C bootloader (the host
-//! stop-and-waits on the ERASE ACK).
+//! RX drains the 4-deep hardware FIFO each tick — loss-proof at 250 kbit/s — up to and
+//! including a frame that starts an ERASE. ERASE then runs one step per task-loop iteration with
+//! a yield after each (R21/R39), and no frame is taken until it has finished: frames arriving
+//! mid-ERASE wait in the FIFO exactly as they did in the C bootloader, whose `handle_erase`
+//! finishes the erase inside the handler (the host stop-and-waits on the ERASE ACK).
 
 use boot_logic::crc32::Crc32;
 use boot_logic::dfu_config::{self, DfuConfig};
@@ -240,10 +244,9 @@ pub async fn run(mode: EntryMode, flash: &'static FlashMutex, config: &'static D
     'serve: loop {
         ticker.next().await;
 
-        // One erase block per loop iteration (R21/R39): the ticker await
-        // above is the yield that keeps the LED task live between blocks.
-        // RX is deliberately NOT drained mid-ERASE (C parity): frames wait
-        // in the 4-deep FIFO until the erase completes.
+        // One erase step per loop iteration (R21/R39). RX is deliberately
+        // NOT drained mid-ERASE (C parity): frames wait in the 4-deep FIFO
+        // until the erase completes.
         if session.erase_next.is_some() {
             if let Some(out) = session.erase_step() {
                 // Skip the ticker backlog the seconds-long erase built up.
@@ -254,10 +257,16 @@ pub async fn run(mode: EntryMode, flash: &'static FlashMutex, config: &'static D
                     break 'serve;
                 }
             }
+            // The ticker await above does not suspend while the ticker is
+            // behind, which it is after every block erase: this is the
+            // yield that lets `usb_dfu` and `led` run between steps. CAN
+            // holds `FLASH_OWNER` throughout, so a DFU block 0 that gets in
+            // here is refused.
+            yield_now().await;
             continue 'serve;
         }
 
-        // Drain the whole FIFO each tick (loss-proof: module docs).
+        // Drain the FIFO each tick (loss-proof: module docs).
         loop {
             match can.try_receive() {
                 Ok(Some(frame)) => {
@@ -274,6 +283,13 @@ pub async fn run(mode: EntryMode, flash: &'static FlashMutex, config: &'static D
                     }
                     if accepted {
                         last_frame = Instant::now();
+                    }
+                    // An ERASE is queued: take no further frame until it has
+                    // finished. A HELLO handled now would end the session,
+                    // and with it the hold on `FLASH_OWNER`, while the erase
+                    // steps still ran.
+                    if session.erase_next.is_some() {
+                        break;
                     }
                 }
                 Ok(None) => break,
@@ -331,8 +347,9 @@ impl Session {
             };
             out = match effect {
                 Effect::EraseAll => {
-                    // Deferred: erase_step() runs one block per task-loop
-                    // iteration (R21) and feeds EraseDone when finished.
+                    // Deferred: erase_step() runs one step per task-loop
+                    // iteration (R21) and feeds EraseDone when finished; the
+                    // RX drain stops until then.
                     info!("can_update: ERASE start (marker, then the app slot)");
                     self.erase_next = Some(0);
                     return SessionExit::Continue;

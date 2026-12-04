@@ -361,17 +361,18 @@ impl Setup {
 
 /// Encode `text` as a string descriptor in `buf`, one UTF-16 unit per byte —
 /// the C++ bootloader's widening, exact for the ASCII these strings hold.
-/// `text` is at most 127 bytes (every caller's is under 50).
-fn string_descriptor<'a>(buf: &'a mut [u8; TRANSFER_SIZE], text: &[u8]) -> &'a [u8] {
+/// `None` when the descriptor would not fit its one-byte bLength: more than
+/// 126 bytes of text (every caller's is under 50).
+fn string_descriptor<'a>(buf: &'a mut [u8; TRANSFER_SIZE], text: &[u8]) -> Option<&'a [u8]> {
+    let len = 2 + 2 * text.len();
     let (header, units) = buf.split_at_mut(2);
+    header[0] = u8::try_from(len).ok()?;
+    header[1] = DESC_STRING;
     for (unit, &byte) in units.chunks_exact_mut(2).zip(text) {
         unit[0] = byte;
         unit[1] = 0;
     }
-    let len = 2 + 2 * text.len();
-    header[0] = len as u8; // lossless: text.len() ≤ 127
-    header[1] = DESC_STRING;
-    &buf[..len]
+    buf.get(..len)
 }
 
 /// The serial-number string of a chip with unique ID `unique_id`: each word,
@@ -625,7 +626,7 @@ impl<'a> DfuDevice<'a> {
                     STRING_DATA_FLASH => DATA_FLASH_LAYOUT.as_bytes(),
                     _ => return None,
                 };
-                Some(string_descriptor(buf, text))
+                string_descriptor(buf, text)
             }
             _ => None,
         }
@@ -1813,6 +1814,19 @@ mod tests {
         assert_eq!(s, [0, 0, 0, 0, DfuState::DfuIdle as u8, 0]);
         assert_eq!(m.get_state(), DfuState::DfuIdle as u8);
         assert!(!m.clr_status(), "CLRSTATUS outside dfuERROR stalls");
+    }
+
+    /// Finding 13: bLength is one byte, so 126 bytes of text is the most a
+    /// string descriptor holds; longer text is refused, never wrapped.
+    #[test]
+    fn string_descriptor_refuses_text_beyond_its_length_byte() {
+        let mut buf = [0u8; TRANSFER_SIZE];
+        let longest = [b'a'; 126];
+        let descriptor = string_descriptor(&mut buf, &longest).expect("fits");
+        assert_eq!(descriptor.len(), 254);
+        assert_eq!(descriptor[..4], [254, DESC_STRING, b'a', 0]);
+        assert_eq!(string_descriptor(&mut buf, &[b'a'; 127]), None);
+        assert_eq!(string_descriptor(&mut buf, &[b'a'; 2000]), None);
     }
 
     mod in_packets {

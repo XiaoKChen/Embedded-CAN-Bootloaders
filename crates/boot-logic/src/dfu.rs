@@ -87,6 +87,9 @@
 //! Further guards (SPEC §6.3):
 //!
 //! - zero-length download (DNLOAD(0) straight from dfuIDLE) → `dfuERROR`;
+//! - a DNLOAD whose data stage is not the `wLength` bytes its SETUP announced (longer than
+//!   wTransferSize, or ended early by a short or zero-length packet) → stall and `dfuERROR` /
+//!   `errSTALLEDPKT`; it is never taken for a short block or for the end of the download;
 //! - every failure enters `dfuERROR` and gives flash up;
 //! - writes beyond `APP_SLOT_SIZE` (119 blocks) → `errADDRESS`, which also keeps the metadata
 //!   block out of `erase_block` / `program` reach entirely.
@@ -542,12 +545,19 @@ impl<'a> DfuDevice<'a> {
             return None;
         }
         if !req.is_in() && usize::from(req.length) > TRANSFER_SIZE {
-            if (req.request_type, req.request) == (CLASS_INTERFACE, DFU_DNLOAD) {
-                self.machine.fail(storage, DfuStatus::ErrStalledPkt);
-            }
-            return None;
+            return self.refuse_data_stage(storage, &req);
         }
         Some(req)
+    }
+
+    /// Stall a host-to-device request whose data stage is not what this
+    /// device takes. A DFU_DNLOAD's also ends the download in `dfuERROR` /
+    /// `errSTALLEDPKT`.
+    fn refuse_data_stage<S: DfuStorage, T>(&mut self, storage: &mut S, req: &Setup) -> Option<T> {
+        if (req.request_type, req.request) == (CLASS_INTERFACE, DFU_DNLOAD) {
+            self.machine.fail(storage, DfuStatus::ErrStalledPkt);
+        }
+        None
     }
 
     /// Answer a device-to-host request with data from `buf` or a descriptor;
@@ -628,14 +638,23 @@ impl<'a> DfuDevice<'a> {
         }
     }
 
-    /// Act on a host-to-device request and its data stage (`data` is empty
-    /// when the request has none); `None` stalls.
+    /// Act on a host-to-device request and its data stage; `None` stalls.
+    ///
+    /// `data` is the data stage as received (empty when the request has
+    /// none). It must be the `wLength` bytes the SETUP announced: a stage the
+    /// host ended early, with a short or zero-length packet, stalls, and for
+    /// a DFU_DNLOAD ends the download in `dfuERROR` / `errSTALLEDPKT`. So
+    /// only a DFU_DNLOAD with `wLength` 0 completes a download, as in
+    /// TinyUSB, which keys both on `wLength` (`dfu_device.c`).
     pub fn control_out<S: DfuStorage>(
         &mut self,
         storage: &mut S,
         req: &Setup,
         data: &[u8],
     ) -> Option<Accepted> {
+        if data.len() != usize::from(req.length) {
+            return self.refuse_data_stage(storage, req);
+        }
         let accepted = match (req.request_type, req.request) {
             // The controller latches the address itself at the status stage.
             (STANDARD_DEVICE, REQ_SET_ADDRESS) => (1..=127).contains(&req.value),
@@ -2241,6 +2260,99 @@ mod tests {
                     DfuState::Error as u8,
                     0
                 ])
+            );
+        }
+
+        /// A DNLOAD announced with `wLength` > 0 whose data stage the host
+        /// ended early is neither a short block nor the end of the download.
+        #[test]
+        fn download_data_stage_shorter_than_wlength_stalls_into_error() {
+            let config = DfuConfig::default();
+            let dnload = |block, len| setup_bytes(0x21, DFU_DNLOAD, block, 0, len);
+            let get_status = setup_bytes(IN | 0x21, DFU_GETSTATUS, 0, 0, 6);
+            let stalled_pkt = vec![
+                DfuStatus::ErrStalledPkt as u8,
+                0,
+                0,
+                0,
+                DfuState::Error as u8,
+                0,
+            ];
+            let block = [0xA5; TRANSFER_SIZE];
+
+            // A short packet in block 0's data stage: nothing is written.
+            let (mut device, mut st) = (DfuDevice::new(&config, UNIQUE_ID), FakeStorage::new());
+            let req = device.setup(&mut st, dnload(0, 2048)).expect("decoded");
+            assert_eq!(device.control_out(&mut st, &req, &block[..100]), None);
+            assert!(st.erase_log.is_empty() && !st.marker_present());
+            assert_eq!(
+                request(&mut device, &mut st, get_status),
+                Some(stalled_pkt.clone())
+            );
+
+            // A zero-length packet mid-download: not the manifest.
+            let (mut device, mut st) = (DfuDevice::new(&config, UNIQUE_ID), FakeStorage::new());
+            let req = device.setup(&mut st, dnload(0, 2048)).expect("decoded");
+            assert_eq!(
+                device.control_out(&mut st, &req, &block),
+                Some(Accepted::Block)
+            );
+            assert!(request(&mut device, &mut st, get_status).is_some());
+            let req = device.setup(&mut st, dnload(1, 2048)).expect("decoded");
+            assert_eq!(device.control_out(&mut st, &req, &[]), None);
+            assert!(!st.owns_flash());
+            assert_eq!(request(&mut device, &mut st, get_status), Some(stalled_pkt));
+            assert_eq!(st.record(), None);
+        }
+
+        /// `wLength` 0 is what completes a download: the next GETSTATUS runs
+        /// the manifest.
+        #[test]
+        fn download_with_wlength_zero_reaches_the_manifest() {
+            let config = DfuConfig::default();
+            let (mut device, mut st) = (DfuDevice::new(&config, UNIQUE_ID), FakeStorage::new());
+            let image = super::valid_image(64);
+            let get_status = setup_bytes(IN | 0x21, DFU_GETSTATUS, 0, 0, 6);
+            let get_state = setup_bytes(IN | 0x21, DFU_GETSTATE, 0, 0, 1);
+            let req = device
+                .setup(&mut st, setup_bytes(0x21, DFU_DNLOAD, 0, 0, 64))
+                .expect("decoded");
+            assert_eq!(
+                device.control_out(&mut st, &req, &image),
+                Some(Accepted::Block)
+            );
+            assert!(request(&mut device, &mut st, get_status).is_some());
+            let complete = setup_bytes(0x21, DFU_DNLOAD, 1, 0, 0);
+            assert_eq!(request(&mut device, &mut st, complete), Some(Vec::new()));
+            assert_eq!(
+                request(&mut device, &mut st, get_state),
+                Some(vec![DfuState::ManifestSync as u8])
+            );
+            assert_eq!(
+                request(&mut device, &mut st, get_status),
+                Some(vec![0, 0, 0, 0, DfuState::DfuIdle as u8, 0])
+            );
+            assert!(st.bootable());
+        }
+
+        /// Any other request with a data stage shorter than announced is
+        /// stalled without touching the DFU state.
+        #[test]
+        fn other_out_data_stage_shorter_than_wlength_stalls() {
+            let config = DfuConfig::default();
+            let (mut device, mut st) = (DfuDevice::new(&config, UNIQUE_ID), FakeStorage::new());
+            let req = device
+                .setup(&mut st, setup_bytes(0x21, DFU_ABORT, 0, 0, 8))
+                .expect("decoded");
+            assert_eq!(device.control_out(&mut st, &req, &[0; 4]), None);
+            assert_eq!(
+                device.control_out(&mut st, &req, &[0; 8]),
+                Some(Accepted::Plain)
+            );
+            let get_status = setup_bytes(IN | 0x21, DFU_GETSTATUS, 0, 0, 6);
+            assert_eq!(
+                request(&mut device, &mut st, get_status),
+                Some(vec![0, 0, 0, 0, DfuState::DfuIdle as u8, 0])
             );
         }
 

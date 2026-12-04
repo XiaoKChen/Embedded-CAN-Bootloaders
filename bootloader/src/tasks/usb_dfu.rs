@@ -123,13 +123,15 @@ async fn serve_setup(
         };
         received += len;
         if len < packet.len() {
-            break; // short packet: the host sent less than wLength
+            // Short packet: the host sent less than wLength, which
+            // `control_out` stalls.
+            break;
         }
     }
-    let Some(accepted) = device
-        .dfu
-        .control_out(&mut device.storage, &req, &buf[..received])
-    else {
+    let accepted = buf
+        .get(..received)
+        .and_then(|data| device.dfu.control_out(&mut device.storage, &req, data));
+    let Some(accepted) = accepted else {
         warn!(
             "usb_dfu: request {=u8:#x} rejected ({=usize} B at {=u32} B in, status {=u8})",
             req.request,

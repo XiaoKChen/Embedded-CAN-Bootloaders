@@ -452,8 +452,6 @@ fn dcpctr_write(val: u16) {
 ///
 /// Called from [`on_interrupt`], and from [`Usbfs::enable`] with interrupts
 /// masked: the SYSCFG read-modify-write must not be interleaved.
-#[link_section = ".text.boot_low"]
-#[inline(never)]
 fn follow_vbus(usb: &ra4m1::usbfs::RegisterBlock) -> bool {
     let present = usb.intsts0.read().bits() & INTSTS0_VBSTS != 0;
     usb.syscfg.modify(|_, w| w.dprpu().bit(present));

@@ -12,7 +12,8 @@
  * Not here:    the option words' values (bootloader/src/ofs.rs); the partition constants the
  *              code uses (crates/boot-logic/src/memory_map.rs); the app slot's own partition
  *              (demo-app/memory.x); which functions go in `.boot_low` (each one names
- *              `.text.boot_low` itself: bootloader/src/drivers/can0.rs and usbfs.rs).
+ *              `.text.boot_low` itself: bootloader/src/drivers/can0.rs and usbfs.rs; the
+ *              rules for choosing them are at the `.boot_low` statement below).
  * Invariants:  `.ofs` sits at flash 0x400 and is exactly 64 bytes (ASSERTed below; brick risk,
  *              SPEC §1.5). `.boot_low` ends at or below `.ofs` (ASSERTed below), in both
  *              flavors. The shipped (default-feature) image ends at or below 0x4000
@@ -75,9 +76,20 @@ SECTIONS
    * option words, which would otherwise be zero fill. It starts where
    * `.vector_table` ends (it has no address of its own) and must end at or
    * below `.ofs` (ASSERTed below). A function opts in with
-   * `#[link_section = ".text.boot_low"]` and `#[inline(never)]`; this
-   * statement comes before `.text` in the final script, so it takes that
-   * input section before link.x's `*(.text .text.*)` can. */
+   * `#[link_section = ".text.boot_low"]` and `#[inline(never)]` (a handler
+   * reached only through its vector, like `IEL1`, needs only the first);
+   * this statement comes before `.text` in the final script, so it takes
+   * that input section before link.x's `*(.text .text.*)` can.
+   *
+   * Choosing the functions:
+   * - None may log, directly or through anything inlined into it: the debug
+   *   flavor would grow it and overflow the hole while the lean build links.
+   * - Leave slack. The compiler decides their size (inlining, alignment
+   *   nops) and rust-toolchain.toml follows `stable`, so a new compiler can
+   *   grow them with no source change. `arm-none-eabi-nm -n -S` on the ELF
+   *   lists the section's functions and sizes.
+   * - After an overflow, take the attributes off the smallest function that
+   *   makes the rest fit; it goes back to `.text`. */
   .boot_low :
   {
     *(.text.boot_low);

@@ -9,7 +9,8 @@
 #              code, and a bootloader.bin over the size gate or with option bytes that differ
 #              from the stock dump throws.
 # Depends on:  llvm-objcopy.exe / llvm-size.exe from the toolchain's llvm-tools component
-#              (already required by rust-toolchain.toml) — same tool CI uses.
+#              (already required by rust-toolchain.toml) — same tool CI uses;
+#              scripts/expected-ofs.txt (the stock option bytes, shared with CI).
 # See also:    scripts/build-out.sh.
 #
 # Usage:  pwsh scripts/build-out.ps1   (or right-click > Run with PowerShell)

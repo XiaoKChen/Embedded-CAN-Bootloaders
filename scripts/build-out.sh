@@ -11,7 +11,8 @@
 #              bootloader.bin exceeds the size gate or its option bytes differ from the stock
 #              dump.
 # Depends on:  llvm-objcopy / llvm-size from the toolchain's llvm-tools component (already
-#              required by rust-toolchain.toml) — same tool CI uses.
+#              required by rust-toolchain.toml) — same tool CI uses; scripts/expected-ofs.txt
+#              (the stock option bytes, shared with CI).
 # See also:    scripts/build-out.ps1 (the PowerShell 7+ port).
 #
 # Usage:  bash scripts/build-out.sh

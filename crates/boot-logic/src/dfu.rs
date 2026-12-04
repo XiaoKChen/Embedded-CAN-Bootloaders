@@ -528,12 +528,15 @@ impl<'a> DfuDevice<'a> {
 
     /// Decode a SETUP packet. `None` stalls: an interface request that does
     /// not address the DFU interface, or a host-to-device data stage longer
-    /// than [`TRANSFER_SIZE`] (nothing this device serves).
+    /// than [`TRANSFER_SIZE`] (nothing this device serves). A DFU_DNLOAD
+    /// that long also ends the download in `dfuERROR` / `errSTALLEDPKT`
+    /// (DFU 1.1 §A.2: a request the device stalls puts it there), so the
+    /// host's next GETSTATUS says why.
     ///
     /// Answer a request for which [`Setup::is_in`] holds with
     /// [`Self::control_in`]; receive the data stage of any other and pass it
     /// to [`Self::control_out`].
-    pub fn setup(&mut self, raw: [u8; 8]) -> Option<Setup> {
+    pub fn setup<S: DfuStorage>(&mut self, storage: &mut S, raw: [u8; 8]) -> Option<Setup> {
         self.connected = true;
         let req = Setup::parse(raw);
         if req.request_type & RECIPIENT_MASK == RECIPIENT_INTERFACE
@@ -542,6 +545,9 @@ impl<'a> DfuDevice<'a> {
             return None;
         }
         if !req.is_in() && usize::from(req.length) > TRANSFER_SIZE {
+            if (req.request_type, req.request) == (CLASS_INTERFACE, DFU_DNLOAD) {
+                self.machine.fail(storage, DfuStatus::ErrStalledPkt);
+            }
             return None;
         }
         Some(req)
@@ -1877,7 +1883,7 @@ mod tests {
         /// Run one request without host data; `Some(reply)` when it is served
         /// (the reply is empty for host-to-device requests), `None` on a stall.
         fn request(device: &mut DfuDevice, st: &mut FakeStorage, raw: [u8; 8]) -> Option<Vec<u8>> {
-            let req = device.setup(raw)?;
+            let req = device.setup(st, raw)?;
             if req.is_in() {
                 let mut buf = [0u8; TRANSFER_SIZE];
                 let reply = device.control_in(st, &req, &mut buf)?;
@@ -2084,7 +2090,7 @@ mod tests {
             assert_eq!(request(&mut device, &mut st, get_config), Some(vec![0]));
 
             let req = device
-                .setup(setup_bytes(0, REQ_SET_CONFIGURATION, 1, 0, 0))
+                .setup(&mut st, setup_bytes(0, REQ_SET_CONFIGURATION, 1, 0, 0))
                 .expect("decoded");
             assert_eq!(
                 device.control_out(&mut st, &req, &[]),
@@ -2108,7 +2114,7 @@ mod tests {
             let config = DfuConfig::default();
             let (mut device, mut st) = (DfuDevice::new(&config, UNIQUE_ID), FakeStorage::new());
             let req = device
-                .setup(setup_bytes(0x21, DFU_DNLOAD, 0, 0, 16))
+                .setup(&mut st, setup_bytes(0x21, DFU_DNLOAD, 0, 0, 16))
                 .expect("decoded");
             assert_eq!(
                 device.control_out(&mut st, &req, &[0xA5; 16]),
@@ -2135,7 +2141,7 @@ mod tests {
             let (mut device, mut st) = (DfuDevice::new(&config, UNIQUE_ID), FakeStorage::new());
             let set_configuration = |device: &mut DfuDevice, st: &mut FakeStorage, value| {
                 let req = device
-                    .setup(setup_bytes(0, REQ_SET_CONFIGURATION, value, 0, 0))
+                    .setup(st, setup_bytes(0, REQ_SET_CONFIGURATION, value, 0, 0))
                     .expect("decoded");
                 device.control_out(st, &req, &[])
             };
@@ -2180,7 +2186,7 @@ mod tests {
             let config = DfuConfig::default();
             let (mut device, mut st) = (DfuDevice::new(&config, UNIQUE_ID), FakeStorage::new());
             let req = device
-                .setup(setup_bytes(0x21, DFU_DETACH, 1000, 0, 0))
+                .setup(&mut st, setup_bytes(0x21, DFU_DETACH, 1000, 0, 0))
                 .expect("decoded");
             assert_eq!(
                 device.control_out(&mut st, &req, &[]),
@@ -2188,16 +2194,53 @@ mod tests {
             );
         }
 
+        /// Finding 10: a DNLOAD longer than wTransferSize is stalled, and
+        /// the download it belonged to ends in `dfuERROR`.
         #[test]
-        fn out_data_stage_longer_than_transfer_size_stalls() {
+        fn download_longer_than_transfer_size_stalls_into_error() {
             let config = DfuConfig::default();
-            let mut device = DfuDevice::new(&config, UNIQUE_ID);
+            let (mut device, mut st) = (DfuDevice::new(&config, UNIQUE_ID), FakeStorage::new());
+            let get_status = setup_bytes(IN | 0x21, DFU_GETSTATUS, 0, 0, 6);
             assert!(device
-                .setup(setup_bytes(0x21, DFU_DNLOAD, 0, 0, 2048))
+                .setup(&mut st, setup_bytes(0x21, DFU_DNLOAD, 0, 0, 2048))
                 .is_some());
+            assert_eq!(
+                request(&mut device, &mut st, get_status),
+                Some(vec![0, 0, 0, 0, DfuState::DfuIdle as u8, 0])
+            );
+
+            st.owner = true;
             assert!(device
-                .setup(setup_bytes(0x21, DFU_DNLOAD, 0, 0, 2049))
+                .setup(&mut st, setup_bytes(0x21, DFU_DNLOAD, 0, 0, 2049))
                 .is_none());
+            assert!(!st.owns_flash());
+            assert_eq!(
+                request(&mut device, &mut st, get_status),
+                Some(vec![
+                    DfuStatus::ErrStalledPkt as u8,
+                    0,
+                    0,
+                    0,
+                    DfuState::Error as u8,
+                    0
+                ])
+            );
+        }
+
+        /// Any other host-to-device request with a data stage that long is
+        /// stalled without touching the DFU state.
+        #[test]
+        fn other_out_data_stage_longer_than_transfer_size_stalls() {
+            let config = DfuConfig::default();
+            let (mut device, mut st) = (DfuDevice::new(&config, UNIQUE_ID), FakeStorage::new());
+            assert!(device
+                .setup(&mut st, setup_bytes(0x21, DFU_ABORT, 0, 0, 2049))
+                .is_none());
+            let get_state = setup_bytes(IN | 0x21, DFU_GETSTATE, 0, 0, 1);
+            assert_eq!(
+                request(&mut device, &mut st, get_state),
+                Some(vec![DfuState::DfuIdle as u8])
+            );
         }
     }
 }

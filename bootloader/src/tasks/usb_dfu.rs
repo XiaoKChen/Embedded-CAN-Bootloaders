@@ -90,7 +90,7 @@ async fn serve_setup(
     buf: &mut [u8; TRANSFER_SIZE],
     raw: [u8; 8],
 ) {
-    let Some(req) = device.dfu.setup(raw) else {
+    let Some(req) = device.dfu.setup(&mut device.storage, raw) else {
         usb.reject();
         return;
     };

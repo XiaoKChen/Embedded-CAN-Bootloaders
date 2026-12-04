@@ -382,9 +382,8 @@ fn string_descriptor<'a>(buf: &'a mut [u8; TRANSFER_SIZE], text: &[u8]) -> Optio
     let (header, units) = buf.split_at_mut(2);
     header[0] = u8::try_from(len).ok()?;
     header[1] = DESC_STRING;
-    for (unit, &byte) in units.chunks_exact_mut(2).zip(text) {
-        unit[0] = byte;
-        unit[1] = 0;
+    for (unit, &byte) in units.as_chunks_mut::<2>().0.iter_mut().zip(text) {
+        *unit = [byte, 0];
     }
     buf.get(..len)
 }
@@ -395,7 +394,7 @@ fn string_descriptor<'a>(buf: &'a mut [u8; TRANSFER_SIZE], text: &[u8]) -> Optio
 /// `dfu-util -S` tells boards apart by.
 fn serial_number(unique_id: &[u32; 4]) -> [u8; SERIAL_LEN] {
     let mut text = [0; SERIAL_LEN];
-    for (digits, word) in text.chunks_exact_mut(8).zip(unique_id) {
+    for (digits, word) in text.as_chunks_mut::<8>().0.iter_mut().zip(unique_id) {
         for (digit, shift) in digits.iter_mut().zip((0..32).step_by(4).rev()) {
             // Masked to one hex digit, which is then the word's low byte.
             let [nibble, ..] = (word >> shift & 0xF).to_le_bytes();
@@ -2043,8 +2042,10 @@ mod tests {
             assert_eq!(usize::from(reply[0]), reply.len());
             assert_eq!(reply[1], DESC_STRING);
             let units: Vec<u16> = reply[2..]
-                .chunks_exact(2)
-                .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&unit| u16::from_le_bytes(unit))
                 .collect();
             Some(String::from_utf16(&units).expect("UTF-16"))
         }

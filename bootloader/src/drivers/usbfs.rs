@@ -621,7 +621,7 @@ impl Usbfs {
             let usb = regs();
             let bus = STATE.flags.load(Ordering::Acquire) & F_BUS_EVENTS;
             if bus != 0 {
-                let flag = bus & bus.wrapping_neg(); // lowest set bit
+                let flag = bus.isolate_lowest_one();
                 take_flags(flag);
                 return Poll::Ready(match flag {
                     F_RESET => {
@@ -671,8 +671,8 @@ impl Usbfs {
                 }
             }
             let mut pkt = [0u8; 8];
-            for (pair, word) in pkt.chunks_exact_mut(2).zip(words) {
-                pair.copy_from_slice(&word.to_le_bytes());
+            for (pair, word) in pkt.as_chunks_mut::<2>().0.iter_mut().zip(words) {
+                *pair = word.to_le_bytes();
             }
             Poll::Ready(Event::Setup(pkt))
         })

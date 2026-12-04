@@ -37,6 +37,17 @@
 //!   sends them to a device whose descriptors offer no remote wakeup and no endpoint besides
 //!   EP0.
 //!
+//! # Where the DFU requests differ from TinyUSB's class driver
+//!
+//! TinyUSB (`dfu_device.c`) resets its DFU state on three requests in whatever state it is.
+//! This device follows the DFU 1.1 state chart (§A.2) there instead:
+//!
+//! - DFU_CLRSTATUS is served only in `dfuERROR`; in any other state it stalls and changes
+//!   nothing;
+//! - DFU_ABORT is not served in `dfuERROR`: it stalls, and CLRSTATUS is the exit;
+//! - SET_INTERFACE selects the alt setting and leaves the DFU state and a download in progress
+//!   as they are.
+//!
 //! # DFU state chart
 //!
 //! DFU 1.1 §A.2 with a sync-completion shortcut: flash work finishes inside the request, so
@@ -1091,8 +1102,7 @@ impl DfuMachine {
             DfuAlt::CodeFlash => APP_SLOT_SIZE,
             DfuAlt::DataFlash => DATA_FLASH_SIZE,
         };
-        // Clamp at the region end (the C read unbounded past flash —
-        // that bug is not replicated); the short frame ends the upload.
+        // Clamp at the region end; the short frame ends the upload.
         let remaining = region_size.saturating_sub(self.upload_offset);
         // Lossless: usize is ≥ 32 bits on target and host.
         let want = buf.len().min(remaining as usize);
@@ -1515,7 +1525,7 @@ mod tests {
         assert_eq!(st.record(), Some((BLOCK as u32, crc32(&image))));
     }
 
-    /// Finding 1: a download cut off after its first block leaves the marker,
+    /// A download cut off after its first block leaves the marker,
     /// an erased vector unit and no record — the board parks.
     #[test]
     fn abort_after_block_zero_leaves_nothing_bootable() {
@@ -1669,7 +1679,7 @@ mod tests {
         assert_eq!(m.status(), DfuStatus::ErrAddress);
     }
 
-    /// Finding 2: a block the host sends again (its ACK was lost) must not be
+    /// A block the host sends again (its ACK was lost) must not be
     /// appended as the next one.
     #[test]
     fn repeated_block_is_an_address_error() {
@@ -1713,7 +1723,7 @@ mod tests {
         );
     }
 
-    /// Finding 3: block 0 fails with `errWRITE`, before any flash access,
+    /// Block 0 fails with `errWRITE`, before any flash access,
     /// while the CAN transport owns flash.
     #[test]
     fn download_refused_while_can_owns_flash() {
@@ -1857,7 +1867,7 @@ mod tests {
         assert!(!m.clr_status(), "CLRSTATUS outside dfuERROR stalls");
     }
 
-    /// Finding 13: bLength is one byte, so 126 bytes of text is the most a
+    /// bLength is one byte, so 126 bytes of text is the most a
     /// string descriptor holds; longer text is refused, never wrapped.
     #[test]
     fn string_descriptor_refuses_text_beyond_its_length_byte() {
@@ -2249,7 +2259,7 @@ mod tests {
             );
         }
 
-        /// Finding 10: a DNLOAD longer than wTransferSize is stalled, and
+        /// A DNLOAD longer than wTransferSize is stalled, and
         /// the download it belonged to ends in `dfuERROR`.
         #[test]
         fn download_longer_than_transfer_size_stalls_into_error() {

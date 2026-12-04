@@ -33,7 +33,7 @@
 //! Errors:      [`ImageError`] and [`ReadError`] derive plain `Debug` only; `defmt::Format` is
 //!              attached at the firmware boundary later (deliberate deviation in the plan).
 //! Depends on:  `crc32`, `memory_map`.
-//! See also:    `protocol.rs` (VERIFY commit decision).
+//! See also:    `protocol.rs` (VERIFY commit decision); `dfu.rs` (the manifest's commit check).
 
 use crate::crc32::{crc32, Crc32};
 use crate::memory_map::{
@@ -49,7 +49,9 @@ pub const METADATA_LEN: usize = 16;
 /// The header CRC covers the first 12 bytes of the record as stored (SPEC §3.1).
 const HEADER_CRC_COVERAGE: usize = 12;
 
-/// Minimum valid `image_size`: the SP + entry words (SPEC §3.3 step 3).
+/// Smallest `image_size` the size check accepts: the SP + entry words (SPEC
+/// §3.3 step 3). No image that small validates — the entry check wants the
+/// entry point inside the image, past those two words.
 pub const MIN_IMAGE_SIZE: u32 = 8;
 
 /// Maximum valid `image_size`: the full app slot.

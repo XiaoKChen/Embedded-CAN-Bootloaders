@@ -29,8 +29,10 @@
 //!              an external reset.
 //! Errors:      a request `boot_logic::dfu` does not serve stalls EP0; flash failures reach the
 //!              host as DFU status codes.
-//! Depends on:  `drivers::usbfs`, `boot_logic`, `flash_read`, `drivers::flash_lp`, `tasks::led`
-//!              (the blink interval).
+//! Depends on:  `drivers::usbfs`, `boot_logic`, `flash_read`, `drivers::flash_lp`,
+//!              `tasks::can_update` (the two flash sequences named above), `tasks::led` (the
+//!              blink interval), and `main.rs` for `FLASH_OWNER`, its idle timeout and
+//!              `FlashMutex`.
 //! See also:    `crates/boot-logic/src/dfu.rs`; `drivers/usbfs.rs`; `tasks/can_update.rs`;
 //!              docs/plan.md §4, §6; SPEC §6.
 //!

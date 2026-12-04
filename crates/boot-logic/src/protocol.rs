@@ -17,7 +17,9 @@
 //!              and draws no reply.
 //! Errors:      reported on the wire as NAK codes (`ERR_*`), never as `Result`; a frame that
 //!              is not a protocol frame gets no reply at all.
-//! Depends on:  `dfu_config` (name field width), `image_meta` (image size bounds).
+//! Depends on:  `dfu_config` (name field width), `image_meta` (the image size floor, the
+//!              vector unit and `check_vectors`, which VERIFY runs), `memory_map` (slot and
+//!              block sizes, the write unit).
 //! See also:    `image_meta.rs`, `crc32.rs`.
 //!
 //! # Effect / completion contract
@@ -100,7 +102,8 @@ pub const CMD_INFO: u8 = 0x07;
 pub const ERR_SEQ: u8 = 0x01;
 /// Flash program/erase/read-back failure.
 pub const ERR_FLASH: u8 = 0x02;
-/// VERIFY CRC mismatch — metadata NOT written, fail closed.
+/// VERIFY refused: the image's CRC does not match, or its initial SP or entry
+/// point is out of bounds. Nothing is committed — fail closed.
 pub const ERR_CRC: u8 = 0x03;
 /// SIZE below the two vector words (8 B) or above the app-slot capacity.
 pub const ERR_SIZE: u8 = 0x04;

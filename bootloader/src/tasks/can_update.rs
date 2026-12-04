@@ -9,9 +9,9 @@
 //! `flash_ownership_timeouts`).
 //!
 //! Owns:        the CAN session loop: CAN0 bring-up (250 kbit/s, RX-filtered to the effective
-//!              cmd ID), RX polling cadence, ERASE chunking, and the terminal resets;
-//!              and the two flash sequences every update transport shares,
-//!              [`mark_update_pending`] and [`commit_image`].
+//!              cmd ID), RX polling cadence, ERASE chunking, and the terminal resets. Also
+//!              the two flash sequences that both update transports call, this task and
+//!              `tasks::usb_dfu`: [`mark_update_pending`] and [`commit_image`].
 //! Not here:    rail power-up and config load (`main::run_update_mode`, once, pre-executor); the
 //!              protocol state machine (`boot_logic::protocol`); the CAN register driver
 //!              (`drivers/can0.rs`); the flash sequencer (`drivers/flash_lp.rs`).
@@ -29,16 +29,17 @@
 //!              (`yield_now`), so `usb_dfu` and `led` are polled between block erases (R39);
 //!              each block erase itself, a window program, the VERIFY CRC over the whole
 //!              image (about 0.3 s for a full slot) and the commit block the executor for
-//!              their duration. Across those
-//!              awaits the session keeps flash through `crate::FLASH_OWNER`, which this task
-//!              holds exactly while `Engine::owns_flash()`; while USB DFU holds it the engine
-//!              refuses SIZE/ERASE/DATA/VERIFY. RX is ticker-paced
-//!              polling (see [`CAN_RX_POLL`]); flash P/E and the bounded CAN TX poll are the
-//!              plan's two documented blocking exceptions.
+//!              their duration. Across those awaits the session keeps flash through
+//!              `crate::FLASH_OWNER`, which this task holds exactly while
+//!              `Engine::owns_flash()`; while USB DFU holds it the engine refuses
+//!              SIZE/ERASE/DATA/VERIFY. RX is ticker-paced polling (see [`CAN_RX_POLL`]); flash
+//!              P/E and the bounded CAN TX poll are the plan's two documented blocking
+//!              exceptions.
 //! Errors:      CAN init failure: CAN-only mode resets back into the boot decision; parked mode
 //!              retries every `CAN_REINIT_INTERVAL` while USB DFU and the LED keep running
 //!              (R35, the C++ parked loop).
-//! Depends on:  `boot_logic`, `drivers::can0`, `FlashMutex`, `flash_read`.
+//! Depends on:  `boot_logic`, `drivers::can0`, `drivers::flash_lp`, `flash_read`, and
+//!              `main.rs` for `FlashMutex`, `FLASH_OWNER` and its idle timeout.
 //! See also:    `main.rs`; `tasks/usb_dfu.rs`; docs/plan.md §4; SPEC §2.3.
 //!
 //! RX drains the 4-deep hardware FIFO each tick — loss-proof at 250 kbit/s — up to and

@@ -1,7 +1,7 @@
 //! Board seam: the one module that names concrete chip peripherals.
 //!
 //! No Embassy HAL exists for the RA4M1, so the "HAL" here is the `ra4m1-embassy` crate over the
-//! raw PAC singletons (shape per `.claude/template/embassy/board.rs`). `init()` acquires the PAC
+//! raw PAC singletons (shape per `.claude/template/embedded/board.rs`). `init()` acquires the PAC
 //! peripherals exactly once, brings the clock tree up, and splits what `main` and the tasks
 //! need into [`Board`].
 //!

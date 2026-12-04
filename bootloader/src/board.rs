@@ -169,7 +169,11 @@ pub fn unique_id() -> [u32; UNIQUE_ID_WORDS] {
 /// no limit, though, and the ones here do: a flag that never settles ends in
 /// a reset ([`spin_until`]) instead of a hang with both watchdogs off. So
 /// this function switches first, and the crate's switch then finds
-/// high-speed mode selected and returns without writing `OPCCR`.
+/// high-speed mode selected and returns without writing `OPCCR`. The crate's
+/// own waits still run after these and fall through at once, because each
+/// flag has already been seen settled here. For the HOCO flag that relies on
+/// the option bytes starting the HOCO at reset (`ofs.rs`): were it stopped,
+/// the wait here would be skipped and the crate's would be the only one.
 fn prepare_for_48mhz(system: &ra4m1::SYSTEM) {
     // SAFETY: whole-register PRCR write of the documented key + PRC0/PRC1;
     // re-locked at the end of this function.

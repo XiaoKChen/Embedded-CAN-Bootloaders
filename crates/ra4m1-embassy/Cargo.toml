@@ -1,7 +1,8 @@
 # =============================================================================
 # Cargo.toml — ra4m1-embassy
 # =============================================================================
-# Shared chip runtime for both binaries (bootloader, demo-app): clocks, the
+# In-tree chip runtime for demo-app and ra4m1-hal (the bootloader links the
+# external ra4m1-embassy pinned in bootloader/Cargo.toml): clocks, the
 # custom embassy-time driver, VBTBKR, and PFS pin-function writes
 # (docs/plan.md §3). PAC-level and contained — no Embassy HAL exists for RA
 # (ECO §1), so this crate IS the HAL seam for this chip.

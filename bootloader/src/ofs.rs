@@ -35,8 +35,9 @@
 const OFS0_WDT_IWDT_DISABLED: u32 = 0xFFFF_FFFF;
 
 /// OFS1 (`0x404`) — voltage detector 0 disabled, HOCO auto-start enabled at
-/// 48 MHz (HOCOEN = 0, HOCOFRQ1 = 0b100). `crates/ra4m1-embassy/src/clocks.rs`
-/// relies on this HOCO auto-start.
+/// 48 MHz (HOCOEN = 0, HOCOFRQ1 = 0b100). `board.rs` (`prepare_for_48mhz`)
+/// and the pinned `ra4m1-embassy`'s `clocks::init_hoco_48mhz` rely on this
+/// HOCO auto-start.
 const OFS1_HOCO_48MHZ: u32 = 0xFFFF_CEDF;
 
 /// Security-MPU region registers (`0x408..0x438`): stock/default start and

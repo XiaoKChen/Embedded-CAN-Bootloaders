@@ -294,9 +294,10 @@ extern "C" fn gpt_alarm_isr() {
 }
 
 /// IRQ slots cortex-m-rt reserves after the 16 exception vectors; filling
-/// all of them keeps `.vector_table` at exactly 0x400 bytes, the layout
-/// bootloader/memory.x documents and U0.2's OFS placement was verified
-/// against.
+/// all of them keeps `.vector_table` at 0x400 bytes for the binaries that
+/// link this in-tree copy (demo-app and the ra4m1-hal examples). The
+/// bootloader links the external `ra4m1-embassy` instead, whose table holds
+/// only the 32 implemented vectors (bootloader/memory.x).
 const CORTEX_M_RT_IRQ_SLOTS: usize = 240;
 /// NVIC lines the RA4M1's ICU actually implements (IELSR0..31).
 const ICU_NVIC_SLOTS: usize = 32;
@@ -382,9 +383,8 @@ const ICU_IRQ_VECTORS: [unsafe extern "C" fn(); ICU_NVIC_SLOTS] = [
 /// hand-written table + device.x instead of the PAC's `rt` feature, which
 /// pulls the conflicting cortex-m-rt 0.6 runtime). The 32 real ICU vectors
 /// sit inside the same 240-slot span cortex-m-rt's non-`device` build
-/// emits, padded with `DefaultHandler`, so the vector-table size — and the
-/// `.ofs` placement at 0x400 behind it — is byte-for-byte-layout identical
-/// to U0.2's binary.
+/// emits, padded with `DefaultHandler`, so the vector table stays 0x400
+/// bytes.
 #[link_section = ".vector_table.interrupts"]
 #[no_mangle]
 #[used]

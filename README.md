@@ -29,7 +29,7 @@ last flash block. The image-validity check, the state the application is entered
 enter-bootloader handoff match the C++ bootloader, so an application image built for one runs under
 the other. Issue #53 pinned `ra4m1-embassy` v1.3.1, whose vector table ends at `0xC0`, and put
 bootloader code in the 832 B between it and the option bytes (see [Memory map](#memory-map)). The
-lean `bootloader.bin` is 14,648 B of the 16,384 B size gate (built with Rust 1.97.1; 14,628 B with
+lean `bootloader.bin` is 14,684 B of the 16,384 B size gate (built with Rust 1.97.1; 14,664 B with
 Rust 1.100).
 
 **Not yet run on hardware.** To fit 16 KB, issue #51 replaced three things the hardware results
@@ -193,7 +193,7 @@ Inside the bootloader region ([`bootloader/memory.x`](bootloader/memory.x)):
 | Section | Address range | Holds |
 |---|---|---|
 | `.vector_table` | `0x0000`–`0x00BF` | initial SP, reset, 14 exceptions and the RA4M1's 32 interrupt vectors |
-| `.boot_low` | `0x00C0`–`0x03FF` (832 B) | the functions marked `#[link_section = ".text.boot_low"]`: the CAN0 bring-up and transmit routines, the USB interrupt handler. The link fails if they outgrow the hole, as with the C++ bootloader's `BOOT_LOW_FLASH`. |
+| `.boot_low` | from `0x00C0`, at most up to `0x03FF` (832 B available) | the functions marked `#[link_section = ".text.boot_low"]`: the CAN0 bring-up and transmit routines, the USB interrupt handler. The link fails if they outgrow the hole, as with the C++ bootloader's `BOOT_LOW_FLASH`. |
 | `.ofs` | `0x0400`–`0x043F` | the option bytes |
 | `.text` and the rest | from `0x0440` | everything else |
 
@@ -430,10 +430,10 @@ application nor completes an update:
 
 | Flavor | Command | `bootloader.bin` | Logging | Panic |
 |--------|---------|------------------|---------|-------|
-| **Lean** (shipped) | `cargo build --release -p bootloader` | **14,648 B** | none: defmt is absent from the graph | reset (`SCB::sys_reset`) |
-| **Debug** (bring-up only) | `cargo build --release -p bootloader --features defmt` | 22,332 B, larger than the 16 KB region | `defmt` over RTT | `panic-probe` (log, then reset) |
+| **Lean** (shipped) | `cargo build --release -p bootloader` | **14,684 B** | none: defmt is absent from the graph | reset (`SCB::sys_reset`) |
+| **Debug** (bring-up only) | `cargo build --release -p bootloader --features defmt` | 22,368 B, larger than the 16 KB region | `defmt` over RTT | `panic-probe` (log, then reset) |
 
-Both sizes are for Rust 1.97.1; Rust 1.100 gives 14,628 B and 22,240 B.
+Both sizes are for Rust 1.97.1; Rust 1.100 gives 14,664 B and 22,276 B.
 
 Only the lean build fits the 16,384 B (`0x4000`) bootloader region, and only it is size-gated (CI
 and `scripts/build-out.*`). The debug image links into `0x0000`–`0x7FFF`, over the start of the

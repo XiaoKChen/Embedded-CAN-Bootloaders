@@ -37,9 +37,9 @@
 //! | `dcd_connect` / `dcd_disconnect` | [`follow_vbus`] | INTSTS0.VBSTS, SYSCFG.DPRPU |
 //! | `dcd_int_handler` | [`on_interrupt`] | INTSTS0, BRDYSTS, BEMPSTS |
 //! | `process_setup_packet` | [`Usbfs::next_event`] | USBREQ/VAL/INDX/LENG, CFIFOCTR, INTSTS0.VALID |
-//! | `pipe0_xfer_in`/`process_pipe0_xfer` | [`Usbfs::data_in`] | CFIFOSEL, CFIFO, CFIFOCTR, DCPCTR |
-//! | `pipe0_xfer_out` | [`Usbfs::data_out`] | CFIFOSEL, CFIFOL, CFIFOCTR, DCPCTR |
-//! | ZLP/`CCPL` status | [`Usbfs::accept`] | DCPCTR.CCPL |
+//! | `process_pipe0_xfer` (IN) + `pipe0_xfer_in` | [`Usbfs::data_in`] | CFIFOSEL, CFIFO, CFIFOCTR, DCPCTR |
+//! | `process_pipe0_xfer` (OUT) + `pipe0_xfer_out` | [`Usbfs::data_out`] | CFIFOSEL, CFIFOL, CFIFOCTR, DCPCTR |
+//! | `process_pipe0_xfer` (zero length: the status stage) | [`Usbfs::accept`] | CFIFOSEL, DCPCTR.CCPL |
 //! | `dcd_edpt_stall` (EP0) | [`Usbfs::reject`] | DCPCTR.PID |
 //! | `process_bus_reset` (DCP part) | [`Usbfs::next_event`] (on [`Event::Reset`]) | CFIFOCTR |
 //!
@@ -150,12 +150,14 @@ const PIPE0: u16 = 0x0001;
 /// device descriptor's `bMaxPacketSize0`.
 pub const EP0_MAX_PACKET_SIZE: usize = 64;
 
-/// Bounded spin count for the microsecond hardware handshakes the RUSB2
-/// FIFO/direction switches require (CFIFOSEL ISEL settling, DCP buffer
-/// status, SCKE read-back). TinyUSB busy-waits unbounded on these; a bound
-/// keeps the driver from wedging on a peripheral fault (matches
-/// `usb_rail`/`can0`'s cycle-counted bounds). ~a few µs of margin at
-/// 48 MHz; not a protocol wait, so it is not a no-blocking-rule violation.
+/// Bounded spin count for the hardware handshakes the RUSB2 FIFO/direction
+/// switches require (CFIFOSEL ISEL settling, DCP buffer status, SCKE
+/// read-back). They settle within a few register reads; TinyUSB busy-waits
+/// unbounded on them, and a bound keeps the driver from wedging on a
+/// peripheral fault (matches `usb_rail`/`can0`'s cycle-counted bounds). The
+/// bound itself is long — 10 000 register polls, about 2 ms at 48 MHz, with
+/// the executor blocked — and is reached only when the condition never comes
+/// true. Not a protocol wait, so it is not a no-blocking-rule violation.
 const HANDSHAKE_SPINS: u32 = 10_000;
 
 // ---------------------------------------------------------------------------
@@ -481,8 +483,9 @@ pub enum Event {
     /// attaches again by itself when VBUS returns.
     PowerRemoved,
     /// A SETUP packet: the 8 request bytes (USB 2.0 §9.3), acknowledged in
-    /// the controller. Answer it with [`Usbfs::data_in`], or
-    /// [`Usbfs::data_out`] then [`Usbfs::accept`], or [`Usbfs::reject`].
+    /// the controller. Run its data stage, if any, with [`Usbfs::data_in`]
+    /// or [`Usbfs::data_out`], then [`Usbfs::accept`] it — or
+    /// [`Usbfs::reject`] it.
     Setup([u8; 8]),
 }
 
@@ -634,20 +637,17 @@ impl Usbfs {
     }
 
     /// Receive one packet of an OUT data stage into `buf`, returning its
-    /// length; `first` arms the DCP for the stage. Port of `pipe0_xfer_out`.
+    /// length; shorter than [`EP0_MAX_PACKET_SIZE`] ends the stage. Port of
+    /// `process_pipe0_xfer` (OUT) and `pipe0_xfer_out`, which TinyUSB runs
+    /// once per EP0 packet.
     ///
     /// # Errors
     ///
-    /// [`Abandoned`] when the host starts a new transfer or resets the bus.
-    pub async fn data_out(&mut self, buf: &mut [u8], first: bool) -> Result<usize, Abandoned> {
+    /// [`Abandoned`] when the host gives the stage up.
+    pub async fn data_out(&mut self, buf: &mut [u8]) -> Result<usize, Abandoned> {
         let usb = regs();
-        if first {
-            // Select the control FIFO for reading (OUT), 8-bit, and arm it.
-            // SAFETY: documented CFIFOSEL control write.
-            usb.cfifosel.write(|w| unsafe { w.bits(FIFOSEL_MBW_8BIT) });
-            spin_until(|| usb.cfifosel.read().bits() & FIFOSEL_ISEL_WRITE == 0);
-            dcpctr_write(PID_BUF);
-        }
+        select_cfifo(false);
+        dcpctr_write(PID_BUF);
         wait_ep0(F_EP0_BRDY).await?;
 
         let dtln = usize::from(usb.cfifoctr.read().bits() & FIFOCTR_DTLN);
@@ -655,31 +655,36 @@ impl Usbfs {
         for slot in buf.iter_mut().take(len) {
             *slot = usb.cfifol().read().bits();
         }
-        // Clear the receive buffer to re-arm for the next OUT packet.
-        // SAFETY: BCLR write-only control bit.
-        usb.cfifoctr.write(|w| unsafe { w.bits(FIFOCTR_BCLR) });
+        // A full packet read to its end hands the buffer back by itself; only
+        // a short one is cleared. A clear after a full packet could discard
+        // the next packet, which may already be in the buffer.
+        if len < EP0_MAX_PACKET_SIZE {
+            // SAFETY: BCLR write-only control bit.
+            usb.cfifoctr.write(|w| unsafe { w.bits(FIFOCTR_BCLR) });
+        }
         Ok(len)
     }
 
     /// Send one packet (`data.len()` ≤ [`EP0_MAX_PACKET_SIZE`]) of an IN data
-    /// stage; `last` also arms the status stage. Port of `pipe0_xfer_in` and
-    /// the write half of `process_pipe0_xfer`.
+    /// stage. Port of `process_pipe0_xfer` (IN) and `pipe0_xfer_in`, which
+    /// TinyUSB runs once per EP0 packet.
+    ///
+    /// A zero-length packet is committed with BVAL like any short packet.
+    /// TinyUSB's own zero-length IN path sets CCPL instead; R01UM0007 §28
+    /// defines CCPL as the status-stage enable, so it is kept to
+    /// [`Self::accept`].
     ///
     /// # Errors
     ///
-    /// [`Abandoned`] when the host starts a new transfer or resets the bus.
-    pub async fn data_in(&mut self, data: &[u8], last: bool) -> Result<(), Abandoned> {
+    /// [`Abandoned`] when the host gives the stage up.
+    pub async fn data_in(&mut self, data: &[u8]) -> Result<(), Abandoned> {
         let usb = regs();
-        // Wait for the DCP IN buffer to be free (first packet: free after the
-        // SETUP; later packets: free after the previous BEMP).
+        // The write direction first: BSTS reports the buffer of the selected
+        // direction (R01UM0007 §28, DCPCTR.BSTS), and it is already free —
+        // after the SETUP for the first packet, after the previous BEMP for
+        // the next. TinyUSB asserts it; here a fault falls through.
+        select_cfifo(true);
         spin_until(|| usb.dcpctr.read().bits() & CTR_BSTS != 0);
-
-        // Select the control FIFO for writing (IN), 16-bit access, and wait
-        // for the direction to settle.
-        // SAFETY: documented CFIFOSEL control write.
-        usb.cfifosel
-            .write(|w| unsafe { w.bits(FIFOSEL_ISEL_WRITE | FIFOSEL_MBW_16BIT) });
-        spin_until(|| usb.cfifosel.read().bits() & FIFOSEL_ISEL_WRITE != 0);
 
         // 16-bit writes, then a trailing byte for an odd length.
         let (pairs, tail) = data.as_chunks::<2>();
@@ -699,19 +704,23 @@ impl Usbfs {
             usb.cfifoctr.write(|w| unsafe { w.bits(FIFOCTR_BVAL) });
         }
 
-        // Hand the buffer to the controller; on the last packet also complete
-        // the control transfer's status stage (CCPL).
-        dcpctr_write(if last { CTR_CCPL | PID_BUF } else { PID_BUF });
+        // Hand the buffer to the controller.
+        dcpctr_write(PID_BUF);
 
         // Until the packet has been transmitted (BEMP).
         wait_ep0(F_EP0_BEMP).await
     }
 
-    /// Complete a control transfer that has no IN data stage: CCPL drives the
-    /// status-stage ZLP, and the hardware finishes the stage itself. The
-    /// controller also latches the address of a SET_ADDRESS here (TinyUSB's
-    /// `dcd_set_address` is likewise empty).
-    pub fn accept(&mut self) {
+    /// Complete a control transfer: the status stage, which the hardware
+    /// then finishes by itself. Port of `process_pipe0_xfer`'s zero-length
+    /// path as TinyUSB's `_status_stage_xact` calls it: the FIFO is turned to
+    /// the status stage's direction — OUT after a device-to-host request
+    /// (`after_in`), IN otherwise — and only then is CCPL set.
+    ///
+    /// The controller also latches the address of a SET_ADDRESS here
+    /// (TinyUSB's `dcd_set_address` is likewise empty).
+    pub fn accept(&mut self, after_in: bool) {
+        select_cfifo(!after_in);
         dcpctr_write(CTR_CCPL | PID_BUF);
     }
 
@@ -721,6 +730,21 @@ impl Usbfs {
         dcpctr_write(cur | PID_STALL);
         dcpctr_write(PID_STALL);
     }
+}
+
+/// Select the control FIFO's direction — writing (device-to-host) with 16-bit
+/// access, or reading with 8-bit access — and wait for the switch to take
+/// (`process_pipe0_xfer`'s head).
+fn select_cfifo(write: bool) {
+    let usb = regs();
+    let (select, isel) = if write {
+        (FIFOSEL_ISEL_WRITE | FIFOSEL_MBW_16BIT, FIFOSEL_ISEL_WRITE)
+    } else {
+        (FIFOSEL_MBW_8BIT, 0)
+    };
+    // SAFETY: documented CFIFOSEL control write.
+    usb.cfifosel.write(|w| unsafe { w.bits(select) });
+    spin_until(|| usb.cfifosel.read().bits() & FIFOSEL_ISEL_WRITE == isel);
 }
 
 /// Wait for the DCP event `flag`, or for the host to give the stage up.

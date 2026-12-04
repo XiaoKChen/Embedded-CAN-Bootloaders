@@ -100,12 +100,12 @@ async fn serve_setup(
             usb.reject();
             return;
         };
-        let mut packets = dfu::in_packets(reply, req.length).peekable();
-        while let Some(packet) = packets.next() {
-            if usb.data_in(packet, packets.peek().is_none()).await.is_err() {
+        for packet in dfu::in_packets(reply, req.length) {
+            if usb.data_in(packet).await.is_err() {
                 return;
             }
         }
+        usb.accept(true);
         return;
     }
 
@@ -116,7 +116,7 @@ async fn serve_setup(
     };
     let mut received = 0;
     for packet in stage.chunks_mut(EP0_MAX_PACKET_SIZE) {
-        let Ok(len) = usb.data_out(packet, received == 0).await else {
+        let Ok(len) = usb.data_out(packet).await else {
             return;
         };
         received += len;
@@ -150,7 +150,7 @@ async fn serve_setup(
             device.detach = true;
         }
     }
-    usb.accept();
+    usb.accept(false);
 }
 
 // --- Flash storage -----------------------------------------------------------

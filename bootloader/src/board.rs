@@ -161,6 +161,15 @@ pub fn unique_id() -> [u32; UNIQUE_ID_WORDS] {
 ///    for high-speed mode. Low-voltage mode allows 4 MHz at most; the flash
 ///    wait cycle `init_hoco_48mhz` sets and the flash driver's P/E sequences
 ///    both require high-speed mode.
+///
+/// Step 3 exists twice on purpose. The pinned `ra4m1-embassy`'s
+/// `init_hoco_48mhz`, which runs next, makes the same switch itself and in
+/// FSP's way: it waits for a running HOCO to be stable before it writes
+/// `OPCCR`, and it writes `SCKDIVCR` bits 18:16 as FSP does. Its waits have
+/// no limit, though, and the ones here do: a flag that never settles ends in
+/// a reset ([`spin_until`]) instead of a hang with both watchdogs off. So
+/// this function switches first, and the crate's switch then finds
+/// high-speed mode selected and returns without writing `OPCCR`.
 fn prepare_for_48mhz(system: &ra4m1::SYSTEM) {
     // SAFETY: whole-register PRCR write of the documented key + PRC0/PRC1;
     // re-locked at the end of this function.

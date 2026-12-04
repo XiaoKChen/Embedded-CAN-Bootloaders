@@ -476,8 +476,6 @@ pub struct DfuDevice<'a> {
     unique_id: [u32; 4],
     /// SET_CONFIGURATION(1) seen since the last bus reset.
     configured: bool,
-    /// The DFU interface's current alt setting.
-    alt: u8,
     /// A SETUP arrived since the last bus reset (TinyUSB's `connected`).
     connected: bool,
 }
@@ -493,7 +491,6 @@ impl<'a> DfuDevice<'a> {
             config,
             unique_id,
             configured: false,
-            alt: 0,
             connected: false,
         }
     }
@@ -503,7 +500,6 @@ impl<'a> DfuDevice<'a> {
     pub fn bus_reset<S: DfuStorage>(&mut self, storage: &mut S) {
         self.machine.bus_reset(storage);
         self.configured = false;
-        self.alt = 0;
         self.connected = false;
     }
 
@@ -578,7 +574,7 @@ impl<'a> DfuDevice<'a> {
                 2
             }
             (STANDARD_INTERFACE, REQ_GET_INTERFACE) => {
-                buf[0] = self.alt;
+                buf[0] = self.machine.alt() as u8;
                 1
             }
             (CLASS_INTERFACE, DFU_GETSTATUS) => {
@@ -664,7 +660,6 @@ impl<'a> DfuDevice<'a> {
             }
             (STANDARD_INTERFACE, REQ_SET_INTERFACE) => match u8::try_from(req.value) {
                 Ok(alt) if alt < DFU_ALT_COUNT => {
-                    self.alt = alt;
                     self.machine.set_alt(alt);
                     true
                 }
@@ -711,15 +706,17 @@ pub enum BeginError {
 
 /// Which memory the host is addressing = the interface alt setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum DfuAlt {
     /// Alt 0 `@CodeFlash`: offset 0 = `APP_BASE`. Downloads and uploads
     /// both end with the 119-block app slot.
-    CodeFlash,
+    CodeFlash = 0,
     /// Alt 1 `@DataFlash`: offset 0 = data-flash base. Upload only —
-    /// downloads are rejected (`errTARGET`). Deviation from the C, which
-    /// mis-routed alt-1 writes into code flash through a Zephyr macro
-    /// default; that bug is not replicated.
-    DataFlash,
+    /// downloads are rejected (`errTARGET`), as the C++
+    /// `tud_dfu_download_cb` rejects them. An upload reads the data flash;
+    /// the C++ `tud_dfu_upload_cb` ignores the alt setting and returns the
+    /// app slot here too.
+    DataFlash = 1,
 }
 
 /// Storage seam of [`DfuMachine`]. The firmware implements it over the shared
@@ -874,6 +871,12 @@ impl DfuMachine {
     /// Bytes accepted in the download in progress (diagnostics).
     pub fn received_len(&self) -> u32 {
         self.received_len
+    }
+
+    /// The alt setting in force, as GET_INTERFACE reports it.
+    #[must_use]
+    pub fn alt(&self) -> DfuAlt {
+        self.alt
     }
 
     /// SET_INTERFACE: select the addressed memory. Alt numbers beyond

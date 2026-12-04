@@ -9,7 +9,7 @@
 //! Owns:        the USB identity and descriptors (VID/PID, the serial-number format, the
 //!              memory-layout strings), the
 //!              standard-request subset below, the DFU class requests ([`DfuDevice`]), the DFU
-//!              state machine ([`DfuMachine`]), the storage seam it drives ([`DfuStorage`]) and
+//!              state machine (`DfuMachine`), the storage seam it drives ([`DfuStorage`]) and
 //!              the control-IN packetisation rule ([`in_packets`]).
 //! Not here:    moving EP0 packets (`bootloader/src/drivers/usbfs.rs`); flash access, the LED
 //!              and the DETACH reset (`bootloader/src/tasks/usb_dfu.rs`); reading the config
@@ -20,7 +20,7 @@
 //!              its record are programmed only by a manifest whose commit check passed
 //!              (`image_meta`). No request panics on any SETUP bytes.
 //! Errors:      a request this device does not serve is answered `None`, and the caller stalls
-//!              EP0; [`DfuMachine`] reports [`StorageError`] through DFU status codes.
+//!              EP0; `DfuMachine` reports [`StorageError`] through DFU status codes.
 //!              The types derive plain `Debug` only, as the rest of this crate does; the
 //!              firmware logs their wire values.
 //! Depends on:  `crc32`, `dfu_config`, `image_meta`, `memory_map`.
@@ -726,7 +726,7 @@ pub enum BeginError {
 /// Which memory the host is addressing = the interface alt setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
-pub enum DfuAlt {
+pub(crate) enum DfuAlt {
     /// Alt 0 `@CodeFlash`: offset 0 = `APP_BASE`. Downloads and uploads
     /// both end with the 119-block app slot.
     CodeFlash = 0,
@@ -738,7 +738,7 @@ pub enum DfuAlt {
     DataFlash = 1,
 }
 
-/// Storage seam of [`DfuMachine`]. The firmware implements it over the shared
+/// Storage seam of `DfuMachine`. The firmware implements it over the shared
 /// flash driver and memory-mapped reads (`tasks/usb_dfu.rs`); the host tests
 /// over a fake.
 ///
@@ -798,7 +798,7 @@ pub trait DfuStorage: ImageRead {
 /// docs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
-pub enum DfuState {
+pub(crate) enum DfuState {
     /// Idle, ready for DNLOAD/UPLOAD.
     DfuIdle = 2,
     /// A DNLOAD chunk is programmed; awaiting the GETSTATUS poll.
@@ -845,7 +845,7 @@ pub enum DfuStatus {
 
 /// The DFU-mode state machine. Owns the 2 KB transfer window (tail padding
 /// to the 8-byte write unit), mirroring the C's `aucbuffer[PROGRAM_BLOCK_SIZE]`.
-pub struct DfuMachine {
+pub(crate) struct DfuMachine {
     state: DfuState,
     status: DfuStatus,
     alt: DfuAlt,
@@ -863,7 +863,7 @@ pub struct DfuMachine {
 
 impl DfuMachine {
     /// A machine in `dfuIDLE` on alt 0.
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             state: DfuState::DfuIdle,
             status: DfuStatus::Ok,
@@ -876,31 +876,25 @@ impl DfuMachine {
         }
     }
 
-    /// Current state as the typed enum; [`Self::get_state`] is the `u8`
-    /// wire form GETSTATE answers with.
-    pub fn state(&self) -> DfuState {
-        self.state
-    }
-
     /// Current status code.
-    pub fn status(&self) -> DfuStatus {
+    pub(crate) fn status(&self) -> DfuStatus {
         self.status
     }
 
     /// Bytes accepted in the download in progress (diagnostics).
-    pub fn received_len(&self) -> u32 {
+    pub(crate) fn received_len(&self) -> u32 {
         self.received_len
     }
 
     /// The alt setting in force, as GET_INTERFACE reports it.
     #[must_use]
-    pub fn alt(&self) -> DfuAlt {
+    pub(crate) fn alt(&self) -> DfuAlt {
         self.alt
     }
 
     /// SET_INTERFACE: select the addressed memory. Alt numbers beyond
     /// the two we declared can't reach us (the request handler validates).
-    pub fn set_alt(&mut self, alt: u8) {
+    pub(crate) fn set_alt(&mut self, alt: u8) {
         self.alt = match alt {
             0 => DfuAlt::CodeFlash,
             _ => DfuAlt::DataFlash,
@@ -908,7 +902,7 @@ impl DfuMachine {
     }
 
     /// USB bus reset: the host re-enumerated; void any session.
-    pub fn bus_reset<S: DfuStorage>(&mut self, storage: &mut S) {
+    pub(crate) fn bus_reset<S: DfuStorage>(&mut self, storage: &mut S) {
         storage.release_flash();
         *self = Self::new();
     }
@@ -917,7 +911,12 @@ impl DfuMachine {
     /// its data stage (`wLength` bytes; empty = "download complete"). Returns
     /// whether to ACK (`true`) or stall (`false` — the host then reads the
     /// code via GETSTATUS).
-    pub fn dnload<S: DfuStorage>(&mut self, storage: &mut S, block: u16, data: &[u8]) -> bool {
+    pub(crate) fn dnload<S: DfuStorage>(
+        &mut self,
+        storage: &mut S,
+        block: u16,
+        data: &[u8],
+    ) -> bool {
         match self.state {
             // SPEC §6.3 guard: a zero-length download (no data phase at all)
             // is an error, never a manifest.
@@ -1001,7 +1000,7 @@ impl DfuMachine {
     /// DFU_GETSTATUS: the 6-byte `{bStatus, bwPollTimeout[3], bState,
     /// iString}` reply. Drives the SYNC-state transitions; bwPollTimeout
     /// is always 0 (flash work already completed inside the request).
-    pub fn get_status<S: DfuStorage>(&mut self, storage: &mut S) -> [u8; 6] {
+    pub(crate) fn get_status<S: DfuStorage>(&mut self, storage: &mut S) -> [u8; 6] {
         match self.state {
             DfuState::DnloadSync => {
                 // The chunk was programmed synchronously in dnload().
@@ -1028,12 +1027,12 @@ impl DfuMachine {
     }
 
     /// DFU_GETSTATE: the 1-byte state reply.
-    pub fn get_state(&self) -> u8 {
+    pub(crate) fn get_state(&self) -> u8 {
         self.state as u8
     }
 
     /// DFU_CLRSTATUS: leave `dfuERROR`. Invalid elsewhere (stall).
-    pub fn clr_status(&mut self) -> bool {
+    pub(crate) fn clr_status(&mut self) -> bool {
         if self.state == DfuState::Error {
             self.state = DfuState::DfuIdle;
             self.status = DfuStatus::Ok;
@@ -1046,7 +1045,7 @@ impl DfuMachine {
     /// DFU_ABORT: discard any transfer in progress, give flash up and
     /// return to `dfuIDLE`; the marker stays, so an unfinished download
     /// parks. Invalid in `dfuERROR` (stall; CLRSTATUS is the exit).
-    pub fn abort<S: DfuStorage>(&mut self, storage: &mut S) -> bool {
+    pub(crate) fn abort<S: DfuStorage>(&mut self, storage: &mut S) -> bool {
         if self.state == DfuState::Error {
             return false;
         }
@@ -1063,7 +1062,11 @@ impl DfuMachine {
     /// update is staged, and the metadata block is not served. Returns
     /// `Some(count)` to reply with `count` bytes (`count < buf.len()`
     /// is the short frame that ends the upload) or `None` to stall.
-    pub fn upload<S: DfuStorage>(&mut self, storage: &mut S, buf: &mut [u8]) -> Option<usize> {
+    pub(crate) fn upload<S: DfuStorage>(
+        &mut self,
+        storage: &mut S,
+        buf: &mut [u8],
+    ) -> Option<usize> {
         match self.state {
             DfuState::DfuIdle => {
                 self.upload_offset = 0;
@@ -1159,6 +1162,13 @@ mod tests {
     };
     use crate::memory_map::{METADATA_ADDR, SRAM_END};
     use std::vec::Vec;
+
+    impl DfuMachine {
+        /// The state as the typed enum; `get_state` is its wire form.
+        fn state(&self) -> DfuState {
+            self.state
+        }
+    }
 
     const BLOCK: usize = TRANSFER_SIZE;
     const APP: usize = APP_BASE as usize;

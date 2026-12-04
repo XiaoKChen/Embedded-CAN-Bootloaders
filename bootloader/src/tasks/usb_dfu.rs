@@ -168,13 +168,13 @@ async fn serve_setup(
 /// one cooperative executor `try_lock` is total; a failure would mean a guard
 /// was held across an await, so it fails closed (the machine maps it to a DFU
 /// status code).
-pub struct FlashDfuStorage {
+struct FlashDfuStorage {
     flash: &'static crate::FlashMutex,
 }
 
 impl FlashDfuStorage {
     /// Storage over the shared flash driver.
-    pub fn new(flash: &'static crate::FlashMutex) -> Self {
+    fn new(flash: &'static crate::FlashMutex) -> Self {
         Self { flash }
     }
 

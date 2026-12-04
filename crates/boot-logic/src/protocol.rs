@@ -390,16 +390,6 @@ impl Engine {
         }
     }
 
-    /// Convenience wrapper for a frame received while no other transport
-    /// owns flash: `handle(Event::Frame {..})` with `flash_locked` false.
-    pub fn handle_frame(&mut self, id: u16, data: &[u8]) -> Output {
-        self.handle(Event::Frame {
-            id,
-            data,
-            flash_locked: false,
-        })
-    }
-
     /// True from an accepted SIZE until the session is back in `Idle` or
     /// `Greeted` (the C++ `can_update_owns_flash`): the span in which the
     /// session may erase and program, and no other transport may.
@@ -776,6 +766,17 @@ mod tests {
 
     const CMD_ID: u16 = 0x79E;
     const F: u8 = FILL;
+
+    impl Engine {
+        /// A frame received while no other transport owns flash.
+        fn handle_frame(&mut self, id: u16, data: &[u8]) -> Output {
+            self.handle(Event::Frame {
+                id,
+                data,
+                flash_locked: false,
+            })
+        }
+    }
 
     fn engine() -> Engine {
         Engine::new(CMD_ID)

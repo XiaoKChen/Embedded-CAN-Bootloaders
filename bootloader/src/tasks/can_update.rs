@@ -31,8 +31,9 @@
 //!              refuses SIZE/ERASE/DATA/VERIFY. RX is ticker-paced
 //!              polling (see [`CAN_RX_POLL`]); flash P/E and the bounded CAN TX poll are the
 //!              plan's two documented blocking exceptions.
-//! Errors:      CAN init failure: CAN-only mode resets back into the boot decision, parked mode
-//!              degrades to (USB + LED)-only (R35).
+//! Errors:      CAN init failure: CAN-only mode resets back into the boot decision; parked mode
+//!              retries every `CAN_REINIT_INTERVAL` while USB DFU and the LED keep running
+//!              (R35, the C++ parked loop).
 //! Depends on:  `boot_logic`, `drivers::can0`, `FlashMutex`, `flash_read`.
 //! See also:    `main.rs`; `tasks/usb_dfu.rs`; docs/plan.md §4; SPEC §2.3.
 //!
@@ -74,6 +75,10 @@ const ERASED_WORD: [u8; 4] = [0xFF; 4];
 /// CRC-32 at 48 MHz, so the LED blink never visibly stalls during VERIFY.
 const CRC_CHUNK: usize = 256;
 
+/// How often parked mode retries a failed CAN0 bring-up (the C++
+/// `CAN_REINIT_INTERVAL_MS`).
+const CAN_REINIT_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Awaited before terminal resets so the probe-rs host drains the RTT
 /// buffer and the last log line survives.
 const RTT_FLUSH_DELAY: Duration = Duration::from_millis(50);
@@ -86,8 +91,9 @@ pub enum EntryMode {
     /// `VBTBKR[4]` CAN magic: CAN is the only transport; a board that
     /// cannot bring CAN up is useless here → reset on init failure (R35).
     CanOnly,
-    /// Double-tap magic or no valid app: recovery mode. CAN failure
-    /// degrades to LED-only parking; never a dead board (R35).
+    /// Double-tap magic or no valid app: recovery mode. A CAN bring-up
+    /// failure is retried while USB DFU and the LED keep running; never a
+    /// dead board (R35).
     Parked,
 }
 
@@ -192,29 +198,27 @@ pub async fn run(mode: EntryMode, flash: &'static FlashMutex, config: &'static D
     // dfu_config guarantees IDs ≤ 0x7FF, so `new` cannot fail here.
     let cmd_id = StandardId::new(config.cmd_id).unwrap_or(StandardId::ZERO);
     let reply_id = StandardId::new(config.reply_id).unwrap_or(StandardId::ZERO);
-    let mut can = match Can0::init(Bitrate::Kbit250, cmd_id) {
-        Ok(can) => can,
-        Err(err) => match mode {
-            EntryMode::CanOnly => {
-                // R35: reset back into the normal boot decision.
-                error!(
-                    "can_update: CAN init failed ({}) in CAN-only mode — resetting",
-                    err
-                );
-                Timer::after(RTT_FLUSH_DELAY).await;
-                cortex_m::peripheral::SCB::sys_reset();
-            }
-            EntryMode::Parked => {
-                error!(
-                    "can_update: CAN init failed ({}) — parked without CAN (R35)",
-                    err
-                );
-                // R35: degrade — park this task forever (the LED task keeps
-                // fading; recovery is an external reset). Typed as `Can0`
-                // only to satisfy the match: the future never resolves.
-                core::future::pending().await
-            }
-        },
+    let mut can = loop {
+        match Can0::init(Bitrate::Kbit250, cmd_id) {
+            Ok(can) => break can,
+            Err(err) => match mode {
+                EntryMode::CanOnly => {
+                    // R35: reset back into the normal boot decision.
+                    error!(
+                        "can_update: CAN init failed ({}) in CAN-only mode — resetting",
+                        err
+                    );
+                    Timer::after(RTT_FLUSH_DELAY).await;
+                    cortex_m::peripheral::SCB::sys_reset();
+                }
+                EntryMode::Parked => {
+                    // R35: USB DFU and the LED keep running; CAN comes back
+                    // as soon as a bring-up succeeds (C++ parked loop).
+                    warn!("can_update: CAN init failed ({}) — retrying", err);
+                    Timer::after(CAN_REINIT_INTERVAL).await;
+                }
+            },
+        }
     };
 
     let mut session = Session {

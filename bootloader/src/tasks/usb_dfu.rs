@@ -7,8 +7,9 @@
 //! module is the adapter between them and the flash driver.
 //!
 //! Owns:        the control-transfer sequencing on EP0 (SETUP, data stage, status stage), the
-//!              flash-backed [`DfuStorage`] implementation, the LED interval changes and the
-//!              DETACH → drain → reset flow (SPEC §6.1).
+//!              flash-backed [`DfuStorage`] implementation, the DFU side of the flash-owner
+//!              latch (`crate::FLASH_OWNER`) with its idle timeout, the LED interval changes
+//!              and the DETACH → drain → reset flow (SPEC §6.1).
 //! Not here:    descriptors, request decoding and the DFU state machine (`boot_logic::dfu`);
 //!              the USBFS register layer (`drivers/usbfs.rs`); flash sequencing
 //!              (`drivers/flash_lp.rs`); the CAN session (`tasks/can_update.rs`); spawning
@@ -18,9 +19,12 @@
 //!              (`can_update::mark_update_pending`, `can_update::commit_image`), so a reset at
 //!              any instant leaves the old image intact or the board parked.
 //! Concurrency: flash is the shared `FlashMutex`; flash work runs inline in the control request.
-//!              No device-side timeouts by design: the device is a server parked on host
-//!              commands, and the host owns every retry/timeout budget. The only exits are the
-//!              DETACH reset and an external reset.
+//!              Across awaits a download keeps flash through `crate::FLASH_OWNER`
+//!              (`FlashOwner::Dfu`), taken at block 0 and given up by `boot_logic::dfu` at the
+//!              manifest, abort, any failure, bus reset and configuration change, and by this
+//!              task when VBUS goes or no block was accepted for `FLASH_OWNER_IDLE_TIMEOUT`.
+//!              That is the one device-side timeout: otherwise the device is a server parked
+//!              on host commands. The only exits are the DETACH reset and an external reset.
 //! Errors:      a request `boot_logic::dfu` does not serve stalls EP0; flash failures reach the
 //!              host as DFU status codes.
 //! Depends on:  `drivers::usbfs`, `boot_logic`, `flash_read`, `drivers::flash_lp`, `tasks::led`
@@ -41,18 +45,20 @@
 //!   unit and the record.
 
 use boot_logic::dfu::{
-    self, Accepted, DfuDevice, DfuStorage, StorageError, TRANSFER_SIZE, USB_PID, USB_VID,
+    self, Accepted, BeginError, DfuDevice, DfuStorage, StorageError, TRANSFER_SIZE, USB_PID,
+    USB_VID,
 };
 use boot_logic::dfu_config::DfuConfig;
 use boot_logic::image_meta::{ImageRead, ReadError, VECTOR_UNIT_LEN};
 use boot_logic::memory_map::{APP_BASE, FLASH_BLOCK_SIZE};
-use embassy_time::{Duration, Timer};
+use embassy_time::{with_deadline, Duration, Instant, Timer};
 
 use crate::drivers::flash_lp::{FlashError, FlashLp, DATA_FLASH_BASE};
 use crate::drivers::usbfs::{Event, Usbfs, EP0_MAX_PACKET_SIZE};
 use crate::flash_read::CodeFlashReader;
 use crate::tasks::can_update::{commit_image, mark_update_pending};
 use crate::tasks::led;
+use crate::{FlashOwner, FLASH_OWNER, FLASH_OWNER_IDLE_TIMEOUT};
 
 const _: () = assert!(
     EP0_MAX_PACKET_SIZE == dfu::EP0_MAX_PACKET_SIZE,
@@ -68,6 +74,9 @@ const DETACH_DRAIN: Duration = Duration::from_millis(100);
 struct Device {
     dfu: DfuDevice<'static>,
     storage: FlashDfuStorage,
+    /// When the last download block was accepted (the C++
+    /// `dfu_last_block_ms`): the flash-owner idle timeout counts from here.
+    last_block: Instant,
     /// DFU_DETACH accepted: drain and reset.
     detach: bool,
 }
@@ -130,6 +139,7 @@ async fn serve_setup(
     };
     match accepted {
         Accepted::Plain => {}
+        Accepted::Block => device.last_block = Instant::now(),
         // C++ parity: `tud_mount_cb` / `tud_umount_cb`.
         Accepted::Mounted => led::set_blink_interval(led::BLINK_MOUNTED_MS),
         Accepted::Unmounted => led::set_blink_interval(led::BLINK_NOT_MOUNTED_MS),
@@ -187,9 +197,27 @@ impl ImageRead for FlashDfuStorage {
 }
 
 impl DfuStorage for FlashDfuStorage {
-    fn begin_update(&mut self) -> Result<(), StorageError> {
+    fn begin_update(&mut self) -> Result<(), BeginError> {
+        // The C++ `tud_dfu_download_cb` block 0: a new download drops what
+        // an earlier one held, then is refused while a CAN session owns flash.
+        FLASH_OWNER.release(FlashOwner::Dfu);
+        if !FLASH_OWNER.try_take(FlashOwner::Dfu) {
+            return Err(BeginError::Busy);
+        }
         // Blocking: see `mark_update_pending` (about 0.3 s at most).
         self.with_flash(mark_update_pending)
+            .map_err(|StorageError| BeginError::Flash)
+    }
+
+    fn owns_flash(&self) -> bool {
+        FLASH_OWNER.held_by(FlashOwner::Dfu)
+    }
+
+    // Called from every failure path of the machine: one copy, not one per
+    // call site (size).
+    #[inline(never)]
+    fn release_flash(&mut self) {
+        FLASH_OWNER.release(FlashOwner::Dfu);
     }
 
     fn erase_block(&mut self, block: u32) -> Result<(), StorageError> {
@@ -245,6 +273,7 @@ pub async fn run(
     let mut device = Device {
         dfu: DfuDevice::new(config),
         storage: FlashDfuStorage::new(flash),
+        last_block: Instant::MIN,
         detach: false,
     };
     let mut buf = [0u8; TRANSFER_SIZE];
@@ -258,7 +287,20 @@ pub async fn run(
     );
 
     loop {
-        match usb.next_event().await {
+        // A download that goes silent must not lock the CAN transport out
+        // until a reset (the C++ `flash_ownership_timeouts`). Nothing is
+        // erased; the marker keeps the board parked until an update completes.
+        let idle_deadline = if device.storage.owns_flash() {
+            device.last_block + FLASH_OWNER_IDLE_TIMEOUT
+        } else {
+            Instant::MAX
+        };
+        let Ok(event) = with_deadline(idle_deadline, usb.next_event()).await else {
+            warn!("usb_dfu: download stalled — flash released");
+            device.storage.release_flash();
+            continue;
+        };
+        match event {
             Event::Setup(raw) => {
                 serve_setup(&mut usb, &mut device, &mut buf, raw).await;
                 if device.detach {
@@ -271,10 +313,12 @@ pub async fn run(
                     cortex_m::peripheral::SCB::sys_reset();
                 }
             }
-            Event::Reset => device.dfu.bus_reset(),
+            Event::Reset => device.dfu.bus_reset(&mut device.storage),
             Event::PowerDetected => usb.enable(),
             Event::PowerRemoved => {
                 usb.disable();
+                // A download cut off by unplug never completes.
+                device.storage.release_flash();
                 // C++ parity: `tud_umount_cb`.
                 led::set_blink_interval(led::BLINK_NOT_MOUNTED_MS);
             }

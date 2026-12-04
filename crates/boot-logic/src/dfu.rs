@@ -58,8 +58,9 @@
 //! The scheme of the C++ `tud_dfu_download_cb`, `tud_dfu_manifest_cb` and `dfu_commit_image`
 //! (`main.c`), with one flash block per DNLOAD instead of 64 bytes:
 //!
-//! - the first block puts the update-in-progress marker in place
-//!   ([`DfuStorage::begin_update`]) before its erase; a failure is `errERASE`;
+//! - block 0 takes flash for the download and puts the update-in-progress marker in place
+//!   ([`DfuStorage::begin_update`]) before its erase. While the CAN transport owns flash it
+//!   fails with `errWRITE`, before any flash access; a marker failure is `errERASE`;
 //! - blocks must then arrive in order and full-size except the last: wValue is the block
 //!   number, and a block that is not the next one — repeated, skipped, or following a short
 //!   one — is `errADDRESS`. Block 0 always starts a new download;
@@ -73,9 +74,19 @@
 //!   is `errFIRMWARE`, a CRC mismatch `errVERIFY`, a failed program `errWRITE`; nothing is
 //!   committed then, the marker stays, and the board parks until an update completes.
 //!
+//! # Flash ownership
+//!
+//! The download owns flash ([`DfuStorage::owns_flash`]; the C++ `dfu_owns_flash`) from block 0
+//! until the manifest has run (passed or failed), DFU_ABORT, any failure, a USB bus reset or a
+//! change of configuration. The caller also takes it away
+//! ([`DfuStorage::release_flash`]) when VBUS goes and when no block was accepted for the
+//! ownership timeout. A block other than 0 that arrives without ownership is `errADDRESS`, a
+//! manifest `errNOTDONE`; neither touches flash.
+//!
 //! Further guards (SPEC §6.3):
 //!
 //! - zero-length download (DNLOAD(0) straight from dfuIDLE) → `dfuERROR`;
+//! - every failure enters `dfuERROR` and gives flash up;
 //! - writes beyond `APP_SLOT_SIZE` (119 blocks) → `errADDRESS`, which also keeps the metadata
 //!   block out of `erase_block` / `program` reach entirely.
 
@@ -413,10 +424,14 @@ impl<'a> Iterator for InPackets<'a> {
 pub enum Accepted {
     /// Nothing further.
     Plain,
-    /// SET_CONFIGURATION selected the configuration (C++ `tud_mount_cb`).
+    /// SET_CONFIGURATION newly selected the configuration (C++
+    /// `tud_mount_cb`).
     Mounted,
-    /// SET_CONFIGURATION(0) (C++ `tud_umount_cb`).
+    /// SET_CONFIGURATION(0) left it (C++ `tud_umount_cb`).
     Unmounted,
+    /// A download block was accepted: the ownership timeout starts over (the
+    /// C++ `dfu_last_block_ms`).
+    Block,
     /// DFU_DETACH: let the status stage drain, then reset (SPEC §6.1).
     Detach,
 }
@@ -449,9 +464,10 @@ impl<'a> DfuDevice<'a> {
         }
     }
 
-    /// USB bus reset = the host re-enumerated; a half-done session is void.
-    pub fn bus_reset(&mut self) {
-        self.machine.bus_reset();
+    /// USB bus reset = the host re-enumerated; a half-done session is void
+    /// and gives flash up.
+    pub fn bus_reset<S: DfuStorage>(&mut self, storage: &mut S) {
+        self.machine.bus_reset(storage);
         self.configured = false;
         self.alt = 0;
         self.connected = false;
@@ -587,7 +603,14 @@ impl<'a> DfuDevice<'a> {
                 if !configured && req.value != 0 {
                     return None;
                 }
+                // TinyUSB acts on a change only (`process_control_request`).
+                if configured == self.configured {
+                    return Some(Accepted::Plain);
+                }
                 self.configured = configured;
+                // Every (re)enumeration ends a download (the C++
+                // `tud_mount_cb` / `tud_umount_cb`).
+                storage.release_flash();
                 return Some(if configured {
                     Accepted::Mounted
                 } else {
@@ -604,9 +627,15 @@ impl<'a> DfuDevice<'a> {
             },
             // One erase + one program per full chunk, inside the request,
             // like the C++'s `tud_dfu_download_cb`.
-            (CLASS_INTERFACE, DFU_DNLOAD) => self.machine.dnload(storage, req.value, data),
+            (CLASS_INTERFACE, DFU_DNLOAD) => {
+                let accepted = self.machine.dnload(storage, req.value, data);
+                if accepted && !data.is_empty() {
+                    return Some(Accepted::Block);
+                }
+                accepted
+            }
             (CLASS_INTERFACE, DFU_CLRSTATUS) => self.machine.clr_status(),
-            (CLASS_INTERFACE, DFU_ABORT) => self.machine.abort(),
+            (CLASS_INTERFACE, DFU_ABORT) => self.machine.abort(storage),
             (CLASS_INTERFACE, DFU_DETACH) => return Some(Accepted::Detach),
             _ => false,
         };
@@ -635,6 +664,16 @@ pub const DATA_FLASH_SIZE: u32 = 8 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StorageError;
 
+/// Why [`DfuStorage::begin_update`] refused to start a download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BeginError {
+    /// The other update transport owns flash (reported as `errWRITE`). No
+    /// flash access was made.
+    Busy,
+    /// The update marker could not be put in place (reported as `errERASE`).
+    Flash,
+}
+
 /// Which memory the host is addressing = the interface alt setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DfuAlt {
@@ -656,11 +695,25 @@ pub enum DfuAlt {
 /// base. `erase_block` and `program` address the app slot only, from
 /// `APP_BASE`: the machine never reaches the metadata block through them.
 pub trait DfuStorage: ImageRead {
-    /// Start an update: leave the update-in-progress marker programmed and
-    /// the record area blank (`image_meta::update_start_plan`; the C++
-    /// `flash_mark_update_pending`). Called before the first app-slot erase
-    /// of every download.
-    fn begin_update(&mut self) -> Result<(), StorageError>;
+    /// Start a download, at its block 0 (the C++ `tud_dfu_download_cb`):
+    /// give up any ownership a previous download left, take flash for this
+    /// one, then leave the update-in-progress marker programmed and the
+    /// record area blank (`image_meta::update_start_plan`; the C++
+    /// `flash_mark_update_pending`) — before the first app-slot erase.
+    ///
+    /// # Errors
+    /// [`BeginError::Busy`] while the other update transport owns flash,
+    /// before any flash access; [`BeginError::Flash`] when the marker could
+    /// not be put in place.
+    fn begin_update(&mut self) -> Result<(), BeginError>;
+
+    /// True while this download owns flash: [`Self::begin_update`]
+    /// succeeded and nothing released it since. The machine erases,
+    /// programs and commits only then.
+    fn owns_flash(&self) -> bool;
+
+    /// Give flash up, if this download owns it.
+    fn release_flash(&mut self);
 
     /// Erase app-slot block `block` (< [`APP_BLOCK_COUNT`]).
     fn erase_block(&mut self, block: u32) -> Result<(), StorageError>;
@@ -717,7 +770,8 @@ pub enum DfuStatus {
     Ok = 0x00,
     /// Write to an unsupported target (download on `@DataFlash`).
     ErrTarget = 0x01,
-    /// A block, the vector unit or the record failed to program.
+    /// A block, the vector unit or the record failed to program; or a
+    /// download started while the other update transport owns flash.
     ErrWrite = 0x03,
     /// A block erase failed, or the update marker could not be put in place.
     ErrErase = 0x04,
@@ -725,9 +779,12 @@ pub enum DfuStatus {
     /// received.
     ErrVerify = 0x07,
     /// A download block that is not the next one (repeated, skipped, after
-    /// a short block, not starting at block 0), or a write beyond the app
-    /// slot (oversize image, SPEC §6.3).
+    /// a short block, not starting at block 0), one that arrives after the
+    /// download lost flash, or a write beyond the app slot (oversize image,
+    /// SPEC §6.3).
     ErrAddress = 0x08,
+    /// Manifest of a download that no longer owns flash.
+    ErrNotDone = 0x09,
     /// Manifest: the image's size, initial SP or entry point is out of bounds.
     ErrFirmware = 0x0A,
     /// Request invalid in the current state (incl. the zero-length
@@ -794,7 +851,8 @@ impl DfuMachine {
     }
 
     /// USB bus reset: the host re-enumerated; void any session.
-    pub fn bus_reset(&mut self) {
+    pub fn bus_reset<S: DfuStorage>(&mut self, storage: &mut S) {
+        storage.release_flash();
         *self = Self::new();
     }
 
@@ -806,16 +864,14 @@ impl DfuMachine {
         match self.state {
             // SPEC §6.3 guard: a zero-length download (no data phase at all)
             // is an error, never a manifest.
-            DfuState::DfuIdle if data.is_empty() => self.fail(DfuStatus::ErrStalledPkt),
-            // A download starts at block 0 only.
-            DfuState::DfuIdle if block != 0 => self.fail(DfuStatus::ErrAddress),
+            DfuState::DfuIdle if data.is_empty() => self.fail(storage, DfuStatus::ErrStalledPkt),
             DfuState::DnloadIdle if data.is_empty() => {
                 // Download complete; manifest on the GETSTATUS poll.
                 self.state = DfuState::ManifestSync;
                 true
             }
             DfuState::DfuIdle | DfuState::DnloadIdle => self.write_chunk(storage, block, data),
-            _ => self.fail(DfuStatus::ErrStalledPkt),
+            _ => self.fail(storage, DfuStatus::ErrStalledPkt),
         }
     }
 
@@ -823,18 +879,20 @@ impl DfuMachine {
     /// `tud_dfu_download_cb`).
     fn write_chunk<S: DfuStorage>(&mut self, storage: &mut S, block: u16, data: &[u8]) -> bool {
         if self.alt != DfuAlt::CodeFlash {
-            return self.fail(DfuStatus::ErrTarget);
+            return self.fail(storage, DfuStatus::ErrTarget);
         }
         if data.len() > TRANSFER_SIZE {
             // Host exceeded its own advertised wTransferSize.
-            return self.fail(DfuStatus::ErrStalledPkt);
+            return self.fail(storage, DfuStatus::ErrStalledPkt);
         }
         if block == 0 {
-            // Block 0 always starts a new download. The marker before any
-            // app byte changes: until it is in place the board still boots,
-            // or parks, as before.
-            if storage.begin_update().is_err() {
-                return self.fail(DfuStatus::ErrErase);
+            // Block 0 always starts a new download. Flash ownership, then
+            // the marker, before any app byte changes: until the marker is
+            // in place the board still boots, or parks, as before.
+            match storage.begin_update() {
+                Ok(()) => {}
+                Err(BeginError::Busy) => return self.fail(storage, DfuStatus::ErrWrite),
+                Err(BeginError::Flash) => return self.fail(storage, DfuStatus::ErrErase),
             }
             self.received_len = 0;
             self.received_crc = Crc32::new();
@@ -842,12 +900,16 @@ impl DfuMachine {
         // Lossless: ≤ TRANSFER_SIZE (2048), checked above.
         let len = data.len() as u32;
         let offset = self.received_len;
-        // Out of order, repeated, after a short block (the stream no longer
+        // Not this download's flash (no block 0 yet, or ownership ended);
+        // out of order, repeated, after a short block (the stream no longer
         // maps onto erase blocks), or past the 119-block app slot — the
         // SPEC §6.3 oversize guard, which also fences the metadata block off
         // from downloads. `offset` ≤ `APP_SLOT_SIZE` always.
-        if offset != u32::from(block) * FLASH_BLOCK_SIZE || len > APP_SLOT_SIZE - offset {
-            return self.fail(DfuStatus::ErrAddress);
+        if !storage.owns_flash()
+            || offset != u32::from(block) * FLASH_BLOCK_SIZE
+            || len > APP_SLOT_SIZE - offset
+        {
+            return self.fail(storage, DfuStatus::ErrAddress);
         }
 
         // Pad the tail to the 8-byte write unit with 0xFF (the erased-
@@ -859,7 +921,7 @@ impl DfuMachine {
         self.window[data.len()..padded].fill(0xFF);
 
         if storage.erase_block(u32::from(block)).is_err() {
-            return self.fail(DfuStatus::ErrErase);
+            return self.fail(storage, DfuStatus::ErrErase);
         }
         // The first block leaves its vector unit erased and keeps it for
         // the commit (the C++ `dfu_program_block`): the SP word reads erased
@@ -871,7 +933,7 @@ impl DfuMachine {
         }
         // Lossless: 0 or 8.
         if !body.is_empty() && storage.program(offset + held_back as u32, body).is_err() {
-            return self.fail(DfuStatus::ErrWrite);
+            return self.fail(storage, DfuStatus::ErrWrite);
         }
         self.received_crc.update(data);
         self.received_len = offset + len;
@@ -891,11 +953,15 @@ impl DfuMachine {
             DfuState::ManifestSync => {
                 // The manifest runs here, synchronously (blocking
                 // exception: one CRC read-back pass over the image).
-                match self.manifest(storage) {
+                let status = self.manifest(storage);
+                // The download is over either way (the C++
+                // `tud_dfu_manifest_cb`).
+                storage.release_flash();
+                match status {
                     // bitManifestationTolerant: straight back to idle.
                     DfuStatus::Ok => self.state = DfuState::DfuIdle,
                     status => {
-                        self.fail(status);
+                        self.fail(storage, status);
                     }
                 }
             }
@@ -920,12 +986,14 @@ impl DfuMachine {
         }
     }
 
-    /// DFU_ABORT: discard any transfer in progress and return to
-    /// `dfuIDLE`. Invalid in `dfuERROR` (stall; CLRSTATUS is the exit).
-    pub fn abort(&mut self) -> bool {
+    /// DFU_ABORT: discard any transfer in progress, give flash up and
+    /// return to `dfuIDLE`; the marker stays, so an unfinished download
+    /// parks. Invalid in `dfuERROR` (stall; CLRSTATUS is the exit).
+    pub fn abort<S: DfuStorage>(&mut self, storage: &mut S) -> bool {
         if self.state == DfuState::Error {
             return false;
         }
+        storage.release_flash();
         self.state = DfuState::DfuIdle;
         self.received_len = 0;
         self.upload_offset = 0;
@@ -943,7 +1011,7 @@ impl DfuMachine {
             }
             DfuState::UploadIdle => {}
             _ => {
-                self.fail(DfuStatus::ErrStalledPkt);
+                self.fail(storage, DfuStatus::ErrStalledPkt);
                 return None;
             }
         }
@@ -965,7 +1033,7 @@ impl DfuMachine {
                 DfuAlt::DataFlash => storage.read_data_flash(self.upload_offset, chunk).is_ok(),
             };
             if !read {
-                self.fail(DfuStatus::ErrStalledPkt);
+                self.fail(storage, DfuStatus::ErrStalledPkt);
                 return None;
             }
             want
@@ -983,6 +1051,9 @@ impl DfuMachine {
     /// anything but `Ok` committed nothing, or — `errWRITE` — left the
     /// commit unfinished, which parks the board just the same.
     fn manifest<S: DfuStorage>(&mut self, storage: &mut S) -> DfuStatus {
+        if !storage.owns_flash() {
+            return DfuStatus::ErrNotDone; // the download already ended
+        }
         let image_crc = self.received_crc.clone().finalize();
         match check_staged(storage, &self.vector_unit, self.received_len, image_crc) {
             Ok(()) => {}
@@ -1000,8 +1071,10 @@ impl DfuMachine {
     }
 
     /// Enter `dfuERROR` with `status` (keeping the *first* failure's
-    /// code if already there) and report "stall".
-    fn fail(&mut self, status: DfuStatus) -> bool {
+    /// code if already there), give flash up (the C++ `dfu_session_fail`)
+    /// and report "stall".
+    fn fail<S: DfuStorage>(&mut self, storage: &mut S, status: DfuStatus) -> bool {
+        storage.release_flash();
         if self.state != DfuState::Error {
             self.status = status;
         }
@@ -1043,6 +1116,10 @@ mod tests {
         /// erased block (`0xFF`) is told from an untouched one.
         flash: Vec<u8>,
         data_flash: Vec<u8>,
+        /// The download under test owns flash.
+        owner: bool,
+        /// The CAN transport owns flash.
+        can_owns: bool,
         fail_begin: bool,
         fail_erase: bool,
         fail_program: bool,
@@ -1056,6 +1133,8 @@ mod tests {
             Self {
                 flash: vec![0u8; CODE_FLASH_SIZE as usize],
                 data_flash: (0..DATA_FLASH_SIZE).map(|i| (i % 251) as u8).collect(),
+                owner: false,
+                can_owns: false,
                 fail_begin: false,
                 fail_erase: false,
                 fail_program: false,
@@ -1110,9 +1189,14 @@ mod tests {
     }
 
     impl DfuStorage for FakeStorage {
-        fn begin_update(&mut self) -> Result<(), StorageError> {
+        fn begin_update(&mut self) -> Result<(), BeginError> {
+            self.owner = false;
+            if self.can_owns {
+                return Err(BeginError::Busy);
+            }
+            self.owner = true;
             if self.fail_begin {
-                return Err(StorageError);
+                return Err(BeginError::Flash);
             }
             if !self.marker_present() || self.record().is_some() {
                 self.flash[META..].fill(0xFF);
@@ -1121,7 +1205,16 @@ mod tests {
             Ok(())
         }
 
+        fn owns_flash(&self) -> bool {
+            self.owner
+        }
+
+        fn release_flash(&mut self) {
+            self.owner = false;
+        }
+
         fn erase_block(&mut self, block: u32) -> Result<(), StorageError> {
+            assert!(self.owner, "erase without owning flash");
             if self.fail_erase {
                 return Err(StorageError);
             }
@@ -1137,6 +1230,7 @@ mod tests {
         }
 
         fn program(&mut self, offset: u32, data: &[u8]) -> Result<(), StorageError> {
+            assert!(self.owner, "program without owning flash");
             if self.fail_program {
                 return Err(StorageError);
             }
@@ -1172,6 +1266,7 @@ mod tests {
             image_size: u32,
             image_crc32: u32,
         ) -> Result<(), StorageError> {
+            assert!(self.owner, "commit without owning flash");
             if self.fail_commit {
                 return Err(StorageError);
             }
@@ -1320,7 +1415,7 @@ mod tests {
     fn clr_status_recovers_and_a_fresh_download_restarts_at_block_zero() {
         let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
         assert!(!m.dnload(&mut st, 0, &[])); // force dfuERROR
-        assert!(!m.abort(), "ABORT is invalid in dfuERROR");
+        assert!(!m.abort(&mut st), "ABORT is invalid in dfuERROR");
         assert!(m.clr_status());
         assert_eq!(m.state(), DfuState::DfuIdle);
         assert_eq!(m.status(), DfuStatus::Ok);
@@ -1332,7 +1427,7 @@ mod tests {
     fn abort_discards_the_download_and_the_next_one_restarts() {
         let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
         download(&mut m, &mut st, &[0x33; 2 * BLOCK]);
-        assert!(m.abort());
+        assert!(m.abort(&mut st));
         assert_eq!(m.state(), DfuState::DfuIdle);
         let image = valid_image(BLOCK);
         download(&mut m, &mut st, &image);
@@ -1348,7 +1443,7 @@ mod tests {
         let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
         let image = valid_image(3 * BLOCK);
         download(&mut m, &mut st, &image[..BLOCK]);
-        assert!(m.abort());
+        assert!(m.abort(&mut st));
         assert!(st.marker_present());
         assert_eq!(st.record(), None);
         assert_eq!(st.app(VECTOR_UNIT_LEN), [0xFF; VECTOR_UNIT_LEN]);
@@ -1365,7 +1460,7 @@ mod tests {
     fn retried_download_keeps_the_marker() {
         let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
         download(&mut m, &mut st, &valid_image(BLOCK));
-        assert!(m.abort());
+        assert!(m.abort(&mut st));
         let image = valid_image(BLOCK + 16);
         download(&mut m, &mut st, &image);
         assert!(st.marker_present());
@@ -1522,6 +1617,98 @@ mod tests {
         );
     }
 
+    /// Finding 3: block 0 fails with `errWRITE`, before any flash access,
+    /// while the CAN transport owns flash.
+    #[test]
+    fn download_refused_while_can_owns_flash() {
+        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+        st.can_owns = true;
+        assert!(!m.dnload(&mut st, 0, &valid_image(BLOCK)));
+        assert_eq!(m.status(), DfuStatus::ErrWrite);
+        assert_eq!(m.state(), DfuState::Error);
+        assert!(!st.owns_flash());
+        assert!(!st.marker_present() && st.erase_log.is_empty());
+    }
+
+    #[test]
+    fn download_owns_flash_until_the_manifest() {
+        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+        assert!(!st.owns_flash());
+        download(&mut m, &mut st, &valid_image(2 * BLOCK));
+        assert!(st.owns_flash());
+        assert!(m.dnload(&mut st, 0, &[]));
+        assert!(st.owns_flash(), "still owned until the manifest has run");
+        m.get_status(&mut st);
+        assert!(!st.owns_flash());
+        assert!(st.bootable());
+    }
+
+    #[test]
+    fn failed_manifest_releases_flash() {
+        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+        download(&mut m, &mut st, &image_with_vectors(BLOCK, 0, 0));
+        assert_manifest_fails(&mut m, &mut st, DfuStatus::ErrFirmware);
+        assert!(!st.owns_flash());
+    }
+
+    #[test]
+    fn abort_and_bus_reset_release_flash() {
+        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+        download(&mut m, &mut st, &valid_image(BLOCK));
+        assert!(m.abort(&mut st));
+        assert!(!st.owns_flash());
+
+        download(&mut m, &mut st, &valid_image(BLOCK));
+        m.bus_reset(&mut st);
+        assert!(!st.owns_flash());
+    }
+
+    #[test]
+    fn every_download_failure_releases_flash() {
+        // The marker could not be put in place.
+        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+        st.fail_begin = true;
+        assert!(!m.dnload(&mut st, 0, &[0u8; BLOCK]));
+        assert!(!st.owns_flash());
+
+        // A flash failure mid-download.
+        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+        download(&mut m, &mut st, &valid_image(BLOCK));
+        st.fail_program = true;
+        assert!(!m.dnload(&mut st, 1, &[0u8; BLOCK]));
+        assert!(!st.owns_flash());
+
+        // A block out of order.
+        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+        download(&mut m, &mut st, &valid_image(BLOCK));
+        assert!(!m.dnload(&mut st, 5, &[0u8; BLOCK]));
+        assert!(!st.owns_flash());
+
+        // A request invalid mid-download.
+        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+        download(&mut m, &mut st, &valid_image(BLOCK));
+        assert!(m.upload(&mut st, &mut [0u8; 64]).is_none());
+        assert!(!st.owns_flash());
+    }
+
+    /// Once ownership ended (the caller's timeout, VBUS removal) the next
+    /// block is `errADDRESS` and a manifest `errNOTDONE`, without flash
+    /// access (the fake asserts ownership on every flash call).
+    #[test]
+    fn download_without_ownership_cannot_continue() {
+        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+        let image = valid_image(2 * BLOCK);
+        download(&mut m, &mut st, &image[..BLOCK]);
+        st.release_flash();
+        assert!(!m.dnload(&mut st, 1, &image[BLOCK..]));
+        assert_eq!(m.status(), DfuStatus::ErrAddress);
+
+        let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
+        download(&mut m, &mut st, &image);
+        st.release_flash();
+        assert_manifest_fails(&mut m, &mut st, DfuStatus::ErrNotDone);
+    }
+
     /// Block 0 in the middle of a download starts over, as in the C++.
     #[test]
     fn block_zero_restarts_the_download() {
@@ -1559,7 +1746,7 @@ mod tests {
     fn bus_reset_returns_to_idle_from_anywhere() {
         let (mut m, mut st) = (DfuMachine::new(), FakeStorage::new());
         download(&mut m, &mut st, &[0x88; BLOCK]);
-        m.bus_reset();
+        m.bus_reset(&mut st);
         assert_eq!(m.state(), DfuState::DfuIdle);
         assert_eq!(m.status(), DfuStatus::Ok);
         assert_eq!(m.received_len(), 0);
@@ -1836,19 +2023,11 @@ mod tests {
             assert!(request(&mut device, &mut st, set_alt).is_some());
             assert_eq!(request(&mut device, &mut st, get_alt), Some(vec![1]));
 
-            device.bus_reset();
+            device.bus_reset(&mut st);
             assert!(!device.connected());
             assert_eq!(request(&mut device, &mut st, get_config), Some(vec![0]));
             assert!(device.connected());
             assert_eq!(request(&mut device, &mut st, get_alt), Some(vec![0]));
-
-            let req = device
-                .setup(setup_bytes(0, REQ_SET_CONFIGURATION, 0, 0, 0))
-                .expect("decoded");
-            assert_eq!(
-                device.control_out(&mut st, &req, &[]),
-                Some(Accepted::Unmounted)
-            );
         }
 
         #[test]
@@ -1860,7 +2039,7 @@ mod tests {
                 .expect("decoded");
             assert_eq!(
                 device.control_out(&mut st, &req, &[0xA5; 16]),
-                Some(Accepted::Plain)
+                Some(Accepted::Block)
             );
             assert_eq!(device.received_len(), 16);
             let get_status = setup_bytes(IN | 0x21, DFU_GETSTATUS, 0, 0, 6);
@@ -1873,6 +2052,54 @@ mod tests {
                 request(&mut device, &mut st, get_state),
                 Some(vec![DfuState::DnloadIdle as u8])
             );
+        }
+
+        /// Every (re)enumeration ends a download (the C++ `tud_mount_cb` and
+        /// `tud_umount_cb`), and only a change of configuration counts.
+        #[test]
+        fn configuration_change_releases_flash() {
+            let config = DfuConfig::default();
+            let (mut device, mut st) = (DfuDevice::new(&config), FakeStorage::new());
+            let set_configuration = |device: &mut DfuDevice, st: &mut FakeStorage, value| {
+                let req = device
+                    .setup(setup_bytes(0, REQ_SET_CONFIGURATION, value, 0, 0))
+                    .expect("decoded");
+                device.control_out(st, &req, &[])
+            };
+            assert_eq!(
+                set_configuration(&mut device, &mut st, 0),
+                Some(Accepted::Plain)
+            );
+            assert_eq!(
+                set_configuration(&mut device, &mut st, 1),
+                Some(Accepted::Mounted)
+            );
+
+            st.owner = true;
+            assert_eq!(
+                set_configuration(&mut device, &mut st, 1),
+                Some(Accepted::Plain)
+            );
+            assert!(
+                st.owns_flash(),
+                "the same configuration again changes nothing"
+            );
+            assert_eq!(
+                set_configuration(&mut device, &mut st, 0),
+                Some(Accepted::Unmounted)
+            );
+            assert!(!st.owns_flash());
+
+            st.owner = true;
+            assert_eq!(
+                set_configuration(&mut device, &mut st, 1),
+                Some(Accepted::Mounted)
+            );
+            assert!(!st.owns_flash());
+
+            st.owner = true;
+            device.bus_reset(&mut st);
+            assert!(!st.owns_flash());
         }
 
         #[test]

@@ -22,20 +22,11 @@ $Out = 'out'
 # boot_logic::memory_map::BOOT_SIZE; .github/workflows/ci.yml SIZE_GATE_BYTES.
 $BootGateBytes = 16384
 # OFS0/OFS1/Security-MPU option bytes, flash 0x400..0x43F, byte-identical to the stock
-# bootloader dump (bootloader/src/ofs.rs). Must equal EXPECTED_OFS_HEX in
-# .github/workflows/ci.yml.
+# bootloader dump (bootloader/src/ofs.rs). The expected bytes are the hex digits of
+# scripts/expected-ofs.txt, which CI reads too; its line breaks carry no meaning.
 $OfsOffset = 0x400
 $OfsLength = 64
-$ExpectedOfsHex = -join @(
-    'ffffffffdfceffff'
-    'fcffff00ffffff00'
-    'fcffff00ffffff00'
-    'fcffff00ffffff00'
-    'fcff0f20ffff0f20'
-    'fcff7f40ffff7f40'
-    'fcff0d40ffff0d40'
-    'ffffffffffffffff'
-)
+$ExpectedOfsHex = (Get-Content -Raw 'scripts/expected-ofs.txt') -replace '\s', ''
 $Host_ = (& rustc -vV | Select-String '^host: ').Line -replace '^host: ', ''
 $Sysroot = (& rustc --print sysroot).Trim()
 $BinDir = Join-Path $Sysroot "lib\rustlib\$Host_\bin"

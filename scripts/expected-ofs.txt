@@ -1,0 +1,8 @@
+ffffffffdfceffff
+fcffff00ffffff00
+fcffff00ffffff00
+fcffff00ffffff00
+fcff0f20ffff0f20
+fcff7f40ffff7f40
+fcff0d40ffff0d40
+ffffffffffffffff

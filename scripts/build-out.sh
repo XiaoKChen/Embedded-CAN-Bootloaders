@@ -24,19 +24,11 @@ OUT=out
 # boot_logic::memory_map::BOOT_SIZE; .github/workflows/ci.yml SIZE_GATE_BYTES.
 BOOT_GATE_BYTES=16384
 # OFS0/OFS1/Security-MPU option bytes, flash 0x400..0x43F, byte-identical to the stock
-# bootloader dump (bootloader/src/ofs.rs). Must equal EXPECTED_OFS_HEX in
-# .github/workflows/ci.yml.
+# bootloader dump (bootloader/src/ofs.rs). The expected bytes are the hex digits of
+# scripts/expected-ofs.txt, which CI reads too; its line breaks carry no meaning.
 OFS_OFFSET=1024
 OFS_LEN=64
-EXPECTED_OFS_HEX="\
-ffffffffdfceffff\
-fcffff00ffffff00\
-fcffff00ffffff00\
-fcffff00ffffff00\
-fcff0f20ffff0f20\
-fcff7f40ffff7f40\
-fcff0d40ffff0d40\
-ffffffffffffffff"
+EXPECTED_OFS_HEX="$(tr -d ' \r\n' < scripts/expected-ofs.txt)"
 HOST="$(rustc -vV | sed -n 's/host: //p')"
 OBJCOPY="$(rustc --print sysroot)/lib/rustlib/$HOST/bin/llvm-objcopy"
 SIZE="$(rustc --print sysroot)/lib/rustlib/$HOST/bin/llvm-size"

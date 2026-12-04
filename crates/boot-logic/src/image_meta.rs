@@ -36,7 +36,9 @@
 //! See also:    `protocol.rs` (VERIFY commit decision).
 
 use crate::crc32::{crc32, Crc32};
-use crate::memory_map::{APP_BASE, APP_SLOT_SIZE, METADATA_ADDR, SRAM_BASE, SRAM_END};
+use crate::memory_map::{
+    APP_BASE, APP_SLOT_SIZE, FLASH_WRITE_UNIT, METADATA_ADDR, SRAM_BASE, SRAM_END,
+};
 
 /// Metadata record magic (SPEC §3.1, `IMAGE_META_MAGIC`).
 pub const IMAGE_META_MAGIC: u32 = 0xB007_D00D;
@@ -57,6 +59,10 @@ pub const MAX_IMAGE_SIZE: u32 = APP_SLOT_SIZE;
 /// bytes (the C++ `IMAGE_VECTOR_UNIT_SIZE`). Both update paths hold it in RAM
 /// and program it only at commit (module docs).
 pub const VECTOR_UNIT_LEN: usize = MIN_IMAGE_SIZE as usize;
+const _: () = assert!(
+    VECTOR_UNIT_LEN == FLASH_WRITE_UNIT as usize,
+    "the vector unit must be exactly one flash write unit"
+);
 
 /// Address of the update-in-progress marker: one write unit in the metadata
 /// block, right after the record (the C++ `IMAGE_PENDING_OFFSET` = `0x10`).
@@ -64,6 +70,10 @@ pub const PENDING_MARKER_ADDR: u32 = METADATA_ADDR + METADATA_LEN as u32;
 
 /// Marker length in bytes: exactly one code-flash write unit.
 pub const PENDING_MARKER_LEN: usize = 8;
+const _: () = assert!(
+    PENDING_MARKER_LEN == FLASH_WRITE_UNIT as usize,
+    "the marker must be exactly one flash write unit"
+);
 
 /// First marker word; the second is its complement (the C++
 /// `IMAGE_PENDING_MAGIC`). A torn marker write cannot match both.

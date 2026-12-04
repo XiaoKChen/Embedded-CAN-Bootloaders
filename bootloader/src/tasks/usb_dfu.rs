@@ -55,7 +55,7 @@ use boot_logic::image_meta::{ImageRead, ReadError, VECTOR_UNIT_LEN};
 use boot_logic::memory_map::{APP_BASE, FLASH_BLOCK_SIZE};
 use embassy_time::{with_deadline, Duration, Instant};
 
-use crate::drivers::flash_lp::{FlashError, FlashLp, DATA_FLASH_BASE};
+use crate::drivers::flash_lp::{FlashError, FlashLp, DATA_FLASH_BASE, DATA_FLASH_SIZE};
 use crate::drivers::usbfs::{Event, Usbfs, EP0_MAX_PACKET_SIZE};
 use crate::flash_read::CodeFlashReader;
 use crate::tasks::can_update::{commit_image, mark_update_pending};
@@ -65,6 +65,10 @@ use crate::{FlashOwner, FLASH_OWNER, FLASH_OWNER_IDLE_TIMEOUT};
 const _: () = assert!(
     EP0_MAX_PACKET_SIZE == dfu::EP0_MAX_PACKET_SIZE,
     "the controller's DCP packet size must be the descriptors' bMaxPacketSize0"
+);
+const _: () = assert!(
+    DATA_FLASH_SIZE == dfu::DATA_FLASH_SIZE,
+    "the data flash DFU uploads must be the whole area the flash driver reads"
 );
 
 /// How long USB stays served after DFU_DETACH before the system reset — lets

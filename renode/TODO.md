@@ -43,8 +43,13 @@ the same assumptions would pass circularly.
 - [x] **CAN0** — `Ra4m1Can0.cs` @ 0x4005_0000 bridged to stock `CANHub`; `bootloader.robot` HELLO→
       reply case via native `CANTester`. Frame-level, not bit-level. The `can_flash.py` end-to-end
       loop still needs `CreateSocketCANBridge` (Linux-only) — documented in `bootloader.resc`.
-- [x] **VBTBKR survival across reset** — `MappedMemory @ 0x4001_E500` (retained across `cpu Reset`);
-      `bootloader.robot` asserts magic survives reset and the boot decision consumes+clears it.
+- [x] **VBTBKR survival across reset, in the chip's byte order** — `Ra4m1Vbtbkr.cs` @ 0x4001_E500
+      (512 byte registers kept across every reset; a 32-bit access packs the lowest address into
+      the most significant byte, as measured for issue #55). `bootloader.robot` writes each handoff
+      word with one 32-bit store, asserts the byte registers (`B0 07 CA FE`, `07 73 81 35`), that
+      the CAN-update word survives a CPU reset, that the boot decision clears the word and does not
+      boot the application in the slot, and that the double-tap word the bootloader arms reads as
+      the magic through a 32-bit load. No PRCR write protection.
 - [x] **Handoff to the application (issue #51)** — the lean bootloader ELF plus the `irq_smoke`
       example at 0x4000 with a blank metadata block; `bootloader.robot` asserts the application is
       entered with PRIMASK set and its heartbeat then advances on the interrupts it enables.
@@ -62,9 +67,9 @@ the same assumptions would pass circularly.
       pinned `antmicro/renode:1.16.1`, runs `renode/*.robot` from the repo root and uploads results.
       Rebuilds the ra4m1-hal example + bootloader ELFs the suites `LoadELF` (firmware-build doesn't emit them).
 - [x] As models land, add each new `.robot` case + C# model under `renode/` — `analog`, `serial`,
-      `bootloader` suites + `Ra4m1Dac/Adc/Spi/FlashLp/Can0.cs` + `MockI2CSlave.cs` added.
+      `bootloader` suites + `Ra4m1Dac/Adc/Spi/FlashLp/Can0/Vbtbkr.cs` + `MockI2CSlave.cs` added.
 
-> **All 13 cases across the 4 suites pass on Renode v1.16.1**, run locally (portable install) and in
+> **All 15 cases across the 4 suites pass on Renode v1.16.1**, run locally (portable install) and in
 > the new CI `renode` job. Every model mirrors driver/PAC assumptions, so ICU event numbers and
 > pin/PSEL maps still need silicon BENCH-VERIFY (the circularity caveat above) — a green run here
 > validates register/protocol logic, not the chip-facts the drivers were coded against.

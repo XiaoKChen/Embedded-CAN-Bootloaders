@@ -6,7 +6,13 @@
 //! boot-mode handoff words. Writes require the PRCR.PRC1 unlock (key 0xA5); reads do not.
 //!
 //! Owns:        the handoff word layout (SPEC §1.4): offsets are *byte* offsets into VBTBKR and
-//!              each word is 4 bytes little-endian.
+//!              each word is 4 byte registers, most significant byte first. That is what one
+//!              32-bit access produces on the chip, and the C users (the C bootloader, the C++
+//!              applications, the Arduino core) all use `*(volatile uint32_t *)&VBTBKR[n]`.
+//!              Measured on an RA4M1, over SWD and with the CPU's own `ldr`/`str`: byte
+//!              registers `11 22 33 44` load as `0x11223344`, and a 32-bit store of
+//!              `0xB007CAFE` leaves `B0 07 CA FE`. The bus packs byte register `[n]` into bits
+//!              31:24, although the core is little-endian.
 //! Not here:    the PRCR key and unlock bits (`clocks.rs`); the meaning of the magic values.
 //! Invariants:  each write re-locks PRCR before returning; only bytes 0..12 are ever touched.
 //! Depends on:  `clocks` (PRCR constants), the `ra4m1` PAC.
@@ -22,7 +28,8 @@ pub const DOUBLE_TAP_WORD_OFFSET: usize = 0;
 /// (magic `0xB007CAFE`, SPEC §1.4).
 pub const CAN_UPDATE_WORD_OFFSET: usize = 4;
 
-/// Read the 4-byte little-endian word at `VBTBKR[byte_offset..+4]`.
+/// Read the word at `VBTBKR[byte_offset..+4]`, most significant byte first
+/// (the value a C 32-bit load of that address returns).
 ///
 /// `byte_offset` must be one of the named `*_WORD_OFFSET` constants: the
 /// PAC exposes 512 byte slots but the RA4M1's real VBTBKR count is smaller
@@ -32,11 +39,12 @@ pub fn read_word(system: &SYSTEM, byte_offset: usize) -> u32 {
     for (i, byte) in bytes.iter_mut().enumerate() {
         *byte = system.vbtbkr[byte_offset + i].read().vbtbkr().bits();
     }
-    u32::from_le_bytes(bytes)
+    u32::from_be_bytes(bytes)
 }
 
-/// Write `value` little-endian to `VBTBKR[byte_offset..+4]` under the PRC1
-/// unlock. Same `byte_offset` contract as [`read_word`].
+/// Write `value` to `VBTBKR[byte_offset..+4]`, most significant byte first
+/// (what a C 32-bit store to that address leaves), under the PRC1 unlock.
+/// Same `byte_offset` contract as [`read_word`].
 pub fn write_word(system: &SYSTEM, byte_offset: usize, value: u32) {
     // SAFETY: whole-register PRCR write of the documented key + PRC1 value
     // (R01UM0007, Register Write Protection) — unlocks the battery-backup
@@ -44,7 +52,7 @@ pub fn write_word(system: &SYSTEM, byte_offset: usize, value: u32) {
     system
         .prcr
         .write(|w| unsafe { w.bits(PRCR_KEY | PRCR_PRC1_LPM_VBT) });
-    for (i, byte) in value.to_le_bytes().iter().enumerate() {
+    for (i, byte) in value.to_be_bytes().iter().enumerate() {
         // SAFETY: VBTBKR is a full 8-bit data field — every u8 value is
         // valid (R01UM0007, Battery Backup Function, VBTBKR description).
         system.vbtbkr[byte_offset + i].write(|w| unsafe { w.vbtbkr().bits(*byte) });

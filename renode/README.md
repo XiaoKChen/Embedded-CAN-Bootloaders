@@ -5,12 +5,12 @@ Boots the **real** `ra4m1-hal` example ELFs and the bootloader ELF in the
 linked into firmware) and proves the async executor, the peripheral drivers, and the boot/flash/CAN
 protocols run against register-level models — headless and deterministically, without hardware.
 
-This is the **full per-peripheral coverage** of `docs/plan-m2.5-renode.md`: **13 cases across 4
-Robot suites** (`smoke` 2, `analog` 2, `serial` 4, `bootloader` 5), all green on Renode **v1.16.1**.
+This is the **full per-peripheral coverage** of `docs/plan-m2.5-renode.md`: **15 cases across 4
+Robot suites** (`smoke` 2, `analog` 2, `serial` 4, `bootloader` 7), all green on Renode **v1.16.1**.
 Coverage: GPT time base + GPIO (smoke), DAC12 + ADC14 (analog), SPI + I2C/RIIC + UART/SCI (serial),
-and FACI-LP flash P/E + CAN0 + VBTBKR-across-reset + the handoff to an application at `0x4000`
-(bootloader). USB DFU stays out of scope (Renode USB is export-only; there is no RA4M1 USBFS device
-model).
+and FACI-LP flash P/E + CAN0 + the VBTBKR handoff words (across a reset, in the chip's byte order) +
+the handoff to an application at `0x4000` (bootloader). USB DFU stays out of scope (Renode USB is
+export-only; there is no RA4M1 USBFS device model).
 
 ## Files
 
@@ -23,8 +23,9 @@ model).
 | `Ra4m1Spi.cs` | SPI0 full loopback (SPCR/SPSR/SPDR, SPTI/SPRI IRQs). |
 | `Ra4m1FlashLp.cs` | FACI-LP flash P/E @ `0x407E_C000` (FENTRYR mode, FSTATR1.FRDY, FCR erase/program into backing code-flash). Models no P/E timing or fetch-stall hazard (bench-only). |
 | `Ra4m1Can0.cs` | CAN0 @ `0x4005_0000` bridged to the stock `CANHub`. Frame-level, not bit-level. |
+| `Ra4m1Vbtbkr.cs` | VBTBKR backup registers @ `0x4001_E500`: 512 bytes that survive every reset. A 32-bit access packs the lowest address into the most significant byte, as measured on the chip. Models no PRCR write protection. |
 | `MockI2CSlave.cs` | Register-file I2C slave @ `0x50` for the RIIC scan/read-back cases. |
-| `smoke` / `analog` / `serial` / `bootloader` `.robot` | The four pass/fail suites (run via `renode-test`) — 13 cases total, each mirroring a bench behaviour. |
+| `smoke` / `analog` / `serial` / `bootloader` `.robot` | The four pass/fail suites (run via `renode-test`) — 15 cases total, each mirroring a bench behaviour. |
 | `smoke` / `analog` / `serial` / `bootloader` `.resc` | Generic loaders for manual/interactive runs. |
 
 ## Why the custom GPT model exists
@@ -96,7 +97,7 @@ against a pinned Renode. To reproduce a CI-equivalent run on a dev box:
    ```sh
    <renode-portable>/renode-test renode/smoke.robot renode/analog.robot renode/serial.robot renode/bootloader.robot
    ```
-   All 13 cases pass; a wedged machine fails on the per-test timeout rather than hanging.
+   All 15 cases pass; a wedged machine fails on the per-test timeout rather than hanging.
 
 ## Run it (manual / interactive)
 
@@ -129,6 +130,32 @@ cd <repo-root>
   reset vector), so `0x4000`/`0x4004` still read erased; VERIFY with the right CRC-32 commits
   those 8 bytes and then the record at `0x3F800`. Every command frame carries the `0xFF` fill in
   its unused bytes — the engine ignores a frame without it, as the C++ bootloader does.
+- **VBTBKR Magic Survives CPU Reset And Is Consumed** / **Double Tap Magic Parks The Bootloader**
+  (`bootloader.robot`) — each handoff word is written as a C/C++ program writes it, with one 32-bit
+  store (`0xB007CAFE` at `0x4001E504`, `0x07738135` at `0x4001E500`), and the byte registers are
+  read back: `B0 07 CA FE` and `07 73 81 35`. With the `irq_smoke` example in the application
+  slot, the bootloader clears the word and stays in the bootloader: VTOR never moves to `0x4000`,
+  and after the double-tap word the parked-mode LED blinks. The first case also resets the CPU
+  between the store and the boot. They mirror the board run of issue #55, where the bootloader
+  read the words in the wrong byte order, left the magic in place and booted the application.
+- **Bootloader Arms The Double Tap Word For A 32-Bit Reader** (`bootloader.robot`) — the write
+  direction: during the double-tap window the word the bootloader wrote reads `0x07738135`
+  through one 32-bit load, and it is cleared when the window ends.
+
+## Why the VBTBKR model exists
+
+`VBTBKR` is 512 byte-wide registers, but the C bootloader, the C++ applications and the Arduino
+core access a handoff word with one 32-bit load or store. Measured on an RA4M1 (over SWD and with
+the CPU's own `ldr`/`str`), that access puts byte register `[n]` in bits 31:24: byte registers
+`11 22 33 44` load as `0x11223344`, and a 32-bit store of `0xB007CAFE` leaves `B0 07 CA FE`. The
+Rust code reads and writes the four byte registers one by one, so it has to use that order.
+
+Until issue #55 the bootloader machine mapped a plain `Memory.ArrayMemory` there, which is
+little-endian, and the Rust code used little-endian order too: the suite passed while the board
+ignored a magic written by a C++ application. `Ra4m1Vbtbkr.cs` packs 16- and 32-bit accesses as the
+chip does, so the suite's 32-bit `sysbus WriteDoubleWord` now stands for the C store, and the three
+handoff-word cases fail if the byte order regresses on either side. The 32-bit packing is the
+measured one; the model applies the same rule to a 16-bit access, which nothing here makes.
 
 ## Honesty boundaries — what this does NOT catch (stays the HIL bench's job)
 
@@ -140,6 +167,8 @@ cd <repo-root>
 - **No USB PHY/DFU, no CAN bit-timing, no real UART baud/framing, no analog accuracy.** The CAN0,
   SCI, ADC, and DAC models are **frame-/register-functional**, not electrical — the bench owns the
   physical layer.
+- **No PRCR write protection on VBTBKR, and no VBATT power-on clear.** A handoff-word write that
+  forgot the PRC1 unlock lands in the model and is dropped on silicon.
 - **Chip-fact BENCH-VERIFY items** are not exercised here, and a model coded from the same
   assumptions would pass circularly: the drivers' **ICU event numbers** and **SCI2 line settings**
   (plus option-bytes/OFS and oscillator behaviour) still need silicon confirmation.

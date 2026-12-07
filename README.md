@@ -20,43 +20,66 @@ built on).
 | **M0** — scaffolding & risk retirement | **Done** | [`6be6739`](../../commit/6be6739) |
 | **M1** — CAN bootloader at parity (minus USB) | **Done** | [`2b0976a`](../../commit/2b0976a) |
 | **M2** — USB DFU | **Done** | [`f9430fc`](../../commit/f9430fc) |
-| **M2.5** — Renode emulation validation | **Done** — 4 suites green (12 cases then, 13 today) | [`b994c7e`](../../commit/b994c7e) |
+| **M2.5** — Renode emulation validation | **Done** — 4 suites green (12 cases then, 15 today) | [`b994c7e`](../../commit/b994c7e) |
 | **M3** — LGPL-free application HAL | **Done** | [`57fdd8a`](../../commit/57fdd8a) |
 
 **Current state (issue #51).** The bootloader fits the C++ bootloader's 16 KB region and uses its
 memory map: bootloader at `0x0000`–`0x3FFF`, application slot at `0x4000`, metadata record in the
 last flash block. The image-validity check, the state the application is entered in, and the
 enter-bootloader handoff match the C++ bootloader, so an application image built for one runs under
-the other. Issue #53 pinned `ra4m1-embassy` v1.3.1, whose vector table ends at `0xC0`, and put
+the other. Issue #53 moved to an `ra4m1-embassy` whose vector table ends at `0xC0`, and put
 bootloader code in the 832 B between it and the option bytes (see [Memory map](#memory-map)). The
-lean `bootloader.bin` is 14,684 B of the 16,384 B size gate (built with Rust 1.97.1; 14,664 B with
+lean `bootloader.bin` is 14,688 B of the 16,384 B size gate (built with Rust 1.97.1; 14,668 B with
 Rust 1.100).
 
-**Not yet run on hardware.** To fit 16 KB, issue #51 replaced three things the hardware results
-below were obtained with, and none of the replacements has run on silicon:
+**First run on hardware, 2026-12-07.** The 16 KB bootloader was flashed over SWD to an RA4M1
+board that held a C++ application at `0x4000` and an erased metadata block:
 
-- **USB DFU, the whole path.** A hand-written EP0-only USB device stack serves it: the register
+- The flash read back identical to `bootloader.bin`, the option bytes were unchanged, and the
+  bootloader booted the application through the SP-word fallback.
+- That run found the handoff words stored in the wrong byte order (issue #55, see
+  [Entering the bootloader from the application](#one-application-image-for-both-bootloaders)):
+  a magic written by C code with one 32-bit store was ignored. With the fix, traced with
+  breakpoints on the board, a CAN-update magic written that way is consumed and enters CAN-only
+  mode, and a double-tap magic written that way is consumed and enters parked mode.
+- With the fix, the C++ application's own request worked end to end over USB: a 1200-baud touch
+  on its CDC port (the Arduino core writes the double-tap word and resets) brought the board
+  back as `2341:0369` with the configured product name, a 32-digit serial number and both alt
+  settings, and it stayed listed for 25 s. `dfu-util -a0 -U` returned the 243,712 B slot,
+  identical to an SWD read of the same range. `dfu-util -a0 -D` of the 98,524 B application
+  ended in `dfuIDLE` with no error and read back identical, and `dfu-util -e` rebooted into the
+  application. The image downloaded was the one already in the slot, so this run does not show
+  that every block was rewritten.
+
+**Not yet run on hardware:** a DFU download of a different image, the fault-injection and
+interlock cases, a CAN update, and the physical double-tap. To fit 16 KB, issue #51 replaced
+three things the older hardware results below were obtained with:
+
+- **USB DFU.** A hand-written EP0-only USB device stack serves it: the register
   layer in `bootloader/src/drivers/usbfs.rs`, the transfers and flash in
   `bootloader/src/tasks/usb_dfu.rs`, the descriptors, requests and DFU state machine in
   `crates/boot-logic/src/dfu.rs`. `embassy-usb` is no longer linked into the bootloader, and the
-  parked-mode LED is a GPIO blink instead of the GPT PWM fade. No part of it has met a real host:
-  enumeration with the chip's unique ID as the serial-number string, the D+ pull-up following
-  VBUS, suspend and resume, a download with its deferred commit, an upload that ends in a
-  zero-length packet, DFU_DETACH, and the flash-owner latch shared with the CAN transport.
+  parked-mode LED is a GPIO blink instead of the GPT PWM fade. On one Windows host it has now
+  enumerated with the chip's unique ID as the serial-number string and served an upload, a
+  download through the manifest, and DFU_DETACH (the run above). Still unexercised: the D+
+  pull-up following a VBUS change, suspend and resume, a download that fails or is interrupted,
+  and the flash-owner latch shared with the CAN transport.
 - **Start-up** now makes the battery-backup domain valid and switches the chip from its reset
   low-voltage operating mode to high-speed mode before it raises the clock, and routes the USB
-  pins on every boot path (`bootloader/src/board.rs`).
+  pins on every boot path (`bootloader/src/board.rs`). It ran on the board in the boot above.
 - **The jump** enters the application with interrupts disabled and in the chip state listed under
-  [One application image for both bootloaders](#one-application-image-for-both-bootloaders).
+  [One application image for both bootloaders](#one-application-image-for-both-bootloaders). One
+  C++ application booted through it; the state it is entered in was not inspected.
 
-These paths are covered by the host tests, the CI gates and the Renode suites only; Renode has no
-USBFS model, and emulation does not stand in for silicon on the other two.
+Beyond the runs above, these paths are covered by the host tests, the CI gates and the Renode
+suites only; Renode has no USBFS model.
 
-Issue #53 added two changes that have not run on silicon either. The clock bring-up is now
-`ra4m1-embassy` v1.3.1's, which writes `SCKDIVCR` bits 18:16 as FSP does and has its own
-operating-mode switch (it finds the mode already set by `board.rs`). And the CAN0 bring-up and
-transmit routines and the USB interrupt handler now execute from `0xC0`–`0x3FF`, below the option
-bytes, where the C++ bootloader also runs code.
+Issue #53 added two changes. The clock bring-up is now `ra4m1-embassy`'s (v1.3.1 and later),
+which writes `SCKDIVCR` bits 18:16 as FSP does and has its own operating-mode switch (it finds
+the mode already set by `board.rs`); it ran in the boot above. And the CAN0 bring-up and transmit
+routines and the USB interrupt handler now execute from `0xC0`–`0x3FF`, below the option bytes,
+where the C++ bootloader also runs code. The USB interrupt handler ran from there in the DFU
+run above; no CAN frame has passed through the CAN routines on silicon yet.
 
 A suggested bench order, each step relying on the ones before it:
 
@@ -158,7 +181,11 @@ CAN bit-timing, USB/DFU, real UART baud/framing, and clock tolerance stay HIL-be
 drivers' ICU event numbers and SCI2 line settings remain BENCH-VERIFY items. Emulation complements,
 never replaces, the bench. Issue #51 added a 13th case to the `bootloader` suite: the lean
 bootloader hands off to an application at `0x4000` with interrupts masked, and the application
-runs on the interrupts it enables itself.
+runs on the interrupts it enables itself. Issue #55 replaced the plain memory that stood in for
+VBTBKR with a model that has the chip's byte order for a 32-bit access, and added two cases (15
+in all): both handoff words, written with one 32-bit store as a C/C++ program writes them, keep
+the bootloader from booting the application in the slot, and the double-tap word the bootloader
+arms reads as the magic through a 32-bit load.
 
 **USB-CDC serial (2026-07-20).** The RA4M1 USBFS driver — originally the DFU-only one inside the
 bootloader — was extended with **bulk endpoints** and promoted into `ra4m1-embassy` as a shared,
@@ -242,7 +269,16 @@ bootloaders keep the same contract:
   first statement of `main`.
 - **Entering the bootloader from the application.** Write `0xB007CAFE` to `VBTBKR[4..8]` under
   the PRCR unlock, then system-reset. `VBTBKR[0..4]` stays reserved for the double-tap magic
-  `0x07738135`.
+  `0x07738135`. Write each word with one 32-bit store, as the C++ applications and the Arduino
+  core do (`*(volatile uint32_t *)&R_SYSTEM->VBTBKR[4] = 0xB007CAFE`). On the chip that store
+  puts the most significant byte in the lowest byte register, so `VBTBKR[4..8]` then holds
+  `B0 07 CA FE` and `VBTBKR[0..4]` holds `07 73 81 35`; code that writes the byte registers one
+  at a time must use that order. `ra4m1-embassy`'s `vbtbkr::write_word` does so since v1.3.2;
+  up to v1.3.1 it used the opposite order. So a Rust application built on v1.3.1 or earlier
+  (directly or through an `ra4m1-hal` that pins such a version) is not recognised by this
+  bootloader or by the C++ one until it is rebuilt on v1.3.2 or later: its request is ignored
+  and the word stays in the register. A Rust application rebuilt that way is in turn not
+  recognised by an Embassy bootloader from before issue #55.
 
 Two pieces of residual chip state differ on purpose. Both are left over from the C++
 bootloader's FSP start-up and are no part of the contract. They are harmless to an application
@@ -377,7 +413,7 @@ demo-app/            Embassy app linked at 0x4000: USB-CDC serial (virtual COM p
                      RTT heartbeat, used to exercise the DFU/CAN update path
 renode/              Renode emulation harness (M2.5, done): custom C# peripheral
                      models + 4 Robot suites (smoke/analog/serial/bootloader),
-                     13 cases green on Renode v1.16.1
+                     15 cases green on Renode v1.16.1
 scripts/             build-out.sh / build-out.ps1 — export .elf/.bin/.hex into out/
 docs/
   plan.md                        implementation plan — locked decisions, milestones
@@ -394,7 +430,7 @@ Toolchain is pinned via [`rust-toolchain.toml`](rust-toolchain.toml) (stable, wi
 `thumbv7em-none-eabihf` target and `llvm-tools`); `rustup show` picks it up automatically.
 
 The bootloader takes `ra4m1-embassy` from the private GitHub repo
-`Embedded-Embassy/ra4m1-embassy` as a git dependency pinned by `rev` (v1.3.1) in
+`Embedded-Embassy/ra4m1-embassy` as a git dependency pinned by `rev` (v1.3.2) in
 [`bootloader/Cargo.toml`](bootloader/Cargo.toml) (the in-tree `crates/ra4m1-embassy` is a separate,
 older copy that serves `demo-app` and `ra4m1-hal`). Cargo fetches it with the git CLI over SSH
 (`git-fetch-with-cli` in [`.cargo/config.toml`](.cargo/config.toml)), so a build needs read
@@ -430,10 +466,10 @@ application nor completes an update:
 
 | Flavor | Command | `bootloader.bin` | Logging | Panic |
 |--------|---------|------------------|---------|-------|
-| **Lean** (shipped) | `cargo build --release -p bootloader` | **14,684 B** | none: defmt is absent from the graph | reset (`SCB::sys_reset`) |
-| **Debug** (bring-up only) | `cargo build --release -p bootloader --features defmt` | 22,368 B, larger than the 16 KB region | `defmt` over RTT | `panic-probe` (log, then reset) |
+| **Lean** (shipped) | `cargo build --release -p bootloader` | **14,688 B** | none: defmt is absent from the graph | reset (`SCB::sys_reset`) |
+| **Debug** (bring-up only) | `cargo build --release -p bootloader --features defmt` | 22,372 B, larger than the 16 KB region | `defmt` over RTT | `panic-probe` (log, then reset) |
 
-Both sizes are for Rust 1.97.1; Rust 1.100 gives 14,664 B and 22,276 B.
+Both sizes are for Rust 1.97.1; Rust 1.100 gives 14,668 B and 22,280 B.
 
 Only the lean build fits the 16,384 B (`0x4000`) bootloader region, and only it is size-gated (CI
 and `scripts/build-out.*`). The debug image links into `0x0000`–`0x7FFF`, over the start of the
@@ -449,7 +485,8 @@ only under its `defmt` feature, and `demo-app` (always defmt) emits it unconditi
 An earlier lean build (the `embassy-usb` DFU stack on the 32 KB / `0x8000` map, before issue #51)
 was flashed on silicon (UNO R4 Minima via an ESP-Prog SWD probe and pyOCD). It booted a valid
 application, served a USB-DFU download, and re-entered DFU on a double-tap reset. The current
-lean image has not been flashed on hardware: see *Not yet run on hardware* under
+lean image was flashed on 2026-12-07: it booted an application and served a DFU upload and
+download. A CAN update and the physical double-tap have not run on it; see
 [Status](#status).
 
 ## Emulation (Renode) — run the suites
@@ -457,7 +494,7 @@ lean image has not been flashed on hardware: see *Not yet run on hardware* under
 The M2.5 harness in [`renode/`](renode/) boots the real `ra4m1-hal` example ELFs and the bootloader
 ELF in the [Renode](https://github.com/renode/renode) emulator — **no hardware needed** — and proves
 the drivers, the boot flow, and the CAN/flash protocols work against register-level models. It's a
-test-time tool only; Renode is never linked into firmware. **13 cases across 4 suites**
+test-time tool only; Renode is never linked into firmware. **15 cases across 4 suites**
 (`smoke`/`analog`/`serial`/`bootloader`) pass on the pinned Renode **v1.16.1**. Full details, and the
 Windows/WSL local-run recipe, are in [`renode/README.md`](renode/README.md).
 
@@ -473,7 +510,7 @@ cargo build --release --target thumbv7em-none-eabihf -p bootloader --features de
 
 # 2. Automated pass/fail (all four Robot suites)
 <renode-install>/renode-test renode/smoke.robot renode/analog.robot renode/serial.robot renode/bootloader.robot
-#   → all 13 cases ... status OK
+#   → all 15 cases ... status OK
 ```
 
 > **Path caveat:** Renode's monitor can't tokenize paths with spaces/parentheses, so `renode-test`

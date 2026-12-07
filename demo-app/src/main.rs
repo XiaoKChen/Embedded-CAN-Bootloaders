@@ -36,8 +36,10 @@
 //! handled entirely bootloader-side (SPEC §2: a reset-button tap arms a
 //! ~500 ms window; a second tap inside it lands in parked/DFU mode). The
 //! programmatic "app requests the bootloader" path is the same under both
-//! bootloaders: write `0xB007_CAFE` to `VBTBKR[4..8]`
-//! (`ra4m1_embassy::vbtbkr::CAN_UPDATE_WORD_OFFSET`, under the PRCR unlock), then
+//! bootloaders: write `0xB007_CAFE` to `VBTBKR[4..8]` with
+//! `ra4m1_embassy::vbtbkr::write_word` at `CAN_UPDATE_WORD_OFFSET` (it does the
+//! PRCR unlock and stores the most significant byte first, as the one 32-bit
+//! store of a C++ application does: byte registers `B0 07 CA FE`), then
 //! system-reset; `VBTBKR[0..4]` stays reserved for the double-tap magic. It is
 //! omitted here because it needs a free GPIO and D12/P110 is SPI MISO on this
 //! board.

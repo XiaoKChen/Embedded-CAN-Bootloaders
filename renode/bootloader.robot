@@ -5,10 +5,13 @@
 # FACI-LP, CAN0 and VBTBKR additions, and exercises the M0-M2 integration paths that the
 # boot-logic host tests structurally cannot reach.
 #
-# Covers:       the first defmt-rtt log line, VBTBKR magic surviving a CPU reset and being
-#               consumed, a CAN HELLO reply, one whole CAN update read back from flash
-#               (marker, erase, program without the vector unit, VERIFY commit), and the
-#               handoff to an application at 0x4000 that is entered with interrupts masked.
+# Covers:       the first defmt-rtt log line, both VBTBKR handoff words written as a C/C++
+#               program writes them (one 32-bit store; the CAN-update word also across a CPU
+#               reset) keeping the bootloader from booting an application, the double-tap
+#               word the bootloader arms itself, a CAN HELLO reply, one whole CAN update read
+#               back from flash (marker, erase, program without the vector unit, VERIFY
+#               commit), and the handoff to an application at 0x4000 that is entered with
+#               interrupts masked.
 # Not covered:  flash P/E timing and the fetch-stall hazard, CAN bit-timing, HOCO tolerance,
 #               USB PHY/DFU, analog, and the host-side can_flash.py loop (details below).
 # Invariants:   the flash, CAN, VBTBKR and handoff cases load the lean (shipped) ELF, which
@@ -18,11 +21,12 @@
 #               never boots an application (it always parks): it cannot run an update or
 #               the handoff. Every command frame carries the 0xFF fill in its unused bytes;
 #               the engine ignores a frame without it.
-# See also:     Ra4m1FlashLp.cs; Ra4m1Can0.cs; bootloader.resc; docs/plan-m2.5-renode.md §2.
+# See also:     Ra4m1FlashLp.cs; Ra4m1Can0.cs; Ra4m1Vbtbkr.cs; bootloader.resc;
+#               docs/plan-m2.5-renode.md §2.
 #
 # Boots the REAL bootloader release ELF (the artifact `cargo build --release -p
 # bootloader` produces at target/thumbv7em-none-eabihf/release/bootloader) on the
-# UNO R4 Minima platform, augmented with three custom models, and exercises the
+# UNO R4 Minima platform, augmented with four custom models, and exercises the
 # M0-M2 integration paths that boot-logic host tests structurally cannot reach.
 # The lean ELF has no defmt and so no `_SEGGER_RTT` symbol; the one case that
 # reads the RTT buffer loads the debug flavor, built into its own target
@@ -31,11 +35,17 @@
 #   - renode/Ra4m1Gpt320.cs   GPT320 time base (executor ticks; existing model).
 #   - renode/Ra4m1FlashLp.cs  FACI-LP flash P/E sequencer -> backing code flash.
 #   - renode/Ra4m1Can0.cs     CAN0 FIFO-mailbox controller <-> Renode CANHub.
-#   - a MappedMemory at 0x4001E500 for the VBTBKR backup-register handoff words.
+#   - renode/Ra4m1Vbtbkr.cs   VBTBKR backup registers: 512 bytes that survive a reset,
+#     with the chip's byte order for a 32-bit access (lowest address = most
+#     significant byte), so a handoff word reads as on silicon (issue #55).
 #
 # WHAT EACH CASE MIRRORS FROM THE BENCH (docs/bench, docs/plan-m2.5-renode.md §2):
 #   - S0 banner                         -> "Bootloader Boots To First Log Line".
 #   - S5 VBTBKR round-trip / boot decn  -> "VBTBKR Magic Survives CPU Reset...".
+#   - a C++ application's / the Arduino core's 32-bit store of a handoff word, as
+#     measured on the board for issue #55 -> the same case and "Double Tap Magic
+#     Parks The Bootloader"; a 32-bit load of the word the bootloader wrote ->
+#     "Bootloader Arms The Double Tap Word For A 32-Bit Reader".
 #   - M1 CAN HELLO/--info reply          -> "CAN Update HELLO Gets A Reply".
 #   - S3 erase -> program -> read-back    -> "FACI Erase Then Program Reads Back"
 #     (now through the VERIFY commit: marker, deferred vector unit, record last).
@@ -72,20 +82,28 @@ Test Setup                      Reset Emulation
 ${GPT_MODEL}          @${CURDIR}/Ra4m1Gpt320.cs
 ${FACI_MODEL}         @${CURDIR}/Ra4m1FlashLp.cs
 ${CAN_MODEL}          @${CURDIR}/Ra4m1Can0.cs
+${VBTBKR_MODEL}       @${CURDIR}/Ra4m1Vbtbkr.cs
 ${PLATFORM}           @${CURDIR}/ra4m1-uno-r4.repl
 # Lean (shipped) ELF, and the `--features defmt` ELF from `--target-dir target/defmt`.
 ${BOOT_ELF}           @${CURDIR}/../target/thumbv7em-none-eabihf/release/bootloader
 ${BOOT_DEFMT_ELF}     @${CURDIR}/../target/defmt/thumbv7em-none-eabihf/release/bootloader
 # The application of the handoff case: an `ra4m1-hal` example linked at APP_BASE. It needs
 # interrupts for everything it does (an IEL2 wake, then the embassy-time heartbeat) and
-# logs over defmt-rtt, which the lean bootloader does not have.
+# logs over defmt-rtt, which the lean bootloader does not have. The handoff-word cases
+# load it too, as the application the bootloader must not boot.
 ${APP_ELF}            @${CURDIR}/../target/thumbv7em-none-eabihf/release/examples/irq_smoke
 
-# Backup-register (VBTBKR) boot-mode handoff words (bootloader/src/main.rs,
-# crates/ra4m1-embassy/src/vbtbkr.rs; VBTBKR array base 0x4001E500).
+# Backup-register (VBTBKR) boot-mode handoff words (bootloader/src/main.rs, the
+# `vbtbkr` module of ra4m1-embassy; VBTBKR array base 0x4001E500), and the byte
+# registers one 32-bit store of each magic leaves on the chip, lowest address first.
 ${VBTBKR_DOUBLE_TAP}  0x4001E500
 ${VBTBKR_CAN_UPDATE}  0x4001E504
+${DOUBLE_TAP_MAGIC}   0x07738135
+${DOUBLE_TAP_BYTES}   07 73 81 35
 ${CAN_UPDATE_MAGIC}   0xB007CAFE
+${CAN_UPDATE_BYTES}   B0 07 CA FE
+# The bootloader's own vector table: VTOR while no application has been entered.
+${BOOT_BASE}          0x0
 
 # CAN update protocol defaults (crates/boot-logic: dfu_config, protocol).
 ${CMD_ID}             0x79E
@@ -138,7 +156,7 @@ ${PROBE_TAG}          0xB0070000
 *** Keywords ***
 Build Bootloader Machine
     # Mirror renode/bootloader.resc: compile the models, load the base platform,
-    # then a fragment binding FACI-LP, CAN0 and the VBTBKR backup memory, load the
+    # then a fragment binding FACI-LP, CAN0 and the VBTBKR backup registers, load the
     # real ELF (the lean one unless a case asks for the debug flavor), and wire
     # CAN0 to a CANHub. An application ELF goes in first: Renode starts the CPU
     # from the ELF whose symbols were loaded last, which must be the bootloader's.
@@ -147,11 +165,12 @@ Build Bootloader Machine
     Execute Command                 include ${GPT_MODEL}
     Execute Command                 include ${FACI_MODEL}
     Execute Command                 include ${CAN_MODEL}
+    Execute Command                 include ${VBTBKR_MODEL}
     Execute Command                 mach create "uno-r4-boot"
     Execute Command                 machine LoadPlatformDescription ${PLATFORM}
     Execute Command                 machine LoadPlatformDescriptionFromString "faci: MTD.Ra4m1FlashLp @ sysbus 0x407EC000"
     Execute Command                 machine LoadPlatformDescriptionFromString "can0: CAN.Ra4m1Can0 @ sysbus 0x40050000"
-    Execute Command                 machine LoadPlatformDescriptionFromString "vbtbkr_backup: Memory.ArrayMemory @ sysbus 0x4001E500 { size: 0x200 }"
+    Execute Command                 machine LoadPlatformDescriptionFromString "vbtbkr: Miscellaneous.Ra4m1Vbtbkr @ sysbus 0x4001E500"
     ${app_rtt_wroff}=               Set Variable    ${NONE}
     IF    $app_elf is not None
         Execute Command             sysbus LoadELF ${app_elf}
@@ -166,6 +185,7 @@ Build Bootloader Machine
 Enter Can Only Update Mode
     # SPEC §2 step 2: the app-requested CAN magic in VBTBKR[4] makes the boot
     # decision enter CAN-only update mode (only can_update spawns — no USB/LED).
+    # Planted as a C++ application plants it: one 32-bit store.
     Execute Command                 sysbus WriteDoubleWord ${VBTBKR_CAN_UPDATE} ${CAN_UPDATE_MAGIC}
 
 Blank The Metadata Block
@@ -180,6 +200,17 @@ Read Dword
     ${raw}=                         Execute Command    sysbus ReadDoubleWord ${addr}
     ${val}=                         Convert To Integer    ${raw.strip()}    16
     [Return]                        ${val}
+
+Read Backup Bytes
+    # The four byte registers of a handoff word, lowest address first, as "B0 07 CA FE".
+    [Arguments]                     ${addr}
+    ${bytes}=                       Set Variable    ${EMPTY}
+    FOR    ${offset}    IN RANGE    4
+        ${byte_addr}=               Evaluate    hex(${addr} + ${offset})
+        ${raw}=                     Execute Command    sysbus ReadByte ${byte_addr}
+        ${bytes}=                   Catenate    ${bytes}    ${raw.strip()[2:].upper()}
+    END
+    [Return]                        ${bytes.strip()}
 
 Read Model Uint
     # Read a public uint/int property off a peripheral (e.g. `sysbus.can0
@@ -230,15 +261,25 @@ Bootloader Boots To First Log Line
     ...                             bootloader emitted no defmt output — it wedged before the S0 banner
 
 VBTBKR Magic Survives CPU Reset And Is Consumed
-    [Documentation]                 The boot-mode handoff word persists across a
-    ...                             soft (CPU) reset — the survive-NVIC_SystemReset
-    ...                             semantic the boot decision depends on — then the
-    ...                             boot decision reads and clears it. Mirrors bench S5.
-    Build Bootloader Machine
+    [Documentation]                 The CAN-update handoff word, written as a C++
+    ...                             application writes it (one 32-bit store, which on
+    ...                             the chip leaves byte registers B0 07 CA FE),
+    ...                             persists across a soft (CPU) reset — the
+    ...                             survive-NVIC_SystemReset semantic the boot decision
+    ...                             depends on. The boot decision then reads and clears
+    ...                             it, and does not boot the application that sits in
+    ...                             the slot. Mirrors bench S5 and the board run of
+    ...                             issue #55, where the word was read in the wrong
+    ...                             byte order: left in place, application booted.
+    Build Bootloader Machine        app_elf=${APP_ELF}
+    Blank The Metadata Block
     Enter Can Only Update Mode
+    ${planted}=                     Read Backup Bytes    ${VBTBKR_CAN_UPDATE}
+    Should Be Equal                 ${planted}    ${CAN_UPDATE_BYTES}
+    ...                             a 32-bit store of the magic must leave the most significant byte in the lowest register
     ${before}=                      Read Dword    ${VBTBKR_CAN_UPDATE}
     Should Be Equal As Integers     ${before}    ${CAN_UPDATE_MAGIC}
-    ...                             magic did not land in the backup register memory
+    ...                             magic did not land in the backup registers
     Execute Command                 sysbus.cpu Reset
     ${survived}=                    Read Dword    ${VBTBKR_CAN_UPDATE}
     Should Be Equal As Integers     ${survived}    ${CAN_UPDATE_MAGIC}
@@ -247,6 +288,62 @@ VBTBKR Magic Survives CPU Reset And Is Consumed
     ${after}=                       Read Dword    ${VBTBKR_CAN_UPDATE}
     Should Be Equal As Integers     ${after}    0
     ...                             boot decision did not consume (clear) the CAN-update magic
+    # Without the magic this machine is in the application by now (the handoff case).
+    Execute Command                 emulation RunFor "1.0"
+    ${vtor}=                        Read Model Uint    sysbus.cpu VectorTableOffset
+    Should Be Equal As Integers     ${vtor}    ${BOOT_BASE}
+    ...                             the bootloader booted the application although the CAN-update magic was set
+
+Double Tap Magic Parks The Bootloader
+    [Documentation]                 The double-tap / DFU-detach handoff word, written
+    ...                             as the Arduino core and the C bootloaders write it
+    ...                             (one 32-bit store, byte registers 07 73 81 35), is
+    ...                             consumed at once and parks the bootloader: the
+    ...                             parked-mode LED blinks and the application in the
+    ...                             slot is not booted. USB DFU itself, which parked
+    ...                             mode also serves, has no model here.
+    Build Bootloader Machine        app_elf=${APP_ELF}
+    Blank The Metadata Block
+    Execute Command                 sysbus WriteDoubleWord ${VBTBKR_DOUBLE_TAP} ${DOUBLE_TAP_MAGIC}
+    ${planted}=                     Read Backup Bytes    ${VBTBKR_DOUBLE_TAP}
+    Should Be Equal                 ${planted}    ${DOUBLE_TAP_BYTES}
+    ...                             a 32-bit store of the magic must leave the most significant byte in the lowest register
+    Create Led Tester               sysbus.port1.led_d13
+    # Read inside the double-tap window: a bootloader that did not recognise the word
+    # has re-armed it by now and holds it until the window ends, so it does not read 0.
+    Execute Command                 emulation RunFor "0.1"
+    ${after}=                       Read Dword    ${VBTBKR_DOUBLE_TAP}
+    Should Be Equal As Integers     ${after}    0
+    ...                             boot decision did not consume (clear) the double-tap magic
+    # 250 ms toggles: the parked-mode blink with no USB host (tasks/led.rs).
+    Start Emulation
+    Assert Led Is Blinking          testDuration=2.1  onDuration=0.25  offDuration=0.25  tolerance=0.25  pauseEmulation=true
+    ${vtor}=                        Read Model Uint    sysbus.cpu VectorTableOffset
+    Should Be Equal As Integers     ${vtor}    ${BOOT_BASE}
+    ...                             the bootloader booted the application instead of parking
+
+Bootloader Arms The Double Tap Word For A 32-Bit Reader
+    [Documentation]                 The write direction of the same byte order. On a
+    ...                             boot that is not a power-on reset the bootloader
+    ...                             arms the double-tap word itself for the length of
+    ...                             the double-tap window, then clears it. While armed
+    ...                             it must read as the magic through one 32-bit load,
+    ...                             which is how the C bootloaders read it.
+    Build Bootloader Machine
+    # Inside the window. RSTSR0 reads 0 here (no power-on flag), so this first boot
+    # arms the word. The stock platform clocks SysTick at 120 MHz, not the 48 MHz the
+    # bootloader counts on, so the 500 ms window lasts about 0.2 s of virtual time.
+    Execute Command                 emulation RunFor "0.1"
+    ${armed}=                       Read Dword    ${VBTBKR_DOUBLE_TAP}
+    Should Be Equal As Integers     ${armed}    ${DOUBLE_TAP_MAGIC}
+    ...                             the armed double-tap word does not read as the magic through a 32-bit load
+    ${armed_bytes}=                 Read Backup Bytes    ${VBTBKR_DOUBLE_TAP}
+    Should Be Equal                 ${armed_bytes}    ${DOUBLE_TAP_BYTES}
+    ...                             the bootloader stored the double-tap magic in the wrong byte order
+    Execute Command                 emulation RunFor "0.9"
+    ${cleared}=                     Read Dword    ${VBTBKR_DOUBLE_TAP}
+    Should Be Equal As Integers     ${cleared}    0
+    ...                             the double-tap word was not cleared when the window ended
 
 CAN Update HELLO Gets A Reply
     [Documentation]                 CAN-only mode -> CAN0 init (mode sequencing) ->

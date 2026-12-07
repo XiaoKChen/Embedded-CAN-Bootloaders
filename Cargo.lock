@@ -79,7 +79,7 @@ dependencies = [
  "embedded-storage",
  "panic-probe",
  "ra4m1",
- "ra4m1-embassy 1.3.1",
+ "ra4m1-embassy 1.3.2",
  "static_cell",
 ]
 
@@ -722,8 +722,8 @@ dependencies = [
 
 [[package]]
 name = "ra4m1-embassy"
-version = "1.3.1"
-source = "git+ssh://git@github-XiaoKChen/Embedded-Embassy/ra4m1-embassy.git?rev=62ce8185920d268a87c418224dfd09aa165d514d#62ce8185920d268a87c418224dfd09aa165d514d"
+version = "1.3.2"
+source = "git+ssh://git@github-XiaoKChen/Embedded-Embassy/ra4m1-embassy.git?rev=49f3928dd7326db3ee4290f1518fcbd5d0fa3473#49f3928dd7326db3ee4290f1518fcbd5d0fa3473"
 dependencies = [
  "cortex-m",
  "cortex-m-rt",

@@ -46,7 +46,7 @@ hang), while the blocking busy-poll paths keep working and mask it in smoke test
 - [ ] **OPCCR.OPCM = 0 for flash P/E** — high-speed operating mode is a flash-P/E precondition
       (`flash_lp.rs`, *Preconditions*), and it is not the reset state: the RA4M1 resets in low-voltage
       mode (`OPCCR` = 0x02). The bootloader switches it in `board.rs` (`prepare_for_48mhz`, bounded
-      waits); the pinned external `ra4m1-embassy` v1.3.1 has the same switch in `init_hoco_48mhz`, which
+      waits); the pinned external `ra4m1-embassy` (v1.3.1 and later) has the same switch in `init_hoco_48mhz`, which
       then finds the mode already set. The in-tree `crates/ra4m1-embassy` copy (demo-app, `ra4m1-hal`
       examples) does not write `OPCCR` and names the bootloader's switch as its precondition. On the
       bench, confirm `OPCM=0` at flash-P/E time. (Becomes P1 if any low-power mode is ever added.)

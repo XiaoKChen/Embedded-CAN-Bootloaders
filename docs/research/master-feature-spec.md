@@ -60,6 +60,11 @@ settle, with the FACI in read mode — see the fail-safe in §2.4.
 unlock: `R_SYSTEM->PRCR = 0xA502`, write, re-lock `0xA500` (`vendor/.../src/flash.h`,
 `src/main.c`).
 
+Each word is written and read by the C code with one 32-bit access. On the chip that access puts
+`VBTBKR[n]` in bits 31:24 (measured: a 32-bit store of `0xB007CAFE` leaves byte registers
+`B0 07 CA FE`), so code that accesses the byte registers one at a time stores the most
+significant byte first.
+
 | Word | Bytes | Magic | Meaning |
 |---|---|---|---|
 | `VBTBKR[0..3]` | 4 | `0x07738135` (`DOUBLE_TAP_MAGIC`) | Stock double-tap / DFU-detach request → USB DFU mode |

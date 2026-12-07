@@ -723,7 +723,7 @@ dependencies = [
 [[package]]
 name = "ra4m1-embassy"
 version = "1.3.2"
-source = "git+ssh://git@github-XiaoKChen/Embedded-Embassy/ra4m1-embassy.git?rev=2a4d6d884694bfbf225aa17dc0fef6d4b7d2b8d8#2a4d6d884694bfbf225aa17dc0fef6d4b7d2b8d8"
+source = "git+ssh://git@github-XiaoKChen/Embedded-Embassy/ra4m1-embassy.git?rev=49f3928dd7326db3ee4290f1518fcbd5d0fa3473#49f3928dd7326db3ee4290f1518fcbd5d0fa3473"
 dependencies = [
  "cortex-m",
  "cortex-m-rt",

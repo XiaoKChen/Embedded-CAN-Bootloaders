@@ -48,7 +48,7 @@ boot-logic = { path = "../crates/boot-logic", default-features = false }
 # .cargo/config.toml; CI wires a deploy key). `default-features = false` keeps
 # defmt out of the lean graph; `ra4m1-embassy/defmt` in the `defmt` feature above
 # pulls it back for the debug flavor.
-ra4m1-embassy = { git = "ssh://git@github-XiaoKChen/Embedded-Embassy/ra4m1-embassy.git", rev = "2a4d6d884694bfbf225aa17dc0fef6d4b7d2b8d8", default-features = false }
+ra4m1-embassy = { git = "ssh://git@github-XiaoKChen/Embedded-Embassy/ra4m1-embassy.git", rev = "49f3928dd7326db3ee4290f1518fcbd5d0fa3473", default-features = false }
 ra4m1 = { workspace = true }
 
 # U0.3 (spike S2): thread-mode executor only — no interrupt executor; nothing

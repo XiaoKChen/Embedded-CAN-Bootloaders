@@ -292,7 +292,7 @@ VBTBKR Magic Survives CPU Reset And Is Consumed
     Execute Command                 emulation RunFor "1.0"
     ${vtor}=                        Read Model Uint    sysbus.cpu VectorTableOffset
     Should Be Equal As Integers     ${vtor}    ${BOOT_BASE}
-    ...                             the bootloader booted the application instead of staying in CAN update mode
+    ...                             the bootloader booted the application although the CAN-update magic was set
 
 Double Tap Magic Parks The Bootloader
     [Documentation]                 The double-tap / DFU-detach handoff word, written

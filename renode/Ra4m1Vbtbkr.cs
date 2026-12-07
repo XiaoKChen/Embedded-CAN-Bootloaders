@@ -9,7 +9,9 @@
 // Not here:    the PRCR.PRC1 write protection, VBTSR/VBTCR1 and the VBATT power-on clear (see
 //              WHAT IS FAKED below).
 // Invariants:  never linked into firmware; no reset changes a register.
-// See also:    crates/ra4m1-embassy/src/vbtbkr.rs; bootloader/src/main.rs; bootloader.robot;
+// See also:    the external `ra4m1-embassy` crate's `vbtbkr` module, which the bootloader links
+//              (pinned in bootloader/Cargo.toml), and its in-tree copy
+//              crates/ra4m1-embassy/src/vbtbkr.rs; bootloader/src/main.rs; bootloader.robot;
 //              bootloader.resc.
 //
 // WHY THIS EXISTS
@@ -20,7 +22,7 @@
 // access (`*(volatile uint32_t *)&R_SYSTEM->VBTBKR[4] = 0xB007CAFE`); the Rust code uses four
 // byte accesses.  The two only agree if the byte order of the 32-bit access is the chip's.
 //
-// Measured on an RA4M1 (2026-12-07, over SWD and with the CPU's own `ldr`/`str`): byte
+// Measured on an RA4M1, over SWD and with the CPU's own `ldr`/`str`: byte
 // registers 11 22 33 44 load as 0x11223344, and a 32-bit store of 0xB007CAFE leaves byte
 // registers B0 07 CA FE.  The bus packs byte register [n] into bits 31:24, although the core
 // is little-endian.  A plain `Memory.ArrayMemory` is little-endian (the same store leaves

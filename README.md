@@ -42,21 +42,28 @@ board that held a C++ application at `0x4000` and an erased metadata block:
   a magic written by C code with one 32-bit store was ignored. With the fix, traced with
   breakpoints on the board, a CAN-update magic written that way is consumed and enters CAN-only
   mode, and a double-tap magic written that way is consumed and enters parked mode.
+- With the fix, the C++ application's own request worked end to end over USB: a 1200-baud touch
+  on its CDC port (the Arduino core writes the double-tap word and resets) brought the board
+  back as `2341:0369` with the configured product name, a 32-digit serial number and both alt
+  settings, and it stayed listed for 25 s. `dfu-util -a0 -U` returned the 243,712 B slot,
+  identical to an SWD read of the same range. `dfu-util -a0 -D` of the 98,524 B application
+  ended in `dfuIDLE` with no error and read back identical, and `dfu-util -e` rebooted into the
+  application. The image downloaded was the one already in the slot, so this run does not show
+  that every block was rewritten.
 
-**Not yet run on hardware:** a USB DFU download or upload, a CAN update, and the physical
-double-tap. The board was resetting on the bench during that run, so the bootloader could not be
-held in parked mode. To fit 16 KB, issue #51 replaced three things the older hardware results
-below were obtained with, and apart from the boot described above none of the replacements has
-been exercised on silicon:
+**Not yet run on hardware:** a DFU download of a different image, the fault-injection and
+interlock cases, a CAN update, and the physical double-tap. To fit 16 KB, issue #51 replaced
+three things the older hardware results below were obtained with:
 
-- **USB DFU, the whole path.** A hand-written EP0-only USB device stack serves it: the register
+- **USB DFU.** A hand-written EP0-only USB device stack serves it: the register
   layer in `bootloader/src/drivers/usbfs.rs`, the transfers and flash in
   `bootloader/src/tasks/usb_dfu.rs`, the descriptors, requests and DFU state machine in
   `crates/boot-logic/src/dfu.rs`. `embassy-usb` is no longer linked into the bootloader, and the
-  parked-mode LED is a GPIO blink instead of the GPT PWM fade. No part of it has met a real host:
-  enumeration with the chip's unique ID as the serial-number string, the D+ pull-up following
-  VBUS, suspend and resume, a download with its deferred commit, an upload that ends in a
-  zero-length packet, DFU_DETACH, and the flash-owner latch shared with the CAN transport.
+  parked-mode LED is a GPIO blink instead of the GPT PWM fade. On one Windows host it has now
+  enumerated with the chip's unique ID as the serial-number string and served an upload, a
+  download through the manifest, and DFU_DETACH (the run above). Still unexercised: the D+
+  pull-up following a VBUS change, suspend and resume, a download that fails or is interrupted,
+  and the flash-owner latch shared with the CAN transport.
 - **Start-up** now makes the battery-backup domain valid and switches the chip from its reset
   low-voltage operating mode to high-speed mode before it raises the clock, and routes the USB
   pins on every boot path (`bootloader/src/board.rs`). It ran on the board in the boot above.
@@ -64,15 +71,15 @@ been exercised on silicon:
   [One application image for both bootloaders](#one-application-image-for-both-bootloaders). One
   C++ application booted through it; the state it is entered in was not inspected.
 
-These paths are covered by the host tests, the CI gates and the Renode suites only; Renode has no
-USBFS model, and emulation does not stand in for silicon on the other two.
+Beyond the runs above, these paths are covered by the host tests, the CI gates and the Renode
+suites only; Renode has no USBFS model.
 
 Issue #53 added two changes. The clock bring-up is now `ra4m1-embassy`'s (v1.3.1 and later),
 which writes `SCKDIVCR` bits 18:16 as FSP does and has its own operating-mode switch (it finds
 the mode already set by `board.rs`); it ran in the boot above. And the CAN0 bring-up and transmit
 routines and the USB interrupt handler now execute from `0xC0`–`0x3FF`, below the option bytes,
-where the C++ bootloader also runs code; no frame or USB transfer has passed through them on
-silicon yet.
+where the C++ bootloader also runs code. The USB interrupt handler ran from there in the DFU
+run above; no CAN frame has passed through the CAN routines on silicon yet.
 
 A suggested bench order, each step relying on the ones before it:
 
@@ -267,8 +274,11 @@ bootloaders keep the same contract:
   puts the most significant byte in the lowest byte register, so `VBTBKR[4..8]` then holds
   `B0 07 CA FE` and `VBTBKR[0..4]` holds `07 73 81 35`; code that writes the byte registers one
   at a time must use that order. `ra4m1-embassy`'s `vbtbkr::write_word` does so since v1.3.2;
-  up to v1.3.1 it used the opposite order, and neither bootloader recognised the other side's
-  request.
+  up to v1.3.1 it used the opposite order. So a Rust application built on v1.3.1 or earlier
+  (directly or through an `ra4m1-hal` that pins such a version) is not recognised by this
+  bootloader or by the C++ one until it is rebuilt on v1.3.2 or later: its request is ignored
+  and the word stays in the register. A Rust application rebuilt that way is in turn not
+  recognised by an Embassy bootloader from before issue #55.
 
 Two pieces of residual chip state differ on purpose. Both are left over from the C++
 bootloader's FSP start-up and are no part of the contract. They are harmless to an application
@@ -475,7 +485,8 @@ only under its `defmt` feature, and `demo-app` (always defmt) emits it unconditi
 An earlier lean build (the `embassy-usb` DFU stack on the 32 KB / `0x8000` map, before issue #51)
 was flashed on silicon (UNO R4 Minima via an ESP-Prog SWD probe and pyOCD). It booted a valid
 application, served a USB-DFU download, and re-entered DFU on a double-tap reset. The current
-lean image has not been flashed on hardware: see *Not yet run on hardware* under
+lean image was flashed on 2026-12-07: it booted an application and served a DFU upload and
+download. A CAN update and the physical double-tap have not run on it; see
 [Status](#status).
 
 ## Emulation (Renode) — run the suites

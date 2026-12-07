@@ -32,8 +32,8 @@ pub const CAN_UPDATE_WORD_OFFSET: usize = 4;
 /// (the value a C 32-bit load of that address returns).
 ///
 /// `byte_offset` must be one of the named `*_WORD_OFFSET` constants: the
-/// PAC exposes 512 byte slots but the RA4M1's real VBTBKR count is smaller
-/// (unverified, SPEC §9.4) — this project only ever touches bytes 0..12.
+/// chip has 512 byte registers (`uint8_t VBTBKR[512]` in `R7FA4M1AB.h`), of
+/// which this project only ever touches bytes 0..12.
 pub fn read_word(system: &SYSTEM, byte_offset: usize) -> u32 {
     let mut bytes = [0u8; 4];
     for (i, byte) in bytes.iter_mut().enumerate() {

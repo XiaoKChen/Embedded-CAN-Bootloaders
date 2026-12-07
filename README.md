@@ -27,13 +27,27 @@ built on).
 memory map: bootloader at `0x0000`–`0x3FFF`, application slot at `0x4000`, metadata record in the
 last flash block. The image-validity check, the state the application is entered in, and the
 enter-bootloader handoff match the C++ bootloader, so an application image built for one runs under
-the other. Issue #53 pinned `ra4m1-embassy` v1.3.1, whose vector table ends at `0xC0`, and put
+the other. Issue #53 moved to an `ra4m1-embassy` whose vector table ends at `0xC0`, and put
 bootloader code in the 832 B between it and the option bytes (see [Memory map](#memory-map)). The
-lean `bootloader.bin` is 14,684 B of the 16,384 B size gate (built with Rust 1.97.1; 14,664 B with
+lean `bootloader.bin` is 14,688 B of the 16,384 B size gate (built with Rust 1.97.1; 14,668 B with
 Rust 1.100).
 
-**Not yet run on hardware.** To fit 16 KB, issue #51 replaced three things the hardware results
-below were obtained with, and none of the replacements has run on silicon:
+**First run on hardware, 2026-12-07.** The 16 KB bootloader was flashed over SWD to an RA4M1
+board that held a C++ application at `0x4000` and an erased metadata block:
+
+- The flash read back identical to `bootloader.bin`, the option bytes were unchanged, and the
+  bootloader booted the application through the SP-word fallback.
+- That run found the handoff words stored in the wrong byte order (issue #55, see
+  [Entering the bootloader from the application](#one-application-image-for-both-bootloaders)):
+  a magic written by C code with one 32-bit store was ignored. With the fix, traced with
+  breakpoints on the board, a CAN-update magic written that way is consumed and enters CAN-only
+  mode, and a double-tap magic written that way is consumed and enters parked mode.
+
+**Not yet run on hardware:** a USB DFU download or upload, a CAN update, and the physical
+double-tap. The board was resetting on the bench during that run, so the bootloader could not be
+held in parked mode. To fit 16 KB, issue #51 replaced three things the older hardware results
+below were obtained with, and apart from the boot described above none of the replacements has
+been exercised on silicon:
 
 - **USB DFU, the whole path.** A hand-written EP0-only USB device stack serves it: the register
   layer in `bootloader/src/drivers/usbfs.rs`, the transfers and flash in
@@ -45,18 +59,20 @@ below were obtained with, and none of the replacements has run on silicon:
   zero-length packet, DFU_DETACH, and the flash-owner latch shared with the CAN transport.
 - **Start-up** now makes the battery-backup domain valid and switches the chip from its reset
   low-voltage operating mode to high-speed mode before it raises the clock, and routes the USB
-  pins on every boot path (`bootloader/src/board.rs`).
+  pins on every boot path (`bootloader/src/board.rs`). It ran on the board in the boot above.
 - **The jump** enters the application with interrupts disabled and in the chip state listed under
-  [One application image for both bootloaders](#one-application-image-for-both-bootloaders).
+  [One application image for both bootloaders](#one-application-image-for-both-bootloaders). One
+  C++ application booted through it; the state it is entered in was not inspected.
 
 These paths are covered by the host tests, the CI gates and the Renode suites only; Renode has no
 USBFS model, and emulation does not stand in for silicon on the other two.
 
-Issue #53 added two changes that have not run on silicon either. The clock bring-up is now
-`ra4m1-embassy` v1.3.1's, which writes `SCKDIVCR` bits 18:16 as FSP does and has its own
-operating-mode switch (it finds the mode already set by `board.rs`). And the CAN0 bring-up and
-transmit routines and the USB interrupt handler now execute from `0xC0`–`0x3FF`, below the option
-bytes, where the C++ bootloader also runs code.
+Issue #53 added two changes. The clock bring-up is now `ra4m1-embassy`'s (v1.3.1 and later),
+which writes `SCKDIVCR` bits 18:16 as FSP does and has its own operating-mode switch (it finds
+the mode already set by `board.rs`); it ran in the boot above. And the CAN0 bring-up and transmit
+routines and the USB interrupt handler now execute from `0xC0`–`0x3FF`, below the option bytes,
+where the C++ bootloader also runs code; no frame or USB transfer has passed through them on
+silicon yet.
 
 A suggested bench order, each step relying on the ones before it:
 
@@ -246,7 +262,13 @@ bootloaders keep the same contract:
   first statement of `main`.
 - **Entering the bootloader from the application.** Write `0xB007CAFE` to `VBTBKR[4..8]` under
   the PRCR unlock, then system-reset. `VBTBKR[0..4]` stays reserved for the double-tap magic
-  `0x07738135`.
+  `0x07738135`. Write each word with one 32-bit store, as the C++ applications and the Arduino
+  core do (`*(volatile uint32_t *)&R_SYSTEM->VBTBKR[4] = 0xB007CAFE`). On the chip that store
+  puts the most significant byte in the lowest byte register, so `VBTBKR[4..8]` then holds
+  `B0 07 CA FE` and `VBTBKR[0..4]` holds `07 73 81 35`; code that writes the byte registers one
+  at a time must use that order. `ra4m1-embassy`'s `vbtbkr::write_word` does so since v1.3.2;
+  up to v1.3.1 it used the opposite order, and neither bootloader recognised the other side's
+  request.
 
 Two pieces of residual chip state differ on purpose. Both are left over from the C++
 bootloader's FSP start-up and are no part of the contract. They are harmless to an application
@@ -398,7 +420,7 @@ Toolchain is pinned via [`rust-toolchain.toml`](rust-toolchain.toml) (stable, wi
 `thumbv7em-none-eabihf` target and `llvm-tools`); `rustup show` picks it up automatically.
 
 The bootloader takes `ra4m1-embassy` from the private GitHub repo
-`Embedded-Embassy/ra4m1-embassy` as a git dependency pinned by `rev` (v1.3.1) in
+`Embedded-Embassy/ra4m1-embassy` as a git dependency pinned by `rev` (v1.3.2) in
 [`bootloader/Cargo.toml`](bootloader/Cargo.toml) (the in-tree `crates/ra4m1-embassy` is a separate,
 older copy that serves `demo-app` and `ra4m1-hal`). Cargo fetches it with the git CLI over SSH
 (`git-fetch-with-cli` in [`.cargo/config.toml`](.cargo/config.toml)), so a build needs read
@@ -434,10 +456,10 @@ application nor completes an update:
 
 | Flavor | Command | `bootloader.bin` | Logging | Panic |
 |--------|---------|------------------|---------|-------|
-| **Lean** (shipped) | `cargo build --release -p bootloader` | **14,684 B** | none: defmt is absent from the graph | reset (`SCB::sys_reset`) |
-| **Debug** (bring-up only) | `cargo build --release -p bootloader --features defmt` | 22,368 B, larger than the 16 KB region | `defmt` over RTT | `panic-probe` (log, then reset) |
+| **Lean** (shipped) | `cargo build --release -p bootloader` | **14,688 B** | none: defmt is absent from the graph | reset (`SCB::sys_reset`) |
+| **Debug** (bring-up only) | `cargo build --release -p bootloader --features defmt` | 22,372 B, larger than the 16 KB region | `defmt` over RTT | `panic-probe` (log, then reset) |
 
-Both sizes are for Rust 1.97.1; Rust 1.100 gives 14,664 B and 22,276 B.
+Both sizes are for Rust 1.97.1; Rust 1.100 gives 14,668 B and 22,280 B.
 
 Only the lean build fits the 16,384 B (`0x4000`) bootloader region, and only it is size-gated (CI
 and `scripts/build-out.*`). The debug image links into `0x0000`–`0x7FFF`, over the start of the

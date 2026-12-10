@@ -22,9 +22,9 @@
 - **eth_w5500.c** — Initializes the W5500 over SPI2 and provides Ethernet/DHCP state and address information.
 - **eth_w5500.h** — Declares the W5500 startup, IP-wait, and IP-info interface.
 - **http_ota_server.c** — Implements the HTTP status, self-OTA, node management, and package routes, with a worker to serialize mutating operations.
-- **http_ota_server.h** — Declares HTTP server startup and package-resume entry points; documents the route contract.
-- **node_flash.c** — Stages node firmware, discovers running apps and parked updaters, flashes them over CAN, and performs node recovery.
-- **node_flash.h** — Declares the node flashing, scanning, app-info, recovery, and status interfaces.
+- **http_ota_server.h** — Declares HTTP server startup and package-resume entry points; documents the route contract (`/node/scan` adds `serial` for a parked updater that answers SERIAL).
+- **node_flash.c** — Stages node firmware, discovers running apps and parked updaters (an updater's JSON entry carries its JSON-escaped unit serial when known, `""` when none is provisioned, and omits the field otherwise), flashes them over CAN, and performs node recovery.
+- **node_flash.h** — Declares the node flashing, scanning (name and unit serial), app-info, recovery, and status interfaces.
 - **ota_update.c** — Writes and validates an application image in the inactive OTA slot, switches the boot partition, and supports aborting an update.
 - **ota_update.h** — Declares the transport-independent A/B self-update interface and its session/error contract.
 - **package_update.c** — Stages and validates update packages (capped at 0x780000), records pending relay state, updates the brain if needed, and relays node images.

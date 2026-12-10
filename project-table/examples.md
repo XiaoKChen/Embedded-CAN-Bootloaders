@@ -14,12 +14,12 @@
 ### examples/node_app/
 - **Responsibility:** Reference ESP-IDF CAN-updatable node application illustrating health/recovery startup, CAN update service setup, and the node application handoff. (Stock Arduino-ESP32 apps use `components/arduino_node_app/` instead.)
 - **Key files:** `CMakeLists.txt`, `main/node_app.c`, `main/can_service.c`, `main/can_service.h`, `main/CMakeLists.txt`, `main/Kconfig.projbuild`.
-- **Relationships:** Uses shared `can_updater_client` and `dfu_config` APIs; its local CAN service transports update-protocol requests and replies using the shared app-control codec and can restart into the updater after acknowledging ENTER_UPDATER.
+- **Relationships:** Uses shared `can_updater_client`, `dfu_config` and `serial_record` APIs; its local CAN service transports update-protocol requests and replies using the shared app-control codec and can restart into the updater after acknowledging ENTER_UPDATER. It stays silent to updater-only commands (INFO, SERIAL, EXIT_UPDATER).
 
 - **CMakeLists.txt** — Configures the ESP-IDF node-app project.
-- **main/node_app.c** — Provides the reference boot order, CAN update ID selection, self-test/image confirmation, and application-run placeholder.
-- **main/can_service.c** — Implements the node-side CAN update protocol transport and ENTER_UPDATER handling.
-- **main/can_service.h** — Declares the node CAN service interface and associated service types.
+- **main/node_app.c** — Provides the reference boot order, identity logging (including the unit serial or "not provisioned"), CAN update ID selection, self-test/image confirmation, and application-run placeholder.
+- **main/can_service.c** — Implements the node-side CAN update protocol transport and ENTER_UPDATER handling, and reads the unit serial record from `cancfg` + 0x100 (`can_service_load_serial`, never fails).
+- **main/can_service.h** — Declares the node CAN service interface (update IDs, unit serial, service start) and associated service types.
 - **main/CMakeLists.txt** — Declares the ESP-IDF main component and its sources/dependencies.
 - **main/Kconfig.projbuild** — Defines the app's TWAI pins and bitrate, which must match the updater's (the board profile in `cancfg`, or GPIO4/5 at 250 kbit/s by default).
 

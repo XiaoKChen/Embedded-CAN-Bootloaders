@@ -33,8 +33,14 @@ Issue #58 added the [unit serial](#unit-serial): the bootloader reads a per-boar
 data flash and reports it over CAN and as the USB serial-number string. The lean `bootloader.bin`
 is 15,236 B of the 16,384 B size gate, built with Rust 1.100 (14,668 B before issue #58).
 
-The unit serial has not run on hardware. It is covered by the host tests (the record parser, the
-CAN query in every session phase, the USB string); the Renode suites have no case for it.
+**Unit serial on hardware, 2026-12-10.** The bootloader was flashed over SWD to an RA4M1 board
+(ODU Air Sensor) that held a C++ application and a provisioned serial record. The flash read
+back identical to `bootloader.hex`, the application booted, and after a 1200-baud touch the
+board enumerated as `2341:0369` with the provisioned serial as its USB serial number on both alt
+settings; `dfu-util -e` returned to the application. With the record's data-flash block erased,
+the serial number was the 32-digit chip ID again. The CAN `SERIAL` query has not run on a real
+bus: it is covered by the host tests (the CAN query in every session phase) and by scratch
+Renode cases; the committed Renode suites have no case for it.
 
 **First run on hardware, 2026-12-07.** The 16 KB bootloader was flashed over SWD to an RA4M1
 board that held a C++ application at `0x4000` and an erased metadata block:

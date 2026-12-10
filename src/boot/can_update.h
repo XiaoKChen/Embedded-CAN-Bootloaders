@@ -21,17 +21,25 @@
  *     0x05 VERIFY  bytes2..5 = expected image CRC32, uint32 LE
  *     0x06 GO
  *
- *   Text queries, valid in any phase, answered by the integration layer
- *   without touching the session (main.c can_service_text_query picks the
- *   text, this file encodes the reply: can_update_encode_text_reply):
- *     0x07 INFO    -> the USB product name
+ *   Text queries, answered by the integration layer without touching the
+ *   session (main.c can_service_text_query picks the text, this file encodes
+ *   the reply: can_update_encode_text_reply):
+ *     0x07 INFO    -> the USB product name; answered in any phase
  *     0x0B SERIAL  -> the unit serial text (serial_record.h: printable ASCII
  *                  only). It is read from its record once, at startup, so a
  *                  board reports the same serial for the whole run. A board
  *                  without one still answers, with length 0, so a host can
  *                  tell it from a bootloader that predates SERIAL (no reply,
  *                  or a single NAK frame from releases before the frame
- *                  filter)
+ *                  filter). Two rules INFO does not have:
+ *                  - NO reply while a transfer is in progress (phase
+ *                    TRANSFER): sending the 5 frames blocks the service loop
+ *                    long enough to lose DATA frames. A host takes the
+ *                    silence as "serial unknown" and asks again later;
+ *                  - it is never session activity: in no phase does it
+ *                    restart the caller's idle timeout or flash-ownership
+ *                    timeout, so a host that only asks for serials cannot
+ *                    hold a session, or flash, open.
  *   Reply to both, 5 frames on the reply ID:
  *     {0x79, cmd, text_len, protocol version, 0xFF, 0xFF, 0xFF, 0xFF}, then
  *     the 32-byte text field, 8 bytes per frame in order, ASCII, 0x00-padded
@@ -127,8 +135,9 @@
  *               buffer (can_update_state_t) and the flash HAL contract
  *               (can_update_hal_t).
  * Not here:     Answering INFO and SERIAL (the integration layer, main.c
- *               can_service_text_query: where the text comes from and what
- *               counts as activity); only their reply encoding is here;
+ *               can_service_text_query: where the text comes from, SERIAL's
+ *               silence during a transfer and what counts as activity); only
+ *               their reply encoding is here;
  *               the CAN driver (can_polled.h); the reset after GO, the idle
  *               timeout and the ownership timeout (the caller, main.c, via
  *               can_update_end_session); which transport owns flash (the
@@ -270,8 +279,8 @@ void can_update_init(can_update_state_t *st, const can_update_hal_t *hal,
 /**
  * True when a received frame is an update-protocol frame for this engine
  * (rules in the file header). The caller uses it to pick INFO and SERIAL out
- * and to restart its idle timer; can_update_handle_frame ignores everything
- * else.
+ * and to restart its idle timer (never for SERIAL, see the file header);
+ * can_update_handle_frame ignores everything else.
  */
 bool can_update_accepts_frame(const can_update_state_t *st, uint32_t id,
                               uint8_t dlc, const uint8_t data[8]);

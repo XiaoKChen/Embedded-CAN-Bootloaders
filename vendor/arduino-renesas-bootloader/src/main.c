@@ -507,7 +507,9 @@ static void can_deinit_and_reset(void)
  * No such text (unproven window, absent/invalid block or record) ->
  * text_len = 0 and all 32 text bytes 0x00; SERIAL is still answered then, so
  * a host can tell "no serial" from a bootloader without the command. A build
- * without DFU_CUSTOM_NAME has neither parser, so it reports text_len = 0. */
+ * without DFU_CUSTOM_NAME has neither parser, so it reports text_len = 0.
+ * Whether SERIAL is answered at all, and what counts as session activity, is
+ * can_service_once's decision. */
 _Static_assert(DFU_CONFIG_STR_MAX <= CAN_UPDATE_TEXT_FIELD_SIZE &&
                SERIAL_RECORD_STR_MAX <= CAN_UPDATE_TEXT_FIELD_SIZE,
                "the INFO and SERIAL texts must fit the reply's text field");
@@ -546,12 +548,13 @@ static void can_service_text_query(uint8_t cmd)
  * the GO reset. Shared by the CAN-only mode and the combined DFU+CAN loop.
  * Returns true once an accepted update-protocol frame has been handled
  * (can_update_accepts_frame: can_cmd_id, DLC 8, command byte HELLO..INFO or
- * SERIAL, 0xFF padding), except INFO/SERIAL while the session is IDLE; the
- * CAN-only mode's idle timeout restarts only on those. Provisioned boards
- * share can_cmd_id with their app's request ID, so the master's periodic app
- * polls (ISO-TP) land here too: they get no reply and must not keep a
- * stranded board in CAN-only mode. Neither may a host that only scans with
- * INFO/SERIAL. */
+ * SERIAL, 0xFF padding), except INFO while the session is IDLE and SERIAL
+ * in every phase. The callers restart their timers on true only: the
+ * CAN-only mode's idle timeout, and the parked loop's flash-ownership
+ * timeout (can_last_frame_ms). Provisioned boards share can_cmd_id with
+ * their app's request ID, so the master's periodic app polls (ISO-TP) land
+ * here too: they get no reply and must not keep a stranded board in CAN-only
+ * mode. Neither may a host that only scans with INFO/SERIAL. */
 static bool can_service_once(void)
 {
   /* Zero-init: out-params are written by the callees before use, but gcc
@@ -575,14 +578,25 @@ static bool can_service_once(void)
     return false;
   }
 
-  /* INFO and SERIAL (the only accepted commands from INFO up) are intercepted
-   * before the update engine: their 5-frame reply does not fit the engine's
-   * one-reply-per-frame contract. Answering them does not touch or advance
-   * the update session state, so they count as activity only inside a
-   * session. */
-  if (data[0] >= CAN_UPDATE_CMD_INFO) {
-    can_service_text_query(data[0]);
-    return can_state.phase != CAN_UPDATE_PHASE_IDLE;
+  /* INFO and SERIAL are intercepted before the update engine: their 5-frame
+   * reply does not fit the engine's one-reply-per-frame contract. Each is
+   * matched by its own opcode, so a command accepted in the future cannot
+   * fall into a text reply by sitting next to them. Answering either does
+   * not touch or advance the update session state. */
+  if (data[0] == CAN_UPDATE_CMD_INFO) {
+    can_service_text_query(CAN_UPDATE_CMD_INFO);
+    return can_state.phase != CAN_UPDATE_PHASE_IDLE;  /* activity only inside a session */
+  }
+  if (data[0] == CAN_UPDATE_CMD_SERIAL) {
+    /* Silent during a transfer: the five blocking sends would starve DATA
+     * reception (the host sends a window without waiting), and the host
+     * takes silence as "serial unknown". Never activity, in any phase: a
+     * host that keeps asking for the serial must not hold a session, flash
+     * ownership or CAN update mode open. */
+    if (can_state.phase != CAN_UPDATE_PHASE_TRANSFER) {
+      can_service_text_query(CAN_UPDATE_CMD_SERIAL);
+    }
+    return false;
   }
 
   if (can_update_handle_frame(&can_state, id, dlc, data, reply, &action)) {

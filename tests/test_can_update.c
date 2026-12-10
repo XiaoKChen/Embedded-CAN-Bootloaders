@@ -21,7 +21,8 @@
  * Not covered:  The target flash HAL and the update-in-progress marker write
  *               (the fork's src/main.c; the fake erase is atomic), and what
  *               main.c decides around a text query: where the text comes
- *               from and what counts as activity.
+ *               from, SERIAL's silence during a transfer, and that SERIAL
+ *               never restarts a timeout.
  *
  * @see     can_update.h, rules/testing.md
  */

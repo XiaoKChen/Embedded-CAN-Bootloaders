@@ -7,8 +7,9 @@
  *
  * Covers:       A valid record, the 32-char and empty boundaries, every rejection (length over
  *               the maximum, magic, version, crc, a serial byte that is not printable ASCII),
- *               the erased and all-zero flash images, and the golden record shared with the
- *               provisioning tools.
+ *               the erased and all-zero flash images, the contract's shared golden record
+ *               ("A7-000-IDU", a 44-byte literal) and the bytes of this branch's "S3-001-IDU"
+ *               example.
  * Not covered:  Reading the record from flash on target.
  *
  * @see     serial_record.h, rules/testing.md
@@ -124,8 +125,27 @@ static void test_reserved_field_is_ignored(void)
     TEST_ASSERT_EQUAL_UINT8(strlen(TEST_SERIAL), serial_record_parse(s_record, &serial));
 }
 
-/* Byte-exact record for "S3-001-IDU": the same vector the provisioning tools
- * and the other bootloader variants must produce and accept. */
+/* The contract's shared golden record, "A7-000-IDU", as the 44 bytes every bootloader variant
+ * and provisioning tool must produce and accept. A literal, not built by this file's helpers,
+ * so an error shared by the builder and the parser cannot hide. */
+static void test_shared_golden_record_parses(void)
+{
+    static const uint8_t golden[SERIAL_RECORD_SIZE] = {
+        0xA1, 0x71, 0x5E, 0xDF, 0x01, 0x0A, 0xFF, 0xFF,
+        0x41, 0x37, 0x2D, 0x30, 0x30, 0x30, 0x2D, 0x49, 0x44, 0x55,
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        0x31, 0xB3, 0x1F, 0xE1,
+    };
+    const char *serial = NULL;
+
+    TEST_ASSERT_EQUAL_UINT8(10u, serial_record_parse(golden, &serial));
+    TEST_ASSERT_EQUAL_PTR(&golden[SERIAL_RECORD_OFF_SERIAL], serial);
+    TEST_ASSERT_EQUAL_MEMORY("A7-000-IDU", serial, 10u);
+}
+
+/* Byte-exact record for this branch's example serial "S3-001-IDU" (the docs quote its bytes):
+ * what the fixture builds is what a provisioning tool writes. */
 static void test_golden_record(void)
 {
     static const uint8_t golden_head[] = {
@@ -237,6 +257,7 @@ int main(void)
     RUN_TEST(test_space_and_punctuation_are_allowed);
     RUN_TEST(test_every_printable_ascii_byte_is_allowed);
     RUN_TEST(test_reserved_field_is_ignored);
+    RUN_TEST(test_shared_golden_record_parses);
     RUN_TEST(test_golden_record);
     RUN_TEST(test_serial_len_zero_is_no_serial);
     RUN_TEST(test_serial_len_over_max_fails);

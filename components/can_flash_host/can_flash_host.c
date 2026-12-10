@@ -561,10 +561,18 @@ static can_flash_host_status_t serial_probe(can_flash_host_t *h, uint16_t cmd_id
             memcpy(&found.serial[off], f.data, CAN_FLASH_HOST_DLC);
         }
         if (off != SERIAL_RECORD_STR_MAX || found.serial_len > SERIAL_RECORD_STR_MAX) { continue; }
-        /* The frames carry no sequence numbers: non-zero padding means a lost or foreign frame. */
-        uint32_t pad = found.serial_len;
-        while (pad < SERIAL_RECORD_STR_MAX && found.serial[pad] == '\0') { ++pad; }
-        if (pad != SERIAL_RECORD_STR_MAX) { continue; }
+        /* The frames carry no sequence numbers: a serial byte that is not printable ASCII (the
+         * record's own rule) or non-zero padding means a lost or foreign frame, and such text
+         * must never reach a caller's terminal or JSON. */
+        uint32_t good = 0u;
+        for (; good < SERIAL_RECORD_STR_MAX; ++good) {
+            const uint8_t c = (uint8_t)found.serial[good];
+            const bool ok = (good < found.serial_len)
+                                ? (c >= SERIAL_RECORD_CHAR_MIN && c <= SERIAL_RECORD_CHAR_MAX)
+                                : (c == 0u);
+            if (!ok) { break; }
+        }
+        if (good != SERIAL_RECORD_STR_MAX) { continue; }
         *serial = found;
         break;
     }

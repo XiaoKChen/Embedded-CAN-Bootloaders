@@ -12,8 +12,8 @@
  *               sequence wrap and rewind; clock wrap; CRC, size and image rejection; flash
  *               failure retry; INFO, scan and discovery (mixed apps and updaters, capacity,
  *               foreign frames); APP_INFO and ENTER_UPDATER outcomes; the SERIAL query (present,
- *               none, legacy NAK, silence, short and shifted bursts, in discovery); transport
- *               errors.
+ *               none, legacy NAK, silence, short and shifted bursts, non-printable bytes, an
+ *               updater silent mid-transfer, in discovery); transport errors.
  * Not covered:  Real TWAI timing and bus-off (can_link, the bench tests).
  *
  * @see     can_flash_host.h, can_update.h, app_control.h, rules/testing.md
@@ -158,6 +158,7 @@ static void dispatch(uint32_t node, const can_flash_host_frame_t *frame)
         return;
     }
     if (frame->data[0] == CAN_UPDATE_CMD_SERIAL && s_serial_aware[node]) {
+        if (can_update_transfer_in_flight(&s_nodes[node])) { return; }  /* as the updater: silent mid-transfer */
         const uint8_t header[8] = { CAN_UPDATE_REPLY_MARKER, CAN_UPDATE_CMD_SERIAL, s_serial_len[node],
                                     CAN_UPDATE_PROTOCOL_VERSION, 0xFFu, 0xFFu, 0xFFu, 0xFFu };
         for (uint32_t i = 0u; i <= SERIAL_RECORD_STR_MAX / CAN_FLASH_HOST_DLC; ++i) {
@@ -928,6 +929,54 @@ static void test_serial_malformed_dlc_is_unknown(void)
     can_flash_host_serial_t serial;
     TEST_ASSERT_EQUAL(CAN_FLASH_HOST_STATUS_OK, query_serial(&serial));
     TEST_ASSERT_FALSE(serial.known);
+    TEST_ASSERT_EQUAL(CAN_FLASH_HOST_STATUS_OK, s_host.result.status);
+}
+/* A reply that is complete and well framed but carries a byte outside printable ASCII is never
+ * handed to the caller, wherever the byte sits; a space or punctuation is an ordinary serial. */
+static void test_serial_with_a_non_printable_byte_is_unknown(void)
+{
+    static const uint8_t rejected[] = { 0x1Bu, 0x0Au, 0x00u, 0x7Fu, 0x80u, 0x1Fu, 0xFFu };
+    can_flash_host_serial_t serial;
+    for (uint32_t i = 0u; i < sizeof(rejected); ++i) {
+        for (uint32_t at = 0u; at < 10u; at += 9u) {
+            provision_serial(0u, "S3-001-IDU");
+            s_serials[0][at] = (char)rejected[i];
+            TEST_ASSERT_EQUAL(CAN_FLASH_HOST_STATUS_OK, query_serial(&serial));
+            TEST_ASSERT_FALSE(serial.known);
+            TEST_ASSERT_EQUAL_UINT8(0u, serial.serial_len);
+            TEST_ASSERT_EQUAL_STRING("", serial.serial);
+        }
+    }
+    provision_serial(0u, " S3 001/IDU_#7 (rev.B) ~!\"");
+    TEST_ASSERT_EQUAL(CAN_FLASH_HOST_STATUS_OK, query_serial(&serial));
+    TEST_ASSERT_TRUE(serial.known);
+    TEST_ASSERT_EQUAL_STRING(" S3 001/IDU_#7 (rev.B) ~!\"", serial.serial);
+}
+/* While DATA windows are in flight the updater does not answer SERIAL: the host reports the
+ * serial as unknown, and the stranded session is exactly where it was (SERIAL is not activity). */
+static void test_serial_during_a_transfer_is_unknown_and_leaves_the_session(void)
+{
+    static const uint8_t hello[8] = { CAN_UPDATE_CMD_HELLO, CAN_UPDATE_PROTOCOL_VERSION, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+    static const uint8_t size[8]  = { CAN_UPDATE_CMD_SIZE, 0xFF, 0x00, 0x10, 0x00, 0x00, 0xFF, 0xFF };
+    static const uint8_t erase[8] = { CAN_UPDATE_CMD_ERASE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+    static const uint8_t data[8]  = { CAN_UPDATE_CMD_DATA, 0x00, 1, 2, 3, 4, 5, 6 };
+    static can_update_state_t before;
+    const uint8_t *const session[] = { hello, size, erase, data };
+    uint8_t reply[8];
+    can_update_action_t action;
+
+    provision_serial(0u, "S3-001-IDU");
+    for (uint32_t i = 0u; i < sizeof(session) / sizeof(session[0]); ++i) {
+        (void)can_update_handle_frame(&s_nodes[0], s_cmd[0], CAN_FLASH_HOST_DLC, session[i], reply, &action);
+    }
+    TEST_ASSERT_EQUAL(CAN_UPDATE_PHASE_TRANSFER, s_nodes[0].phase);
+    memcpy(&before, &s_nodes[0], sizeof(before));
+
+    can_flash_host_serial_t serial;
+    TEST_ASSERT_EQUAL(CAN_FLASH_HOST_STATUS_OK, query_serial(&serial));
+    TEST_ASSERT_FALSE(serial.known);
+    TEST_ASSERT_EQUAL_UINT32(CAN_FLASH_HOST_ATTEMPTS, s_commands[CAN_UPDATE_CMD_SERIAL]);
+    TEST_ASSERT_EQUAL_MEMORY(&before, &s_nodes[0], sizeof(before));
 }
 static void test_serial_transport_error_and_invalid_args(void)
 {
@@ -1065,6 +1114,8 @@ int main(int argc, char **argv)
     RUN_TEST(test_serial_shifted_or_oversized_burst_is_unknown);
     RUN_TEST(test_serial_malformed_dlc_is_unknown);
     RUN_TEST(test_serial_transport_error_and_invalid_args);
+    RUN_TEST(test_serial_with_a_non_printable_byte_is_unknown);
+    RUN_TEST(test_serial_during_a_transfer_is_unknown_and_leaves_the_session);
     RUN_TEST(test_serial_query_leaves_the_update_session_alone);
     RUN_TEST(test_discover_reports_updater_serials);
     RUN_TEST(test_scan_still_lists_updaters_only);

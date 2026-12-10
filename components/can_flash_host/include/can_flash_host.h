@@ -125,12 +125,13 @@ typedef struct {
 } can_flash_host_info_t;
 
 /* A parked updater's unit serial (SERIAL, 0x0B). known is false when the updater did not give
- * the complete v1 reply: it predates SERIAL (unknown-command NAK), stayed silent, or the burst
- * was short. known with serial_len 0 means "no serial provisioned". */
+ * the complete, valid v1 reply: it predates SERIAL (unknown-command NAK), stayed silent (as it
+ * does while a firmware transfer is in flight), or the burst was short or malformed. known with
+ * serial_len 0 means "no serial provisioned". */
 typedef struct {
     bool known;
     uint8_t serial_len;
-    char serial[SERIAL_RECORD_STR_MAX + 1u]; /* raw ASCII bytes + NUL; use serial_len */
+    char serial[SERIAL_RECORD_STR_MAX + 1u]; /* printable ASCII (0x20..0x7E) + NUL */
 } can_flash_host_serial_t;
 
 typedef enum {
@@ -176,9 +177,12 @@ can_flash_host_status_t can_flash_host_info(can_flash_host_t *host, uint16_t cmd
  * CAN_FLASH_HOST_ATTEMPTS sends, CAN_FLASH_HOST_ACK_MS each; frames already queued are
  * discarded first (no quiet-bus wait). OK covers every answer and the lack of one: check
  * serial->known (see can_flash_host_serial_t). An updater's unknown-command NAK ends the query
- * at once (result.nak / result.arg hold it); only silence and short bursts are retried. The
- * 0x00 padding past serial_len is checked, so a shifted burst is not taken for a serial.
- * TRANSPORT and INVALID_ARG as elsewhere. Never changes the node's update session. */
+ * at once (result.nak / result.arg hold it); only silence and short bursts are retried. A
+ * reply is accepted only if all five frames are DLC 8, serial_len <= 32, every serial byte is
+ * printable ASCII and the padding past serial_len is 0x00, so a shifted burst or a control
+ * character is never handed on; a malformed or short frame on the reply ID also ends as
+ * "unknown", not as an error. TRANSPORT and INVALID_ARG as elsewhere. Never changes the node's
+ * update session, and the updater does not count the query as session activity. */
 can_flash_host_status_t can_flash_host_serial(can_flash_host_t *host, uint16_t cmd_id,
                                              uint16_t reply_id, can_flash_host_serial_t *serial);
 /* Parked updaters only: a running app is silent to INFO (see _discover).
@@ -193,7 +197,8 @@ can_flash_host_status_t can_flash_host_scan(can_flash_host_t *host, uint16_t fro
  * ID: an app's complete valid burst reports APP; the updater's unknown-command
  * NAK (0x05/0x00) triggers the INFO exchange and reports UPDATER, followed by
  * one SERIAL query on its reply ID (answered at once by every updater: the
- * serial, or a legacy updater's NAK = serial.known false); silence or
+ * serial, or a legacy updater's NAK = serial.known false; only an updater in
+ * the middle of a transfer lets that window run out); silence or
  * anything else is skipped. Silent IDs cost one CAN_FLASH_HOST_SCAN_MS window
  * (as scan); a parked updater costs up to three. Like app requests, stale frames
  * are flushed without a quiet-bus wait, so a busy bus does not stall it.

@@ -265,7 +265,7 @@ Options:
 | `--enter-bootloader` | off | reboot a running app into the bootloader via the Airform `/enter_bootloader` RPC first; then flash (or, with no firmware, just reboot and exit) |
 | `--board-rx` | `0x07` | target board Airform RX CAN ID (host → board) for the `/enter_bootloader` RPC |
 | `--board-tx` | `0x08` | target board Airform TX CAN ID (board → host, Flow Control) |
-| `--info` | off | ask the parked bootloader (at `--id-tx`/`--id-rx`) for its product name and unit serial and exit: the `INFO: ...` line as before, then `SERIAL: '<serial>'`, `SERIAL: not provisioned` or `SERIAL: unknown (the updater does not report one)` |
+| `--info` | off | ask the parked bootloader (at `--id-tx`/`--id-rx`) for its product name and unit serial and exit: the `INFO: ...` line as before, then `SERIAL: '<serial>'`, `SERIAL: not provisioned` or `SERIAL: unknown (no valid SERIAL reply)` (an updater that predates SERIAL, silence, or a malformed reply) |
 | `--app-info` | off | ask a **running** node app (at `--id-tx`/`--id-rx`) for its project name and version (APP_INFO) and exit; run it alone |
 | `--enter-updater` | off | ask a **running** node app to restart into its CAN updater (ENTER_UPDATER) first; then flash (or, with no firmware, just park it and exit) |
 | `--exit-updater` | off | release a node **parked in its updater** (EXIT_UPDATER, `0x0A`, at `--id-tx`/`--id-rx`): it restarts into its `otadata`-selected app (2 s per attempt, then up to 5 s of APP_INFO re-probing); run it alone |

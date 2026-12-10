@@ -844,8 +844,8 @@ def probe_serial(bus, cmd_id, reply_id, timeout, attempts=1):
     Returns the serial text, "" when the updater has none provisioned, or None
     when the serial is unknown: an updater that predates SERIAL NAKs it (answered
     at once, not retried), or nothing usable arrived within `attempts` (silence,
-    as from an updater in the middle of a transfer, or a short or malformed
-    reply). Unknown is an answer, never an error."""
+    as from an updater that received DATA within the last 2 s, or a short or
+    malformed reply). Unknown is an answer, never an error."""
     for _ in range(attempts):
         while bus.recv(0.0) is not None:
             pass  # flush stale traffic
@@ -876,9 +876,10 @@ def probe_serial(bus, cmd_id, reply_id, timeout, attempts=1):
 
 
 def format_serial(serial):
-    """Display text for a query_serial()/probe_serial() result."""
+    """Display text for a query_serial()/probe_serial() result. None covers silence, a
+    malformed reply and an updater that predates SERIAL alike, so the text names none of them."""
     if serial is None:
-        return "unknown (the updater does not report one)"
+        return "unknown (no valid SERIAL reply)"
     return repr(serial) if serial else "not provisioned"
 
 
@@ -1076,7 +1077,9 @@ class FakeBootloader(threading.Thread):
         elif cmd == CMD_INFO:
             self._reply_text(CMD_INFO, self.product_name)
         elif cmd == CMD_SERIAL and self.serial is not None:
-            if self._state != "data":  # like the updater: silent while a transfer is in flight
+            # The updater is silent for 2 s after each DATA frame; this fake, with no clock, for
+            # as long as it awaits DATA.
+            if self._state != "data":
                 self._reply_text(CMD_SERIAL, self.serial)
         elif cmd == CMD_EXIT_UPDATER and not self.legacy:
             # Like the real engine: any phase until GO, the right key, a bootable app; every NAK
@@ -1485,6 +1488,9 @@ def run_scan_selftest():
     check(decode_serial_reply(b"\x79\x0b\x04", b"ABCD".ljust(SERIAL_FIELD, b"\x00")) is None,
           "short SERIAL header accepted")
     check(printable_text("a\x1b[31m\x07b\n") == "a?[31m?b?", "control characters reach the terminal")
+    check(format_serial(None) == "unknown (no valid SERIAL reply)"
+          and format_serial("") == "not provisioned" and format_serial("S3") == "'S3'",
+          "SERIAL display text changed")
     print("selftest PASS: default scan found all boards with correct "
           "name/cmd/reply/serial (provisioned, none, updater without SERIAL), "
           "including the known-device cmd id, no false positives; SERIAL replies "

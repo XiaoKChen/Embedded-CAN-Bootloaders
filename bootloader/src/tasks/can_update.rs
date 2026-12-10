@@ -30,8 +30,11 @@
 //!              executor. During ERASE the task yields to the executor once after every step
 //!              (`yield_now`), so `usb_dfu` and `led` are polled between block erases (R39);
 //!              each block erase itself, a window program, the VERIFY CRC over the whole
-//!              image (about 0.3 s for a full slot) and the commit block the executor for
-//!              their duration. Across those awaits the session keeps flash through
+//!              image (about 0.3 s for a full slot), the commit and the five transmissions
+//!              of an INFO or SERIAL reply (`Session::send_burst`) block the executor for
+//!              their duration. After such a reply the task waits out one whole RX tick
+//!              before it takes the next frame, so a stream of queries cannot keep the
+//!              other tasks from running. Across those awaits the session keeps flash through
 //!              `crate::FLASH_OWNER`, which this task holds exactly while
 //!              `Engine::owns_flash()`; while USB DFU holds it the engine refuses
 //!              SIZE/ERASE/DATA/VERIFY. RX is ticker-paced polling (see [`CAN_RX_POLL`]); flash
@@ -45,7 +48,8 @@
 //! See also:    `main.rs`; `tasks/usb_dfu.rs`; docs/plan.md §4; SPEC §2.3.
 //!
 //! RX drains the 4-deep hardware FIFO each tick — loss-proof at 250 kbit/s — up to and
-//! including a frame that starts an ERASE. ERASE then runs one step per task-loop iteration with
+//! including a frame that starts an ERASE or is answered with an INFO or SERIAL reply (the next
+//! frame is taken a tick after the reply). ERASE then runs one step per task-loop iteration with
 //! a yield after each (R21/R39), and no frame is taken until it has finished: frames arriving
 //! mid-ERASE wait in the FIFO exactly as they did in the C bootloader, whose `handle_erase`
 //! finishes the erase inside the handler (the host stop-and-waits on the ERASE ACK).
@@ -287,6 +291,8 @@ pub async fn run(mode: EntryMode, flash: &'static FlashMutex, provisioned: &'sta
                         data: frame.data(),
                         flash_locked: FLASH_OWNER.held_by(FlashOwner::Dfu),
                     });
+                    let reply_burst =
+                        matches!(out.effect, Some(Effect::SendInfo | Effect::SendSerial));
                     if session.handle_output(&mut can, out).await == SessionExit::Reset {
                         break 'serve;
                     }
@@ -295,6 +301,15 @@ pub async fn run(mode: EntryMode, flash: &'static FlashMutex, provisioned: &'sta
                     // frame is.
                     if out.activity {
                         last_frame = Instant::now();
+                    }
+                    // The five transmissions blocked the executor, and more
+                    // queries may be waiting. Leave the drain: the idle check
+                    // below runs, and the ticker — restarted, since a ticker
+                    // that is behind does not suspend — gives `usb_dfu` and
+                    // `led` a whole tick before the next reply.
+                    if reply_burst {
+                        ticker.reset();
+                        break;
                     }
                     // An ERASE is queued: take no further frame until it has
                     // finished. A HELLO handled now would end the session,
@@ -321,7 +336,9 @@ pub async fn run(mode: EntryMode, flash: &'static FlashMutex, provisioned: &'sta
 
         // Parked mode shares flash with USB DFU: a host that walked away
         // must not hold it until a reset (C++ `flash_ownership_timeouts`).
-        // Nothing is erased; the marker keeps the board parked.
+        // Nothing is erased; the marker keeps the board parked. Every pass
+        // that drains RX ends here; the ERASE steps above do not, as an
+        // erase in flight is no idle session.
         if mode == EntryMode::Parked
             && session.engine.owns_flash()
             && last_frame.elapsed() >= FLASH_OWNER_IDLE_TIMEOUT
@@ -515,8 +532,16 @@ impl Session {
     }
 
     /// A 5-frame INFO or SERIAL reply (SPEC §4.7, R25): header + 32-byte
-    /// 0x00-padded text, sent back-to-back (each TX bounded ≤ ~208 ms). The
-    /// first frame that fails ends the burst.
+    /// 0x00-padded text, sent back-to-back. The first frame that fails ends
+    /// the burst.
+    ///
+    /// Blocking: each transmission polls until the frame is on the bus or
+    /// the driver's poll bound runs out (`drivers/can0.rs`
+    /// `TX_TIMEOUT_POLLS`). That bound is ≥ ~208 ms per frame by the
+    /// driver's own floor, and nearer 0.5 s by an instruction-count
+    /// estimate — so up to ~2.5 s for a burst whose frames each go out late.
+    /// Both figures are estimates, not measurements. On a quiet bus a burst
+    /// takes its five frame times, about 2.5 ms.
     ///
     /// No frame is received meanwhile, and the hardware RX FIFO holds four:
     /// which is why the engine never asks for a SERIAL reply while DATA

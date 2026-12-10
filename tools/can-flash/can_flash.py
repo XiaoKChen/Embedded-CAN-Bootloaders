@@ -69,10 +69,22 @@ CMD_SIZE = 0x04
 CMD_VERIFY = 0x05
 CMD_GO = 0x06
 CMD_INFO = 0x07                # identify a parked bootloader (5-frame reply)
+# 0x08..0x0A are other variants' commands (ESP32: APP_INFO, ENTER_UPDATER,
+# EXIT_UPDATER); this tool does not send them.
+CMD_SERIAL = 0x0B              # unit serial text (same 5-frame reply shape)
 
-# INFO reply: 1 header frame + the 32-byte product-name field, 8 bytes/frame.
+# INFO / SERIAL reply: 1 header frame + the 32-byte text field (product name /
+# serial), 8 bytes/frame.
 INFO_NAME_FIELD = 32
 INFO_NAME_FRAMES = INFO_NAME_FIELD // 8
+
+# SERIAL is newer than INFO. An older RA4M1 bootloader stays silent or, before
+# the frame filter, sends a lone NAK; a legacy ESP32 updater NAKs unknown
+# commands. So only the full 5-frame reply whose header byte 3 is
+# PROTOCOL_VERSION counts; anything else is "serial unknown". One short wait,
+# so --info / --scan are not held up by such a board.
+SERIAL_TIMEOUT_S = 0.3
+SERIAL_ATTEMPTS = 2            # --info only; --scan asks once per board
 
 REPLY_MAGIC = 0x79             # byte0 of every bootloader reply
 ACK = 0x00                     # byte2 == 0x00 means ACK, anything else is a NAK err code
@@ -155,10 +167,16 @@ SELFTEST_ERASE_DELAY_S = 0.2
 # default scan covers provisioned known boards without --scan-from/--scan-to.
 SELFTEST_SCAN_CHANNEL = "can_flash_scan_selftest"
 SELFTEST_SCAN_TIMEOUT_S = 0.2
+# Fourth field = serial: text, "" (bootloader answers SERIAL, none
+# provisioned), None (older bootloader: SERIAL gets no reply) or
+# FAKE_SERIAL_NAK (older bootloader: a single NAK frame). The last two must
+# still be listed, with the serial unknown.
+FAKE_SERIAL_NAK = object()
 SELFTEST_SCAN_BOARDS = [
-    (0x700, 0x711, "IDU-Controller-A"),
-    (0x705, 0x7AB, "Sensor-Node-B"),
-    (0x07, 0x7CD, "Known-Device-C"),
+    (0x700, 0x711, "IDU-Controller-A", "A7-1000-IDU"),
+    (0x705, 0x7AB, "Sensor-Node-B", ""),
+    (0x07, 0x7CD, "Known-Device-C", None),
+    (0x70A, 0x7B1, "Legacy-Node-D", FAKE_SERIAL_NAK),
 ]
 
 
@@ -200,6 +218,14 @@ def _pad_frame(data):
 
 def _err_name(err):
     return ERR_NAMES.get(err, "unknown error 0x%02X" % err)
+
+
+def describe_serial(serial):
+    """Display form of a SERIAL result: the text, "none" when the board has no
+    serial provisioned (""), "unknown" when it did not answer (None)."""
+    if serial is None:
+        return "unknown (bootloader does not answer SERIAL)"
+    return repr(serial) if serial else "none"
 
 
 def encode_uart_packet(path, body=b""):
@@ -394,24 +420,47 @@ class CanFlasher:
         the 32-byte product-name field, 8 bytes/frame, 0x00-padded past name_len.
         Returns (name, name_len, protocol_version)."""
         for _ in range(self.retries + 1):
-            self._drain()
-            self._send(bytes([CMD_INFO]))
-            header = self._wait_reply(CMD_INFO, timeout)
-            if header is None:
-                continue
-            name_len, proto, _ = header  # byte2 = name_len, byte3 = protocol ver
-            name = bytearray()
-            for _ in range(INFO_NAME_FRAMES):
-                msg = self.bus.recv(timeout)
-                if (msg is None or msg.arbitration_id != self.id_rx
-                        or msg.is_error_frame or msg.is_remote_frame
-                        or msg.dlc != FRAME_DLC):
-                    break
-                name.extend(bytes(msg.data))
-            if len(name) != INFO_NAME_FIELD or name_len > INFO_NAME_FIELD:
-                continue  # short/corrupt burst -- retry the whole INFO exchange
-            return name[:name_len].decode("ascii", "replace"), name_len, proto
+            reply = self._query_text(CMD_INFO, timeout)
+            if reply is not None:
+                return reply
         raise FlashError("no INFO reply after %d attempts" % (self.retries + 1))
+
+    def query_serial(self, timeout=SERIAL_TIMEOUT_S):
+        """Ask a parked bootloader for its unit serial (SERIAL, CMD 0x0B;
+        reply shaped like INFO's, with the serial in the text field).
+
+        Returns the serial, "" when none is provisioned, or None when the
+        bootloader does not answer SERIAL -- one without it stays silent or
+        sends a single NAK frame, so anything but the full reply with header
+        byte 3 == PROTOCOL_VERSION is None. Never raises for a missing reply:
+        a board that answered INFO is still identified."""
+        for _ in range(SERIAL_ATTEMPTS):
+            reply = self._query_text(CMD_SERIAL, timeout)
+            if reply is not None and reply[2] == PROTOCOL_VERSION:
+                return reply[0]
+        return None
+
+    def _query_text(self, cmd, timeout):
+        """One INFO-shaped exchange for `cmd`: header {0x79, cmd, len, proto,
+        FF...}, then the 32-byte text field. Returns (text, text_len,
+        protocol_version), or None on no reply / a short or corrupt burst."""
+        self._drain()
+        self._send(bytes([cmd]))
+        header = self._wait_reply(cmd, timeout)
+        if header is None:
+            return None
+        text_len, proto, _ = header  # byte2 = text_len, byte3 = protocol ver
+        text = bytearray()
+        for _ in range(INFO_NAME_FRAMES):
+            msg = self.bus.recv(timeout)
+            if (msg is None or msg.arbitration_id != self.id_rx
+                    or msg.is_error_frame or msg.is_remote_frame
+                    or msg.dlc != FRAME_DLC):
+                break
+            text.extend(bytes(msg.data))
+        if len(text) != INFO_NAME_FIELD or text_len > INFO_NAME_FIELD:
+            return None
+        return text[:text_len].decode("ascii", "replace"), text_len, proto
 
     # -- helpers -------------------------------------------------------------
     def _send_window(self, image, window):
@@ -523,19 +572,21 @@ def build_scan_ids(scan_from, scan_to):
                   | {DEFAULT_ID_TX} | set(KNOWN_DEVICE_CMD_IDS))
 
 
-def probe_info(bus, cmd_id, timeout):
+def probe_info(bus, cmd_id, timeout, cmd=CMD_INFO):
     """Send one INFO (CMD 0x07) on cmd_id and listen BROADLY for the 5-frame
     reply on ANY arbitration id -- a parked board's reply id is arbitrary.
 
     A hit is a header frame {0x79, 0x07, name_len, proto, FF, FF, FF, FF} on some
     id, followed by 4 frames on that SAME id carrying the 32-byte product-name
     field. Returns (reply_id, name, name_len, proto) or None on timeout / a
-    malformed reply. The bus must be opened WITHOUT a single reply-id filter."""
+    malformed reply. The bus must be opened WITHOUT a single reply-id filter.
+
+    `cmd=CMD_SERIAL` runs the same exchange for the serial text instead."""
     while bus.recv(0.0) is not None:
         pass  # flush stale traffic before probing this id
 
     bus.send(can.Message(arbitration_id=cmd_id, is_extended_id=False,
-                         data=_pad_frame(bytes([CMD_INFO]))))
+                         data=_pad_frame(bytes([cmd]))))
 
     deadline = time.monotonic() + timeout
     reply_id = name_len = proto = None
@@ -549,7 +600,7 @@ def probe_info(bus, cmd_id, timeout):
         if (msg.is_error_frame or msg.is_remote_frame or msg.dlc != FRAME_DLC):
             continue
         data = bytes(msg.data)
-        if data[0] == REPLY_MAGIC and data[1] == CMD_INFO:
+        if data[0] == REPLY_MAGIC and data[1] == cmd:
             reply_id, name_len, proto = msg.arbitration_id, data[2], data[3]
             break
 
@@ -570,14 +621,24 @@ def probe_info(bus, cmd_id, timeout):
 def scan_boards(bus, cmd_ids, timeout=SCAN_PROBE_TIMEOUT_S):
     """INFO-probe every candidate cmd id, one at a time (so at most one board can
     answer each), and return the parked boards found, in cmd-id order:
-    [(cmd_id, reply_id, name, name_len, proto), ...]. The bus must be opened for
-    BROAD listening (no single reply-id filter)."""
+    [(cmd_id, reply_id, name, name_len, proto, serial), ...]. The bus must be
+    opened for BROAD listening (no single reply-id filter).
+
+    Each board that answers INFO is asked once for its serial: "" = none
+    provisioned, None = no full SERIAL reply with header byte 3 ==
+    PROTOCOL_VERSION (older bootloader: silence or a NAK). The board is listed
+    either way, and only boards found pay for the extra question."""
     boards = []
     for cmd_id in cmd_ids:
         hit = probe_info(bus, cmd_id, timeout)
         if hit is not None:
             reply_id, name, name_len, proto = hit
-            boards.append((cmd_id, reply_id, name, name_len, proto))
+            serial_hit = probe_info(bus, cmd_id, timeout, cmd=CMD_SERIAL)
+            serial = (serial_hit[1]
+                      if serial_hit is not None and serial_hit[0] == reply_id
+                      and serial_hit[3] == PROTOCOL_VERSION
+                      else None)
+            boards.append((cmd_id, reply_id, name, name_len, proto, serial))
     return boards
 
 
@@ -590,10 +651,13 @@ def print_scan_table(boards, scan_from, scan_to, total_ids):
               "boards are parked in the bootloader.")
         return
     print()
-    print("  %-3s %-32s %-8s %-9s %s" % ("#", "NAME", "CMD_ID", "REPLY_ID", "PROTO"))
-    for i, (cmd_id, reply_id, name, _, proto) in enumerate(boards, 1):
-        print("  %-3d %-32s 0x%03X    0x%03X     v%d"
-              % (i, name, cmd_id, reply_id, proto))
+    print("  %-3s %-32s %-8s %-9s %-5s %s"
+          % ("#", "NAME", "CMD_ID", "REPLY_ID", "PROTO", "SERIAL"))
+    for i, (cmd_id, reply_id, name, _, proto, serial) in enumerate(boards, 1):
+        # "-" = no serial provisioned, "?" = no SERIAL reply (older bootloader).
+        print("  %-3d %-32s 0x%03X    0x%03X     v%-4d %s"
+              % (i, name, cmd_id, reply_id, proto,
+                 serial or ("?" if serial is None else "-")))
     print()
     prog = os.path.basename(sys.argv[0]) or "can_flash.py"
     print("Flash one with:  %s app.bin --id-tx 0x%03X --id-rx 0x%03X "
@@ -650,7 +714,7 @@ class FakeBootloader(threading.Thread):
 
     def __init__(self, channel, id_host, id_boot,
                  slot_size=EXPECTED_SLOT_SIZE, drop_frame=SELFTEST_DROP_FRAME,
-                 name="UNO R4 Minima"):
+                 name="UNO R4 Minima", serial=None):
         super().__init__(name="fake-bootloader", daemon=True)
         self.bus = can.Bus(interface="virtual", channel=channel)
         self.bus.set_filters([{"can_id": id_host, "can_mask": 0x7FF, "extended": False}])
@@ -658,6 +722,8 @@ class FakeBootloader(threading.Thread):
         self.slot_size = slot_size
         self.drop_frame = drop_frame
         self.product_name = name
+        # None / FAKE_SERIAL_NAK: an older bootloader, SERIAL unanswered / NAKed
+        self.serial = serial
         self.flash = bytearray([PAD_BYTE]) * slot_size
 
         self.image_size = None
@@ -743,14 +809,18 @@ class FakeBootloader(threading.Thread):
             self.go_received = True
             self._reply(CMD_GO, ACK)
         elif cmd == CMD_INFO:
-            self._reply_info()
+            self._reply_text(CMD_INFO, self.product_name)
+        elif cmd == CMD_SERIAL and self.serial is FAKE_SERIAL_NAK:
+            self._reply(CMD_SERIAL, ERR_BAD_STATE, bytes([0x00]))
+        elif cmd == CMD_SERIAL and self.serial is not None:
+            self._reply_text(CMD_SERIAL, self.serial)
 
-    def _reply_info(self):
-        """INFO reply: header frame {0x79, 0x07, name_len, proto, FF...} then the
-        32-byte product-name field, 8 bytes/frame, 0x00-padded past the name."""
-        name = self.product_name.encode("ascii")[:INFO_NAME_FIELD]
+    def _reply_text(self, cmd, text):
+        """INFO / SERIAL reply: header frame {0x79, cmd, len, proto, FF...} then
+        the 32-byte text field, 8 bytes/frame, 0x00-padded past the text."""
+        name = text.encode("ascii")[:INFO_NAME_FIELD]
         field = name + bytes(INFO_NAME_FIELD - len(name))
-        self._reply(CMD_INFO, len(name), bytes([PROTOCOL_VERSION]))
+        self._reply(cmd, len(name), bytes([PROTOCOL_VERSION]))
         for i in range(INFO_NAME_FRAMES):
             self.bus.send(can.Message(
                 arbitration_id=self.id_boot, is_extended_id=False,
@@ -855,13 +925,16 @@ def run_selftest(retries):
 
 
 def run_scan_selftest():
-    """Bring up two fake bootloaders on distinct cmd/reply id pairs over the
-    virtual bus and assert --scan's broad listen finds BOTH (correct name, cmd,
-    reply) while ignoring a decoy cmd id that no board answers."""
+    """Bring up fake bootloaders on distinct cmd/reply id pairs over the
+    virtual bus and assert --scan's broad listen finds ALL (correct name, cmd,
+    reply, serial) while ignoring a decoy cmd id that no board answers. One
+    fake has a serial, one has none, one does not answer SERIAL at all and one
+    NAKs it."""
     print("selftest: scan discovery with %d fake boards on distinct cmd/reply IDs"
           % len(SELFTEST_SCAN_BOARDS))
-    fakes = [FakeBootloader(SELFTEST_SCAN_CHANNEL, cmd, reply, name=name)
-             for cmd, reply, name in SELFTEST_SCAN_BOARDS]
+    fakes = [FakeBootloader(SELFTEST_SCAN_CHANNEL, cmd, reply, name=name,
+                            serial=serial)
+             for cmd, reply, name, serial in SELFTEST_SCAN_BOARDS]
     for fake in fakes:
         fake.start()
     bus = can.Bus(interface="virtual", channel=SELFTEST_SCAN_CHANNEL)
@@ -884,10 +957,13 @@ def run_scan_selftest():
         if not condition:
             raise FlashError("selftest FAILED: " + message)
 
-    found = {(cmd, reply, name) for cmd, reply, name, _, _ in boards}
-    for cmd, reply, name in SELFTEST_SCAN_BOARDS:
-        check((cmd, reply, name) in found,
-              "scan did not find %r on cmd 0x%X -> reply 0x%X" % (name, cmd, reply))
+    found = {(cmd, reply, name, serial) for cmd, reply, name, _, _, serial in boards}
+    for cmd, reply, name, serial in SELFTEST_SCAN_BOARDS:
+        if serial is FAKE_SERIAL_NAK:
+            serial = None  # a NAK is not a serial: listed as unknown
+        check((cmd, reply, name, serial) in found,
+              "scan did not find %r (serial %r) on cmd 0x%X -> reply 0x%X"
+              % (name, serial, cmd, reply))
     check(len(boards) == len(SELFTEST_SCAN_BOARDS),
           "scan reported %d boards, expected %d (in-band false-positive?)"
           % (len(boards), len(SELFTEST_SCAN_BOARDS)))
@@ -897,7 +973,8 @@ def run_scan_selftest():
     check(set(KNOWN_DEVICE_CMD_IDS) <= default_ids,
           "default scan set omits the known-device cmd IDs")
     print("selftest PASS: default scan found all boards with correct "
-          "name/cmd/reply, including the known-device cmd id, no false positives")
+          "name/cmd/reply/serial, including the known-device cmd id and boards "
+          "without SERIAL (silent, NAK), no false positives")
 
 
 def run_tui_smoke_test():
@@ -1148,7 +1225,8 @@ class FlasherApp(App):
         self.query_one("#fw_panel").border_title = "Firmware & target"
         self.query_one("#log", RichLog).border_title = "Log"
         self._log("Ready. Set the bus, pick a .bin, then [b]Flash[/b]. "
-                  "[b]Identify[/b] queries a parked bootloader (CMD_INFO 0x07).")
+                  "[b]Identify[/b] queries a parked bootloader (CMD_INFO 0x07, "
+                  "CMD_SERIAL 0x0B).")
 
     # ----- input helpers -----------------------------------------------------
 
@@ -1233,11 +1311,13 @@ class FlasherApp(App):
             try:
                 flasher = CanFlasher(bus, id_tx, id_rx, retries)
                 name, name_len, proto = flasher.query_info()
+                serial = flasher.query_serial()
             finally:
                 bus.shutdown()
             self.call_from_thread(
                 self._identify_done, True,
-                "protocol v%d, product name (%d chars): %r" % (proto, name_len, name))
+                "protocol v%d, product name (%d chars): %r, serial: %s"
+                % (proto, name_len, name, describe_serial(serial)))
         except (FlashError, can.CanError) as exc:
             self.call_from_thread(self._identify_done, False, str(exc))
         except Exception as exc:  # noqa: BLE001
@@ -1357,7 +1437,8 @@ def parse_args(argv):
                         help="flash and verify but do not send GO")
     parser.add_argument("--info", action="store_true",
                         help="ask the parked bootloader for its product name "
-                             "(INFO, CMD 0x07) and exit; no firmware needed")
+                             "(INFO, CMD 0x07) and serial (SERIAL, CMD 0x0B) "
+                             "and exit; no firmware needed")
     parser.add_argument("--scan", action="store_true",
                         help="discover ALL parked boards -- INFO-probe a band of "
                              "candidate cmd IDs while listening on ANY reply id "
@@ -1475,6 +1556,7 @@ def main(argv=None):
                 name, name_len, proto = flasher.query_info()
                 print("INFO: protocol v%d, product name (%d chars): %r"
                       % (proto, name_len, name))
+                print("SERIAL: %s" % describe_serial(flasher.query_serial()))
                 return 0
             crc32, _ = flash_image(bus, image, args.id_tx, args.id_rx,
                                    args.retries, send_go=not args.no_go)

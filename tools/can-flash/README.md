@@ -35,7 +35,8 @@ The tool runs two ways from the same file:
   **Browse** file picker (directory tree filtered to `.bin`), board **RX/TX**
   IDs (defaults `0x07`/`0x08`) plus an **Enter bootloader first** toggle, a
   **Skip GO** toggle, an **Identify** button (queries a parked bootloader via
-  CMD_INFO `0x07` and shows its product name, or "no reply"), and a **Flash**
+  CMD_INFO `0x07` and CMD_SERIAL `0x0B` and shows its product name and
+  unit serial, or "no reply"), and a **Flash**
   button that runs the full HELLO→SIZE→ERASE→DATA→VERIFY→GO flow on a background
   thread with a live progress bar and log. The engine is exactly the same
   `CanFlasher` / `flash_image` code path the CLI uses.
@@ -140,8 +141,15 @@ uv run can_flash.py --scan --interface slcan --channel COM5
 uv run can_flash.py --scan --scan-from 0x700 --scan-to 0x73F --interface slcan --channel COM5
 ```
 
-Output is a table of `NAME  CMD_ID → REPLY_ID  PROTO`. Then flash a specific
-board by passing its pair to a normal flash run:
+Output is a table of `NAME  CMD_ID → REPLY_ID  PROTO  SERIAL`. Each board
+that answers INFO is also asked once for its unit serial (SERIAL, CMD
+`0x0B`); the `SERIAL` column shows the text, `-` when the board has none
+provisioned, or `?` when the serial is unknown: the board did not send the
+full SERIAL reply (a bootloader older than the serial feature, see
+[Protocol summary](#protocol-summary-can-update-protocol-v1)). Such a board is listed exactly as
+before; the extra question costs it one probe timeout and costs boards that
+answer nothing measurable. Then flash a specific board by passing its pair to
+a normal flash run:
 
 ```sh
 uv run can_flash.py app.bin --id-tx 0x700 --id-rx 0x711 --interface slcan --channel COM5
@@ -195,7 +203,7 @@ Options:
 | `--enter-bootloader` | off | reboot a running app into the bootloader via the Airform `/enter_bootloader` RPC first; then flash (or, with no firmware, just reboot and exit) |
 | `--board-rx` | `0x07` | target board Airform RX CAN ID (host → board) for the `/enter_bootloader` RPC |
 | `--board-tx` | `0x08` | target board Airform TX CAN ID (board → host, Flow Control) |
-| `--info` | off | ask the parked bootloader (at `--id-tx`/`--id-rx`) for its product name and exit |
+| `--info` | off | ask the parked bootloader (at `--id-tx`/`--id-rx`) for its product name and unit serial and exit |
 | `--scan` | off | discover **all** parked boards, each on its own cmd/reply IDs, and print a table (see below); run it alone, then flash with `--id-tx`/`--id-rx` |
 | `--scan-from` | `0x700` | first candidate cmd ID to probe with `--scan`, inclusive |
 | `--scan-to` | `0x71F` | last candidate cmd ID to probe with `--scan`, inclusive |
@@ -206,6 +214,19 @@ Options:
 and the known-device cmd IDs (`0x01`–`0x09`) are always probed in addition to
 the band, so a board on the default IDs, or a provisioned known board, is found
 even outside the custom range.
+
+`--info` prints two lines, the second being the serial:
+
+```
+INFO: protocol v1, product name (13 chars): 'UNO R4 Minima'
+SERIAL: 'A7-1000-IDU'
+```
+
+`SERIAL: none` means the bootloader answered but the board has no serial
+provisioned; `SERIAL: unknown (bootloader does not answer SERIAL)` means an
+older bootloader, which is not an error: the exit code stays 0. The serial is
+set at provisioning in the board's unit serial record (see `docs/build.md`),
+not by this tool.
 
 Exit code is 0 on success, non-zero on any failure.
 
@@ -218,9 +239,10 @@ python can_flash.py --selftest
 Runs HELLO→SIZE→ERASE→DATA→VERIFY→GO against a fake bootloader thread on
 python-can's `virtual` interface, including a forced sequence-gap NAK to
 exercise the window-rewind path, and asserts the received image matches.
-It also brings up **two** fake bootloaders on distinct cmd/reply ID pairs and
-asserts `--scan`'s broad listen discovers both (correct name, cmd, and reply ID)
-while ignoring a decoy cmd ID no board answers. It also checks a golden vector:
+It also brings up **four** fake bootloaders on distinct cmd/reply ID pairs
+and asserts `--scan`'s broad listen discovers all of them (correct name, cmd,
+reply ID and serial: one fake has a serial, one has none, one does not answer
+SERIAL, one NAKs it) while ignoring a decoy cmd ID no board answers. It also checks a golden vector:
 that the encoded `/enter_bootloader`
 `Uart_Packet` matches the exact bytes the device's `Uart_Communication`
 library would parse, and a headless TUI smoke test (via Textual's
@@ -246,6 +268,23 @@ Required order: HELLO → SIZE → ERASE → DATA windows → VERIFY → GO.
 Replies: ACK `{0x79, cmd_echo, 0x00, arg, ...}` / NAK `{0x79, cmd_echo, err, arg, ...}`
 with err `0x01` unexpected seq (arg = seq to rewind to), `0x02` flash failure,
 `0x03` CRC mismatch, `0x04` size out of bounds, `0x05` bad state.
+
+Two queries work in any phase and do not affect an update in progress. Both
+are `{cmd, 0xFF ×7}` and are answered with 5 frames: a header
+`{0x79, cmd, len, protocol_version, 0xFF ×4}` followed by a 32-byte ASCII
+field in 4 frames, `0x00`-padded beyond `len`.
+
+| Cmd | byte0 | Field | Notes |
+|-----|-------|-------|-------|
+| INFO | `0x07` | USB product name | `len` 0 = no custom name |
+| SERIAL | `0x0B` | unit serial text | `len` 0 = no serial provisioned |
+
+SERIAL is newer than INFO, and not every bootloader on the bus has it: an
+older RA4M1 bootloader either ignores `0x0B` or NAKs it with a single frame,
+and a legacy ESP32 updater NAKs unknown commands. The tool therefore takes
+only the full 5-frame reply whose header byte 3 (`protocol_version`) is
+`0x01` as an answer; anything else is "serial unknown". `0x08`–`0x0A` are
+commands of the ESP32 line of this protocol; this tool does not send them.
 
 Every host frame is DLC 8 with `0xFF` in its unused bytes; the bootloader
 ignores anything else. A flash failure (`0x02`) ends the session on the board

@@ -208,9 +208,9 @@ transfer stays silent, which costs one probe timeout and also shows
 `(unknown)`. A reply is taken as a serial only when all five frames are DLC 8,
 the length is at most 32, every serial byte is printable ASCII and the padding
 is `0x00`; anything else is `(unknown)`, never an error. Device-supplied names
-and serials never reach the terminal raw: the table replaces characters outside
-printable ASCII with `?`, `--info` prints them quoted and escaped, and the TUI
-also escapes markup.
+and serials never reach the terminal raw: the table and `--info` replace
+characters outside printable ASCII with `?` (`--info` also quotes them), and
+the TUI shows them as plain text, never as markup.
 Then flash a specific board by passing its pair to a normal flash run:
 
 ```sh

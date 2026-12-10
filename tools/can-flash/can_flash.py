@@ -1488,6 +1488,11 @@ def run_scan_selftest():
     check(decode_serial_reply(b"\x79\x0b\x04", b"ABCD".ljust(SERIAL_FIELD, b"\x00")) is None,
           "short SERIAL header accepted")
     check(printable_text("a\x1b[31m\x07b\n") == "a?[31m?b?", "control characters reach the terminal")
+    # --info prints the name through printable_text: a byte >= 0x80 (U+FFFD once decoded) must
+    # come out as text any console encoding can print.
+    high_bytes = printable_text(b"A\x80\xffB".decode("ascii", "replace"))
+    check(high_bytes == "A??B" and repr(high_bytes).encode("cp1252"),
+          "a name byte >= 0x80 reaches the terminal")
     check(format_serial(None) == "unknown (no valid SERIAL reply)"
           and format_serial("") == "not provisioned" and format_serial("S3") == "'S3'",
           "SERIAL display text changed")
@@ -1538,7 +1543,7 @@ def run_tui_smoke_test():
 # ---------------------------------------------------------------------------
 from pathlib import Path
 
-from rich.markup import escape as markup_escape
+from rich.text import Text
 from textual import work
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical
@@ -1885,18 +1890,18 @@ class FlasherApp(App):
     # ----- UI updates (main thread) -----------------------------------------
 
     def _identify_done(self, ok, message):
-        # The message quotes text a device sent: it must not be read as markup.
-        message = markup_escape(message)
+        # The message quotes text a device sent: it is shown as plain Text, never parsed as
+        # markup, so no bracket sequence in a name or serial can style or break the display.
         self._busy(False)
         status = self.query_one("#device_status", Static)
         if ok:
             status.set_classes("ok")
-            status.update("Device: [b]%s[/b]" % message)
-            self._log("[green]INFO: %s[/green]" % message)
+            status.update(Text.assemble("Device: ", (message, "bold")))
+            self._log(Text("INFO: %s" % message, style="green"))
         else:
             status.set_classes("err")
             status.update("Device: [b]no reply[/b]")
-            self._log("[yellow]Identify: %s[/yellow]" % message)
+            self._log(Text("Identify: %s" % message, style="yellow"))
 
     def _flash_done(self, ok, message):
         self._busy(False)
@@ -2146,8 +2151,10 @@ def main(argv=None):
             if args.info:
                 flasher = CanFlasher(bus, args.id_tx, args.id_rx, args.retries)
                 name, name_len, proto = flasher.query_info()
+                # The name comes off the bus unchecked: a byte >= 0x80 decodes to U+FFFD, which
+                # a cp1252 console cannot encode, and the SERIAL line would never be printed.
                 print("INFO: protocol v%d, product name (%d chars): %r"
-                      % (proto, name_len, name))
+                      % (proto, name_len, printable_text(name)))
                 # Its own line: the INFO line stays exactly as older scripts expect.
                 print("SERIAL: %s" % format_serial(flasher.query_serial()))
                 return 0

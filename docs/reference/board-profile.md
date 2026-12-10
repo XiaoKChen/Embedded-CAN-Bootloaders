@@ -146,4 +146,4 @@ Who reads it:
 | Running node app | reads the record itself ([guide](../guides/writing-a-node-app.md#reading-the-unit-serial)); it does not answer `0x0B` |
 | 2nd-stage bootloader | does not read it |
 
-[Provisioning](../guides/provisioning-can-ids.md#unit-serial) the record is not yet done by ESP-PROG-2-PY-CLI.
+[Provisioning](../guides/provisioning-can-ids.md#unit-serial): ESP-PROG-2-PY-CLI v4.1.0 and later write the record (`--serial` with `--flash-solo` or `--provision-node`).

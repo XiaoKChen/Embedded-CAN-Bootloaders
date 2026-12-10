@@ -88,11 +88,13 @@ Rules for choosing and handling serials:
 - **A `cancfg.bin` that carries a serial belongs to one board. Never clone it** to another board, and never keep it as a template: two boards with one serial cannot be told apart over CAN or USB.
 - **Writing or erasing the record changes the board's USB identity.** The updater's USB serial number switches between the MAC and the unit serial, so the host sees a new device and Windows assigns it a different COM port. Scripts that address the board by port or by USB serial must be updated.
 
-**Pending: ESP-PROG-2-PY-CLI does not write this record yet.** `--flash-solo` and `--provision-node` leave `0x100` erased, and because they rewrite the whole 4 KB `cancfg` sector they also erase a record written by hand: add the serial again after every run of either.
+### With ESP-PROG-2-PY-CLI (v4.1.0 or later)
 
-### Adding a serial to a provisioned board (read, patch, write back)
+`--flash-solo <preset> --serial S3-001-IDU` and `--provision-node ... --serial S3-001-IDU` write the record, and `--read-node-config` prints it. A run without `--serial` keeps a serial already on the board; a new `--serial` replaces it. If the tool cannot read the old record and no `--serial` was given, it stops before erasing anything. Releases before v4.1.0 erase the record on every `--flash-solo` or `--provision-node` run.
 
-This is the way to add or change a serial: it keeps bytes `0x00..0x87` of the board's own `cancfg` (the CAN IDs, names and board profile) exactly as they are and changes only `0x100..0x12B`. `cancfg` is at `0x11000`, 4 KB, in all three layouts (`node-4MB`, `node-16MB`, `idu-16MB`). Put the board in [ROM download mode](../getting-started/first-flash.md#download-mode-and-the-boot-button), work in a trusted local directory with Python 3.12, and replace `<port>`:
+### Adding a serial by hand (read, patch, write back)
+
+Without ESP-PROG-2-PY-CLI, this is the way to add or change a serial: it keeps bytes `0x00..0x87` of the board's own `cancfg` (the CAN IDs, names and board profile) exactly as they are and changes only `0x100..0x12B`. `cancfg` is at `0x11000`, 4 KB, in all three layouts (`node-4MB`, `node-16MB`, `idu-16MB`). Put the board in [ROM download mode](../getting-started/first-flash.md#download-mode-and-the-boot-button), work in a trusted local directory with Python 3.12, and replace `<port>`:
 
 1. Read the board's `cancfg`. Keep `cancfg.bin` as the backup of this board:
 

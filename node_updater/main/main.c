@@ -529,13 +529,20 @@ static void serve_can_forever(void)
             continue;
         }
 
-        /* INFO and SERIAL bypass the engine and leave the session state untouched. */
+        /* INFO and SERIAL bypass the engine and leave the session state untouched. No timer
+         * keeps a session alive here, so neither can hold a stranded one open. */
         if (id == s_cmd_id && data[0] == CAN_UPDATE_CMD_INFO) {
             serve_info();
             continue;
         }
         if (id == s_cmd_id && data[0] == CAN_UPDATE_CMD_SERIAL) {
-            serve_serial();
+            /* Silent while DATA windows are in flight: five more frames in the 8-deep TX queue
+             * can fill it while the host's back-to-back DATA wins arbitration, and a full queue
+             * blocks this loop (CAN_LINK_TX_WAIT_MS per frame) long enough to overflow the RX
+             * queue. The host reads the silence as "serial unknown". */
+            if (!can_update_transfer_in_flight(&s_engine)) {
+                serve_serial();
+            }
             continue;
         }
 

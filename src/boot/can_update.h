@@ -106,6 +106,13 @@
  *     An updater without SERIAL answers the unknown command {0x79, 0x0B, 0x05, 0x00, 0xFF x4},
  *     so a host treats anything but the full 5-frame reply with header byte3 == 0x01 as
  *     "serial unknown".
+ *   SERIAL is never session activity: answering it must not refresh an idle timeout, a
+ *   last-frame timestamp or a stay-in-updater timer, or a master polling serials could hold a
+ *   stranded session open. (This engine keeps no clock; an integration layer that does must
+ *   leave it alone for 0x0B.)
+ *   While a transfer is in flight (can_update_transfer_in_flight) the updater stays silent to
+ *   SERIAL, so the 5-frame reply can neither delay nor crowd out a DATA window; the host reads
+ *   the silence as "serial unknown" and asks again later.
  *
  * Session restart: HELLO is additionally accepted in ANY phase and resets the
  * session (documented deviation for host-retry robustness; every other
@@ -295,6 +302,13 @@ void can_update_init(can_update_state_t *st, const can_update_hal_t *hal,
 bool can_update_handle_frame(can_update_state_t *st, uint32_t id, uint8_t dlc,
                              const uint8_t data[8], uint8_t reply_data[8],
                              can_update_action_t *out_action);
+
+/**
+ * True while a firmware transfer is in flight: ERASE accepted and image bytes
+ * still outstanding, the phase in which DATA windows arrive back to back. The
+ * integration layer does not answer SERIAL then.
+ */
+bool can_update_transfer_in_flight(const can_update_state_t *st);
 
 #ifdef __cplusplus
 }

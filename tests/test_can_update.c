@@ -627,18 +627,19 @@ static void test_app_control_opcodes_naked_in_every_phase(void)
 
 /* SERIAL (0x0B) and INFO (0x07) are answered by the integration layer. Should one reach the
  * engine it is an unknown command in every phase: the byte-exact NAK a legacy updater sends, no
- * phase change, no action and no HAL call (in particular not EXIT_UPDATER's hooks). */
+ * action and no HAL call (in particular not EXIT_UPDATER's hooks). SERIAL is never session
+ * activity: the engine keeps no clock, and not one byte of its state changes, so there is
+ * nothing a polling master could refresh. */
 static void assert_integration_layer_queries_naked(void)
 {
+    static can_update_state_t before;
     const uint8_t cmds[] = { CAN_UPDATE_CMD_SERIAL, CAN_UPDATE_CMD_INFO };
     for (uint32_t i = 0u; i < sizeof(cmds); i++) {
         const uint8_t expected[8] = { 0x79, cmds[i], 0x05, 0x00, 0xFF, 0xFF, 0xFF, 0xFF };
-        const can_update_phase_t phase = s_state.phase;
-        const uint32_t bytes_received  = s_state.bytes_received;
+        memcpy(&before, &s_state, sizeof(before));
         TEST_ASSERT_TRUE(send_cmd(cmds[i], 0xFFu, false, 0u));
         TEST_ASSERT_EQUAL_HEX8_ARRAY(expected, s_reply, sizeof(expected));
-        TEST_ASSERT_EQUAL(phase, s_state.phase);
-        TEST_ASSERT_EQUAL_UINT32(bytes_received, s_state.bytes_received);
+        TEST_ASSERT_EQUAL_MEMORY(&before, &s_state, sizeof(before));
         TEST_ASSERT_EQUAL(CAN_UPDATE_ACTION_NONE, s_action);
     }
     TEST_ASSERT_EQUAL_UINT32(0u, s_bootable_calls);
@@ -665,6 +666,42 @@ static void test_serial_query_does_not_disturb_a_session(void)
     assert_reply(CAN_UPDATE_CMD_GO, CAN_UPDATE_OK, 0u);
     TEST_ASSERT_EQUAL(CAN_UPDATE_ACTION_RESET, s_action);
     TEST_ASSERT_EQUAL_HEX8_ARRAY(s_image, s_slot, TEST_IMAGE_SIZE);
+}
+
+/* The updater stays silent to SERIAL exactly while DATA windows are in flight: from the ERASE
+ * ACK until the last image byte is programmed, and in no other phase. */
+static void test_transfer_is_in_flight_only_while_data_is_outstanding(void)
+{
+    TEST_ASSERT_FALSE(can_update_transfer_in_flight(&s_state));  /* IDLE        */
+    TEST_ASSERT_TRUE(send_cmd(CAN_UPDATE_CMD_HELLO, CAN_UPDATE_PROTOCOL_VERSION, false, 0u));
+    TEST_ASSERT_FALSE(can_update_transfer_in_flight(&s_state));  /* GREETED     */
+    TEST_ASSERT_TRUE(send_cmd(CAN_UPDATE_CMD_SIZE, 0xFFu, true, TEST_IMAGE_SIZE));
+    TEST_ASSERT_FALSE(can_update_transfer_in_flight(&s_state));  /* SIZED       */
+
+    enter_transfer_phase();
+    TEST_ASSERT_TRUE(can_update_transfer_in_flight(&s_state));   /* TRANSFER    */
+    stream_block(0u);
+    TEST_ASSERT_TRUE(can_update_transfer_in_flight(&s_state));   /* mid-image   */
+    TEST_ASSERT_TRUE(send_cmd(CAN_UPDATE_CMD_SERIAL, 0xFFu, false, 0u));
+    TEST_ASSERT_TRUE(can_update_transfer_in_flight(&s_state));   /* a query changes nothing */
+    stream_block(CAN_UPDATE_WINDOW_SIZE);
+    stream_block(2u * CAN_UPDATE_WINDOW_SIZE);
+    TEST_ASSERT_FALSE(can_update_transfer_in_flight(&s_state));  /* TRANSFERRED */
+    verify_good_crc();
+    assert_reply(CAN_UPDATE_CMD_VERIFY, CAN_UPDATE_OK, 0u);
+    TEST_ASSERT_FALSE(can_update_transfer_in_flight(&s_state));  /* VERIFIED    */
+    TEST_ASSERT_TRUE(send_cmd(CAN_UPDATE_CMD_GO, 0xFFu, false, 0u));
+    TEST_ASSERT_FALSE(can_update_transfer_in_flight(&s_state));  /* after GO    */
+}
+
+/* A session stranded mid-transfer is silent to SERIAL only until something ends it. */
+static void test_transfer_in_flight_ends_with_a_session_restart(void)
+{
+    enter_transfer_phase();
+    stream_block(0u);
+    TEST_ASSERT_TRUE(can_update_transfer_in_flight(&s_state));
+    TEST_ASSERT_TRUE(send_cmd(CAN_UPDATE_CMD_HELLO, CAN_UPDATE_PROTOCOL_VERSION, false, 0u));
+    TEST_ASSERT_FALSE(can_update_transfer_in_flight(&s_state));
 }
 
 /* Adding 0x0B left its neighbours alone: 0x08/0x09 keep their byte-exact unknown-command NAK
@@ -890,6 +927,8 @@ int main(void)
     RUN_TEST(test_custom_cmd_id_is_matched_and_default_ignored);
     RUN_TEST(test_app_control_opcodes_naked_in_every_phase);
     RUN_TEST(test_serial_query_does_not_disturb_a_session);
+    RUN_TEST(test_transfer_is_in_flight_only_while_data_is_outstanding);
+    RUN_TEST(test_transfer_in_flight_ends_with_a_session_restart);
     RUN_TEST(test_serial_opcode_leaves_app_control_and_exit_unchanged);
     RUN_TEST(test_exit_updater_acks_clears_counters_and_requests_exit);
     RUN_TEST(test_exit_updater_without_bootable_app_naks_no_app_and_stays_parked);

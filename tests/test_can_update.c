@@ -17,7 +17,8 @@
  *               programmed exactly once, before the record), and the flash
  *               lock / ownership seen by USB DFU.
  * Not covered:  The target flash HAL and the update-in-progress marker write
- *               (the fork's src/main.c; the fake erase is atomic), and INFO.
+ *               (the fork's src/main.c; the fake erase is atomic), and the
+ *               INFO / SERIAL replies (main.c).
  *
  * @see     can_update.h, rules/testing.md
  */
@@ -517,6 +518,7 @@ static void test_accepts_only_padded_protocol_frames(void)
         {0x05, 0xFF, 0x12, 0x34, 0x56, 0x78, 0xFF, 0xFF},  /* VERIFY          */
         {0x06, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF},  /* GO              */
         {0x07, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF},  /* INFO            */
+        {0x0B, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF},  /* SERIAL          */
     };
     static const uint8_t rejected[][8] = {
         {0x02, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00},  /* ISO-TP SF, 0x00 pad */
@@ -527,6 +529,8 @@ static void test_accepts_only_padded_protocol_frames(void)
         {0x06, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00},  /* GO, byte 7         */
         {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF},  /* below HELLO        */
         {0x08, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF},  /* above INFO         */
+        {0x0B, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00},  /* SERIAL, byte 7     */
+        {0x0C, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF},  /* above SERIAL       */
         {0x10, 0x14, 0x22, 0xF1, 0x90, 0x00, 0x00, 0x00},  /* ISO-TP first frame */
         {0x79, 0x05, 0x05, 0x00, 0xFF, 0xFF, 0xFF, 0xFF},  /* our own NAK        */
     };
@@ -570,6 +574,60 @@ static void test_info_is_left_to_the_integration_layer(void)
 {
     TEST_ASSERT_FALSE(send_cmd(CAN_UPDATE_CMD_INFO, 0xFFu, false, 0u));
     TEST_ASSERT_EQUAL(CAN_UPDATE_PHASE_IDLE, s_state.phase);
+}
+
+/* 0x08..0x0A are other variants' commands (APP_INFO, ENTER_UPDATER,
+ * EXIT_UPDATER). Here they stay what they were before SERIAL existed: not
+ * protocol frames, so no reply, no idle-timer refresh and no session change,
+ * in or out of a session. */
+static void test_commands_between_info_and_serial_stay_unknown(void)
+{
+    for (uint8_t cmd = 0x08u; cmd <= 0x0Au; cmd++) {
+        uint8_t d[8];
+        memset(d, 0xFF, sizeof(d));
+        d[0] = cmd;
+        TEST_ASSERT_FALSE(can_update_accepts_frame(&s_state, s_cmd_id, 8u, d));
+        TEST_ASSERT_FALSE(send_frame(d));
+        TEST_ASSERT_EQUAL(CAN_UPDATE_PHASE_IDLE, s_state.phase);
+    }
+
+    enter_transfer_phase();
+    const uint32_t erase_count = s_erase_count;
+    const uint8_t  expected_seq = s_state.expected_seq;
+    for (uint8_t cmd = 0x08u; cmd <= 0x0Au; cmd++) {
+        uint8_t d[8];
+        memset(d, 0xFF, sizeof(d));
+        d[0] = cmd;
+        TEST_ASSERT_FALSE(can_update_accepts_frame(&s_state, s_cmd_id, 8u, d));
+        TEST_ASSERT_FALSE(send_frame(d));
+        TEST_ASSERT_EQUAL(CAN_UPDATE_PHASE_TRANSFER, s_state.phase);
+        TEST_ASSERT_EQUAL_UINT8(expected_seq, s_state.expected_seq);
+        TEST_ASSERT_EQUAL_UINT32(erase_count, s_erase_count);
+    }
+}
+
+/* SERIAL (0x0B) may arrive at any point of a session: it is an accepted
+ * frame, but the engine neither answers it nor lets it move the session or
+ * its flash ownership. */
+static void test_serial_is_left_to_the_integration_layer_mid_session(void)
+{
+    static const uint8_t serial[8] = {0x0B, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+    TEST_ASSERT_EQUAL_HEX8(0x0Bu, CAN_UPDATE_CMD_SERIAL);
+
+    TEST_ASSERT_TRUE(can_update_accepts_frame(&s_state, s_cmd_id, 8u, serial));
+    TEST_ASSERT_FALSE(send_frame(serial));
+    TEST_ASSERT_EQUAL(CAN_UPDATE_PHASE_IDLE, s_state.phase);
+    TEST_ASSERT_FALSE(can_update_owns_flash(&s_state));
+
+    enter_transfer_phase();
+    const uint32_t erase_count = s_erase_count;
+    const uint8_t  expected_seq = s_state.expected_seq;
+    TEST_ASSERT_TRUE(can_update_accepts_frame(&s_state, s_cmd_id, 8u, serial));
+    TEST_ASSERT_FALSE(send_frame(serial));
+    TEST_ASSERT_EQUAL(CAN_UPDATE_PHASE_TRANSFER, s_state.phase);
+    TEST_ASSERT_EQUAL_UINT8(expected_seq, s_state.expected_seq);
+    TEST_ASSERT_EQUAL_UINT32(erase_count, s_erase_count);
+    TEST_ASSERT_TRUE(can_update_owns_flash(&s_state));
 }
 
 /* -----------------------------------------------------------------------------
@@ -922,6 +980,8 @@ int main(void)
     RUN_TEST(test_accepts_only_padded_protocol_frames);
     RUN_TEST(test_unpadded_command_does_not_advance_session);
     RUN_TEST(test_info_is_left_to_the_integration_layer);
+    RUN_TEST(test_commands_between_info_and_serial_stay_unknown);
+    RUN_TEST(test_serial_is_left_to_the_integration_layer_mid_session);
     RUN_TEST(test_repeated_size_is_reacked);
     RUN_TEST(test_repeated_erase_is_reacked_without_erasing);
     RUN_TEST(test_repeated_verify_is_reacked_without_rewriting);

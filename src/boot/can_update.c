@@ -23,7 +23,7 @@
 #include "image_validate.h"
 
 /* Bit n set: byte n of an accepted frame must be CAN_UPDATE_FILL_BYTE.
- * Indexed by command byte - CAN_UPDATE_CMD_HELLO. */
+ * Indexed by command byte - CAN_UPDATE_CMD_HELLO; SERIAL uses INFO's entry. */
 static const uint8_t k_fill_mask[CAN_UPDATE_CMD_INFO] = {
     0xFCu,  /* HELLO:  bytes 2..7 (byte 1 = version)        */
     0xFEu,  /* ERASE:  bytes 1..7                           */
@@ -31,7 +31,7 @@ static const uint8_t k_fill_mask[CAN_UPDATE_CMD_INFO] = {
     0xC2u,  /* SIZE:   bytes 1, 6, 7 (bytes 2..5 = size)    */
     0xC2u,  /* VERIFY: bytes 1, 6, 7 (bytes 2..5 = CRC32)   */
     0xFEu,  /* GO:     bytes 1..7                           */
-    0xFEu,  /* INFO:   bytes 1..7                           */
+    0xFEu,  /* INFO, SERIAL: bytes 1..7                     */
 };
 
 /* -----------------------------------------------------------------------------
@@ -284,7 +284,10 @@ void can_update_init(can_update_state_t *st, const can_update_hal_t *hal,
 bool can_update_accepts_frame(const can_update_state_t *st, uint32_t id,
                               uint8_t dlc, const uint8_t data[8])
 {
-    const uint8_t cmd = data[0];
+    /* SERIAL is padded like INFO, so it is checked as INFO. It is not next
+     * to INFO: 0x08..0x0A stay unknown here (other variants' commands). */
+    const uint8_t cmd = (data[0] == CAN_UPDATE_CMD_SERIAL) ? CAN_UPDATE_CMD_INFO
+                                                           : data[0];
 
     if (id != st->cmd_id || dlc != 8u ||
         cmd < CAN_UPDATE_CMD_HELLO || cmd > CAN_UPDATE_CMD_INFO) {
@@ -385,7 +388,7 @@ bool can_update_handle_frame(can_update_state_t *st, uint32_t id, uint8_t dlc,
         }
         break;
     default:
-        return false;  /* INFO: answered by the integration layer */
+        return false;  /* INFO, SERIAL: answered by the integration layer */
     }
 
     return make_reply(reply_data, cmd, CAN_UPDATE_ERR_STATE, 0u);

@@ -46,6 +46,7 @@
 #include "boot/crc32.h"
 #include "boot/dfu_config.h"  /* DFU_CONFIG_STR_MAX; dfu_config_parse (INFO)   */
 #include "boot/image_validate.h"
+#include "boot/serial_record.h"  /* serial_record_parse (SERIAL)               */
 #include "drivers/can_polled.h"
 
 static bool can_initialized = false;
@@ -452,63 +453,78 @@ static void can_deinit_and_reset(void)
   NVIC_SystemReset();
 }
 
-/* INFO (host CMD 0x07): report the device's USB product name so a host can
- * identify a board parked in the bootloader. Answered here, not in the update
- * engine, because the reply is 5 frames (the engine emits one per frame).
+/* INFO (host CMD 0x07) and SERIAL (host CMD 0x0B): report the device's USB
+ * product name / its unit serial text so a host can identify a board parked
+ * in the bootloader. Answered here, not in the update engine, because the
+ * reply is 5 frames (the engine emits one per frame). One reply path for
+ * both: only the echoed command and the text differ.
  *
  * Reply on can_reply_id (frozen contract):
- *   frame 0  {0x79, 0x07, name_len, protocol_version, 0xFF, 0xFF, 0xFF, 0xFF}
- *   frames 1..4  the 32-byte product-name field, 8 bytes each in order,
- *                ASCII, 0x00-padded beyond name_len.
+ *   frame 0  {0x79, cmd, text_len, protocol_version, 0xFF, 0xFF, 0xFF, 0xFF}
+ *   frames 1..4  the 32-byte text field, 8 bytes each in order, ASCII,
+ *                0x00-padded beyond text_len.
  *
- * Name source: dfu_config_parse of the v1 (76 B) or v2 (80 B) block at
- * DFU_CONFIG_ADDR (data
- * flash, read only when dfu_config_readable proved the window readable — see
- * flash_lp_open_df_read_ready). Unproven window or absent/invalid block ->
- * name_len = 0 and all 32 name bytes 0x00. A build without DFU_CUSTOM_NAME
- * has no config parser, so it reports name_len = 0. */
-static void can_service_info(void)
-{
-  uint8_t name[DFU_CONFIG_STR_MAX];
-  uint8_t name_len = 0;
+ * Text source, both in data flash and read only when dfu_config_readable
+ * proved the window readable (see flash_lp_open_df_read_ready):
+ *   INFO    dfu_config_parse's product name, from the v1 (76 B) or v2 (80 B)
+ *           config block at DFU_CONFIG_ADDR;
+ *   SERIAL  serial_record_parse, from the unit serial record at
+ *           SERIAL_RECORD_ADDR. The two are independent: either may be
+ *           present without the other.
+ * Unproven window, absent/invalid block or record, or no such text ->
+ * text_len = 0 and all 32 text bytes 0x00; SERIAL is still answered then, so
+ * a host can tell "no serial" from a bootloader without the command. A build
+ * without DFU_CUSTOM_NAME has neither parser, so it reports text_len = 0. */
+_Static_assert(SERIAL_RECORD_STR_MAX == DFU_CONFIG_STR_MAX,
+               "INFO and SERIAL share one 32-byte reply field");
 
-  memset(name, 0x00, sizeof(name));  /* contract: 0x00 padding beyond name_len */
+static void can_service_info(uint8_t cmd)
+{
+  uint8_t text[DFU_CONFIG_STR_MAX];
+  uint8_t text_len = 0;
+
+  memset(text, 0x00, sizeof(text));  /* contract: 0x00 padding beyond text_len */
 
 #ifdef DFU_CUSTOM_NAME
-  const char *mfr;
-  const char *prod;
-  uint8_t mfr_len;
-  uint8_t prod_len;
-  if (dfu_config_readable &&
-      dfu_config_parse((const uint8_t *) DFU_CONFIG_ADDR,
-                       &mfr, &mfr_len, &prod, &prod_len) == DFU_CFG_OK) {
-    name_len = prod_len;              /* dfu_config_parse guarantees <= 32 */
-    memcpy(name, prod, prod_len);
+  if (dfu_config_readable) {
+    const char *mfr;
+    const char *src = NULL;
+    uint8_t mfr_len;
+    if (cmd == CAN_UPDATE_CMD_SERIAL) {
+      text_len = serial_record_parse((const uint8_t *) SERIAL_RECORD_ADDR, &src);
+    } else if (dfu_config_parse((const uint8_t *) DFU_CONFIG_ADDR,
+                                &mfr, &mfr_len, &src, &text_len) != DFU_CFG_OK) {
+      text_len = 0;
+    }
+    if (text_len != 0) {
+      memcpy(text, src, text_len);    /* both parsers guarantee <= 32 */
+    }
   }
 #endif
 
   uint8_t frame[8];
   frame[0] = CAN_UPDATE_REPLY_MARKER;      /* 0x79 */
-  frame[1] = CAN_UPDATE_CMD_INFO;          /* 0x07 */
-  frame[2] = name_len;                     /* 0..32 */
+  frame[1] = cmd;                          /* 0x07 INFO / 0x0B SERIAL */
+  frame[2] = text_len;                     /* 0..32 */
   frame[3] = CAN_UPDATE_PROTOCOL_VERSION;  /* same version HELLO reports (1) */
   memset(&frame[4], CAN_UPDATE_FILL_BYTE, 4);
   can_send_reply(frame);
 
   for (uint32_t off = 0; off < DFU_CONFIG_STR_MAX; off += 8u) {
-    can_send_reply(&name[off]);
+    can_send_reply(&text[off]);
   }
 }
 
 /* Poll one frame through the update engine, transmit its reply, and perform
  * the GO reset. Shared by the CAN-only mode and the combined DFU+CAN loop.
  * Returns true once an accepted update-protocol frame has been handled
- * (can_update_accepts_frame: can_cmd_id, DLC 8, command byte HELLO..INFO,
- * 0xFF padding), except INFO while the session is IDLE; the CAN-only mode's
- * idle timeout restarts only on those. Provisioned boards share can_cmd_id
- * with their app's request ID, so the master's periodic app polls (ISO-TP)
- * land here too: they get no reply and must not keep a stranded board in
- * CAN-only mode. Neither may a host that only scans with INFO. */
+ * (can_update_accepts_frame: can_cmd_id, DLC 8, command byte HELLO..INFO or
+ * SERIAL, 0xFF padding), except INFO/SERIAL while the session is IDLE; the
+ * CAN-only mode's idle timeout restarts only on those. Provisioned boards
+ * share can_cmd_id with their app's request ID, so the master's periodic app
+ * polls (ISO-TP) land here too: they get no reply and must not keep a
+ * stranded board in CAN-only mode. Neither may a host that only scans with
+ * INFO/SERIAL. */
 static bool can_service_once(void)
 {
   /* Zero-init: out-params are written by the callees before use, but gcc
@@ -532,12 +548,13 @@ static bool can_service_once(void)
     return false;
   }
 
-  /* INFO is intercepted before the update engine: its 5-frame reply does not
-   * fit the engine's one-reply-per-frame contract. Answering it does not touch
-   * or advance the update session state, so it counts as activity only
-   * inside a session. */
-  if (data[0] == CAN_UPDATE_CMD_INFO) {
-    can_service_info();
+  /* INFO and SERIAL (the only accepted commands from INFO up) are intercepted
+   * before the update engine: their 5-frame reply does not fit the engine's
+   * one-reply-per-frame contract. Answering them does not touch or advance
+   * the update session state, so they count as activity only inside a
+   * session. */
+  if (data[0] >= CAN_UPDATE_CMD_INFO) {
+    can_service_info(data[0]);
     return can_state.phase != CAN_UPDATE_PHASE_IDLE;
   }
 

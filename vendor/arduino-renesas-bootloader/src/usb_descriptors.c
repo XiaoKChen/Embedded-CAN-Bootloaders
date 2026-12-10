@@ -29,9 +29,11 @@
 
 #ifdef DFU_CUSTOM_NAME
 /* Flash-time-configurable manufacturer (index 1) / product (index 2) strings,
- * read from a config block in RA4M1 data flash. Independent of CAN_LOADER. */
+ * read from a config block in RA4M1 data flash, and serial (index 3), read
+ * from the unit serial record next to it. Independent of CAN_LOADER. */
 #include "memory_map.h"
 #include "dfu_config.h"
+#include "serial_record.h"
 
 #ifdef CAN_LOADER
 /* dfu_config_readable, main.c's data-flash read gate. A CAN_LOADER=0 build
@@ -157,29 +159,39 @@ static uint16_t _desc_str[128];
 
 #ifdef DFU_CUSTOM_NAME
 // Widen the flash-provisioned string for manufacturer (index 1) / product
-// (index 2) into _desc_str[1..] as UTF-16LE and report its length. Returns
-// false when no valid config block is present, or (CAN_LOADER) when main.c
-// could not prove the data-flash window readable, so the caller falls back to
-// the compiled default. An unreadable window can bus-fault into a lockup.
+// (index 2) / serial (index 3) into _desc_str[1..] as UTF-16LE and report its
+// length. Returns false when no valid config block (index 1, 2) or unit serial
+// record with a serial (index 3) is present, or (CAN_LOADER) when main.c could
+// not prove the data-flash window readable, so the caller falls back to the
+// compiled default (the chip-ID string for the serial). An unreadable window
+// can bus-fault into a lockup.
 static bool dfu_custom_string(uint8_t index, size_t* out_len)
 {
   const char* mfr;
   const char* prod;
   uint8_t mfr_len;
   uint8_t prod_len;
+  const char* str;
+  uint8_t len;
 
 #ifdef CAN_LOADER
   if (!dfu_config_readable) {
     return false;
   }
 #endif
-  if (dfu_config_parse((const uint8_t*) DFU_CONFIG_ADDR,
-                       &mfr, &mfr_len, &prod, &prod_len) != DFU_CFG_OK) {
-    return false;
+  if (index == 3) {
+    len = serial_record_parse((const uint8_t*) SERIAL_RECORD_ADDR, &str);
+    if (len == 0) {
+      return false;
+    }
+  } else {
+    if (dfu_config_parse((const uint8_t*) DFU_CONFIG_ADDR,
+                         &mfr, &mfr_len, &prod, &prod_len) != DFU_CFG_OK) {
+      return false;
+    }
+    str = (index == 1) ? mfr : prod;
+    len = (index == 1) ? mfr_len : prod_len;
   }
-
-  const char* str = (index == 1) ? mfr : prod;
-  uint8_t len     = (index == 1) ? mfr_len : prod_len;
 
   for (uint8_t i = 0; i < len; i++) {
     _desc_str[1 + i] = (uint16_t)(uint8_t) str[i];
@@ -221,9 +233,10 @@ uint16_t const* tud_descriptor_string_cb(uint8_t index, uint16_t langid)
 
     bool custom = false;
 #ifdef DFU_CUSTOM_NAME
-    // Manufacturer (index 1) / product (index 2): use the flash-provisioned
-    // strings when a valid config block exists, else the compiled default.
-    if (index == 1 || index == 2) {
+    // Manufacturer (index 1) / product (index 2) / serial (index 3): use the
+    // flash-provisioned string when a valid config block (serial: unit serial
+    // record) exists, else the compiled default (serial: the chip ID).
+    if (index >= 1 && index <= 3) {
       custom = dfu_custom_string(index, &chr_count);
     }
 #endif

@@ -21,10 +21,22 @@
  *     0x05 VERIFY  bytes2..5 = expected image CRC32, uint32 LE
  *     0x06 GO
  *
+ *   Queries, valid in any phase, answered by the integration layer without
+ *   touching the session (reply layout in main.c can_service_info):
+ *     0x07 INFO    -> the USB product name
+ *     0x0B SERIAL  -> the unit serial text (serial_record.h); a board
+ *                  without one still answers, with length 0, so a host can
+ *                  tell it from a bootloader that predates SERIAL (no reply,
+ *                  or a single NAK frame from releases before the frame
+ *                  filter)
+ *   0x08..0x0A are not commands here: other variants of this protocol use
+ *   them (APP_INFO, ENTER_UPDATER, EXIT_UPDATER), so SERIAL sits past them
+ *   and they get no reply, like any other unknown command byte.
+ *
  *   Accepted frames (can_update_accepts_frame): on the command ID, DLC 8,
- *   command byte 0x01..0x07, and every unused byte 0xFF (HELLO bytes 2..7;
- *   SIZE/VERIFY bytes 1, 6, 7; ERASE/GO/INFO bytes 1..7). DATA carries
- *   payload, so it is accepted only while a transfer is in progress, or
+ *   command byte 0x01..0x07 or 0x0B, and every unused byte 0xFF (HELLO bytes
+ *   2..7; SIZE/VERIFY bytes 1, 6, 7; ERASE/GO/INFO/SERIAL bytes 1..7). DATA
+ *   carries payload, so it is accepted only while a transfer is in progress, or
  *   once it is complete (TRANSFERRED) with a seq of the last window (see
  *   Host retries): otherwise a 0x03-led frame is a 3-byte ISO-TP single
  *   frame from the app protocol, not DATA. Anything else, including the 0x79 reply
@@ -107,7 +119,8 @@
  * Owns:         The protocol constants (below), the session phases and window
  *               buffer (can_update_state_t) and the flash HAL contract
  *               (can_update_hal_t).
- * Not here:     INFO, answered by the integration layer (main.c CAN service);
+ * Not here:     INFO and SERIAL, answered by the integration layer (main.c
+ *               CAN service);
  *               the CAN driver (can_polled.h); the reset after GO, the idle
  *               timeout and the ownership timeout (the caller, main.c, via
  *               can_update_end_session); which transport owns flash (the
@@ -153,11 +166,14 @@ extern "C" {
 #define CAN_UPDATE_CMD_SIZE          0x04u
 #define CAN_UPDATE_CMD_VERIFY        0x05u
 #define CAN_UPDATE_CMD_GO            0x06u
-/* INFO is answered by the bootloader integration layer (main.c CAN service),
- * NOT by this engine: its reply is 5 frames, which the single-reply engine
- * cannot express. The constant is reserved here so main and the engine agree
- * on 0x07; the engine itself never replies to it. */
+/* INFO and SERIAL are answered by the bootloader integration layer (main.c
+ * CAN service), NOT by this engine: each reply is 5 frames, which the
+ * single-reply engine cannot express. The constants are reserved here so main
+ * and the engine agree on them; the engine itself never replies to either.
+ * 0x08..0x0A between them belong to other variants of the protocol and are
+ * not accepted here. */
 #define CAN_UPDATE_CMD_INFO          0x07u
+#define CAN_UPDATE_CMD_SERIAL        0x0Bu
 
 #define CAN_UPDATE_REPLY_MARKER      0x79u  /* byte0 of every ACK/NAK          */
 #define CAN_UPDATE_OK                0x00u  /* byte2 of an ACK                 */
@@ -238,8 +254,9 @@ void can_update_init(can_update_state_t *st, const can_update_hal_t *hal,
 
 /**
  * True when a received frame is an update-protocol frame for this engine
- * (rules in the file header). The caller uses it to pick INFO out and to
- * restart its idle timer; can_update_handle_frame ignores everything else.
+ * (rules in the file header). The caller uses it to pick INFO and SERIAL out
+ * and to restart its idle timer; can_update_handle_frame ignores everything
+ * else.
  */
 bool can_update_accepts_frame(const can_update_state_t *st, uint32_t id,
                               uint8_t dlc, const uint8_t data[8]);
@@ -265,8 +282,8 @@ void can_update_end_session(can_update_state_t *st);
  * @param st          Engine state.
  * @param id          Received CAN ID.
  * @param dlc         Received DLC. Frames can_update_accepts_frame rejects
- *                    (other IDs, DLC != 8, unknown command, bad padding) and
- *                    INFO are silently ignored.
+ *                    (other IDs, DLC != 8, unknown command, bad padding),
+ *                    INFO and SERIAL are silently ignored.
  * @param data        8 payload bytes.
  * @param reply_data  Out: 8-byte reply payload for the reply ID.
  * @param out_action  Out: CAN_UPDATE_ACTION_RESET after an accepted GO.

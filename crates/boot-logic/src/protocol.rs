@@ -19,8 +19,8 @@
 //!              is not a protocol frame gets no reply at all.
 //! Depends on:  `dfu_config` (name field width), `image_meta` (the image size floor, the
 //!              vector unit and `check_vectors`, which VERIFY runs), `memory_map` (slot and
-//!              block sizes, the write unit).
-//! See also:    `image_meta.rs`, `crc32.rs`.
+//!              block sizes, the write unit), `serial_record` (serial field width).
+//! See also:    `image_meta.rs`, `crc32.rs`, `serial_record.rs`.
 //!
 //! # Effect / completion contract
 //!
@@ -37,9 +37,26 @@
 //! event, matching the C engine where the flash call ran inline. The task
 //! performs each effect synchronously before draining more frames; should a
 //! frame slip in while an effect is outstanding anyway, the engine NAKs
-//! `ERR_STATE` (HELLO still restarts, INFO is still served) rather than
-//! corrupt the in-flight operation, and a completion that matches no
+//! `ERR_STATE` (HELLO still restarts, INFO and SERIAL are still served) rather
+//! than corrupt the in-flight operation, and a completion that matches no
 //! outstanding effect is ignored — the machine can never wedge.
+//!
+//! # Identity queries (INFO, SERIAL)
+//!
+//! INFO and SERIAL are answered with one header frame and four text frames
+//! ([`build_info_reply`], [`build_serial_reply`]), also while an effect is outstanding. Neither
+//! changes the phase, the window in progress or flash ownership. SERIAL is `0x0B`: `0x08`,
+//! `0x09` and `0x0A` are commands of the ESP32 bootloaders (APP_INFO, ENTER_UPDATER,
+//! EXIT_UPDATER) and are no protocol frames here. SERIAL differs from INFO in two ways:
+//!
+//! - **It is not session activity** ([`Engine::counts_as_activity`]), in any phase. A master
+//!   that polls the serials of a bus must not keep alive a session its host walked away from,
+//!   and with it the hold on flash. INFO counts, as it always did.
+//! - **It draws no reply while image data may be on the bus**, in `Transfer` and `Transferred`,
+//!   the phases in which DATA frames are protocol frames. The task transmits the five reply
+//!   frames without taking a received frame in between, and its hardware RX FIFO holds four:
+//!   answering there could drop DATA frames of the window in flight. A host reads the silence
+//!   as "serial unknown". INFO is answered in every phase, as before.
 //!
 //! # Retries (C++ `can_update_handle_frame`)
 //!
@@ -75,6 +92,7 @@
 
 use crate::dfu_config::NAME_LEN;
 use crate::image_meta::{check_vectors, MIN_IMAGE_SIZE, VECTOR_UNIT_LEN};
+use crate::serial_record::SERIAL_MAX_LEN;
 
 /// Reply-frame marker, byte 0 of every ACK/NAK/INFO frame (SPEC §4.3).
 pub const REPLY_MARKER: u8 = 0x79;
@@ -97,6 +115,10 @@ pub const CMD_VERIFY: u8 = 0x05;
 pub const CMD_GO: u8 = 0x06;
 /// INFO — any time, session state untouched (SPEC §4.7).
 pub const CMD_INFO: u8 = 0x07;
+/// SERIAL — the board's unit serial; session state untouched, no reply in
+/// `Transfer` and `Transferred`. `0x08`..=`0x0A` lie between it and INFO and
+/// are not commands here.
+pub const CMD_SERIAL: u8 = 0x0B;
 
 /// Unexpected DATA seq; NAK arg = window-start seq to rewind to.
 pub const ERR_SEQ: u8 = 0x01;
@@ -121,6 +143,9 @@ const FILL_MASKS: [u8; 7] = [
     0xFE, // GO:     bytes 1..7
     0xFE, // INFO:   bytes 1..7
 ];
+/// [`CMD_SERIAL`]'s fill mask, bytes 1..7 as INFO's. It is not in
+/// [`FILL_MASKS`]: the command bytes between INFO and SERIAL are not commands.
+const SERIAL_FILL_MASK: u8 = 0xFE;
 
 /// Image payload bytes carried per DATA frame (bytes 2..8, SPEC §4.4).
 pub const DATA_BYTES_PER_FRAME: usize = DATA_BYTES_PER_FRAME_U32 as usize;
@@ -128,8 +153,13 @@ pub const DATA_BYTES_PER_FRAME: usize = DATA_BYTES_PER_FRAME_U32 as usize;
 const DATA_BYTES_PER_FRAME_U32: u32 = 6;
 /// Distinct DATA sequence numbers: the seq is one byte and wraps.
 const SEQ_COUNT: u32 = 256;
-/// Frames in the INFO reply: 1 header + 4 name frames (SPEC §4.7).
+/// Frames in the INFO reply, and in the SERIAL reply: 1 header + 4 text
+/// frames (SPEC §4.7).
 pub const INFO_REPLY_FRAMES: usize = 5;
+const _: () = assert!(
+    SERIAL_MAX_LEN == NAME_LEN,
+    "the SERIAL reply carries its text in the INFO reply's 32-byte field"
+);
 
 /// App-slot capacity in bytes: 119 × 2 KB, the C++ bootloader's slot (`memory_map`).
 pub(crate) use crate::memory_map::APP_SLOT_SIZE;
@@ -201,6 +231,10 @@ pub enum Effect {
     /// Serve the 5-frame INFO reply ([`build_info_reply`]); no completion
     /// event — session state is untouched (SPEC §4.7).
     SendInfo,
+    /// Serve the 5-frame SERIAL reply ([`build_serial_reply`]); no
+    /// completion event — session state is untouched, as for INFO. Never
+    /// emitted in `Transfer` or `Transferred`.
+    SendSerial,
     /// GO accepted: transmit the ACK in [`Output::reply`] FIRST, then deinit
     /// CAN and `NVIC_SystemReset()` (SPEC §4.6, R13). No completion event.
     Reset,
@@ -341,8 +375,9 @@ impl Engine {
 
     /// True when a received frame is an update-protocol frame for this
     /// engine (the C++ `can_update_accepts_frame`): on the command ID, DLC 8,
-    /// command byte HELLO..=INFO, and every unused byte `0xFF` (HELLO bytes
-    /// 2..7; SIZE/VERIFY bytes 1, 6, 7; ERASE/GO/INFO bytes 1..7).
+    /// command byte HELLO..=INFO or SERIAL, and every unused byte `0xFF`
+    /// (HELLO bytes 2..7; SIZE/VERIFY bytes 1, 6, 7; ERASE/GO/INFO/SERIAL
+    /// bytes 1..7).
     ///
     /// DATA carries payload, so it has no padding to check, and its command
     /// byte (`0x03`) is also how a 3-byte ISO-TP single frame starts. It is
@@ -351,8 +386,7 @@ impl Engine {
     /// the command ID.
     ///
     /// [`Engine::handle`] ignores every other frame — answering it would
-    /// only put noise on the reply ID. The task uses this to tell protocol
-    /// activity from app traffic.
+    /// only put noise on the reply ID.
     pub fn accepts_frame(&self, id: u16, data: &[u8]) -> bool {
         if id != self.cmd_id {
             return false;
@@ -361,8 +395,13 @@ impl Engine {
             return false;
         };
         let cmd = frame[0];
-        let Some(&mask) = FILL_MASKS.get(usize::from(cmd.wrapping_sub(CMD_HELLO))) else {
-            return false;
+        let mask = if cmd == CMD_SERIAL {
+            SERIAL_FILL_MASK
+        } else {
+            let Some(&mask) = FILL_MASKS.get(usize::from(cmd.wrapping_sub(CMD_HELLO))) else {
+                return false;
+            };
+            mask
         };
         if cmd == CMD_DATA
             && !(self.phase == Phase::Transfer
@@ -374,6 +413,15 @@ impl Engine {
             .iter()
             .enumerate()
             .all(|(i, &byte)| mask >> i & 1 == 0 || byte == FILL)
+    }
+
+    /// True when a received frame is activity of the update session: a
+    /// protocol frame ([`Engine::accepts_frame`]) other than SERIAL. The
+    /// task's idle timeout counts from the last such frame, so app traffic
+    /// on the command ID does not hold a session open, and neither does a
+    /// stream of SERIAL queries, in any phase. INFO counts.
+    pub fn counts_as_activity(&self, id: u16, data: &[u8]) -> bool {
+        self.accepts_frame(id, data) && data.first() != Some(&CMD_SERIAL)
     }
 
     /// Advance the machine by one event. Never panics on any input; frames
@@ -419,6 +467,13 @@ impl Engine {
         let cmd = frame[0];
         if cmd == CMD_INFO {
             return Output::effect(Effect::SendInfo);
+        }
+        if cmd == CMD_SERIAL {
+            // Silent while DATA frames may be on the bus (module docs).
+            return match self.phase {
+                Phase::Transfer | Phase::Transferred => Output::none(),
+                _ => Output::effect(Effect::SendSerial),
+            };
         }
         if cmd == CMD_HELLO {
             return self.on_hello(frame);
@@ -728,12 +783,29 @@ impl Engine {
 /// name. `name` longer than 32 bytes is truncated to 32. Pass an empty name
 /// when the config block is absent/invalid or data flash is unproven (R25).
 pub fn build_info_reply(name: &[u8]) -> [[u8; 8]; INFO_REPLY_FRAMES] {
-    let len = name.len().min(NAME_LEN);
+    build_text_reply(CMD_INFO, name)
+}
+
+/// Build the 5-frame SERIAL reply, the INFO reply's shape: the header frame
+/// `{0x79, 0x0B, serial_len, protocol version, FF, FF, FF, FF}`, then the
+/// 32-byte serial field, 8 bytes per frame, `0x00`-padded past the serial.
+/// `serial` longer than 32 bytes is truncated to 32. Pass an empty serial
+/// when the board has none: the reply is still sent, with length 0 and 32
+/// zero bytes, which tells a host "no serial" from a bootloader that does
+/// not know the command and stays silent.
+pub fn build_serial_reply(serial: &[u8]) -> [[u8; 8]; INFO_REPLY_FRAMES] {
+    build_text_reply(CMD_SERIAL, serial)
+}
+
+/// The reply INFO and SERIAL share: a header frame echoing `cmd` with the
+/// text's length, then the 32-byte text field.
+fn build_text_reply(cmd: u8, text: &[u8]) -> [[u8; 8]; INFO_REPLY_FRAMES] {
+    let len = text.len().min(NAME_LEN);
     let mut frames = [[0x00; 8]; INFO_REPLY_FRAMES];
     // Lossless: len ≤ NAME_LEN (32).
     frames[0] = [
         REPLY_MARKER,
-        CMD_INFO,
+        cmd,
         len as u8,
         PROTOCOL_VERSION,
         FILL,
@@ -741,7 +813,7 @@ pub fn build_info_reply(name: &[u8]) -> [[u8; 8]; INFO_REPLY_FRAMES] {
         FILL,
         FILL,
     ];
-    for (i, &byte) in name.iter().take(len).enumerate() {
+    for (i, &byte) in text.iter().take(len).enumerate() {
         frames[1 + i / 8][i % 8] = byte;
     }
     frames
@@ -814,6 +886,10 @@ mod tests {
 
     fn go_frame() -> [u8; 8] {
         [CMD_GO, F, F, F, F, F, F, F]
+    }
+
+    fn serial_frame() -> [u8; 8] {
+        [CMD_SERIAL, F, F, F, F, F, F, F]
     }
 
     fn ack_bytes(cmd: u8, arg: u8) -> [u8; 8] {
@@ -1057,13 +1133,14 @@ mod tests {
         #[test]
         fn ignores_wrong_fill_bytes() {
             // (frame, indexes that carry data and so are not checked)
-            let cases: [([u8; 8], &[usize]); 6] = [
+            let cases: [([u8; 8], &[usize]); 7] = [
                 (hello_frame(), &[1]),
                 (size_frame(16), &[2, 3, 4, 5]),
                 (erase_frame(), &[]),
                 (verify_frame(0x1234_5678), &[2, 3, 4, 5]),
                 (go_frame(), &[]),
                 ([CMD_INFO, F, F, F, F, F, F, F], &[]),
+                (serial_frame(), &[]),
             ];
             for (frame, data_bytes) in cases {
                 // In the phase where the command is expected, so that only the
@@ -1101,17 +1178,32 @@ mod tests {
             assert!(e.accepts_frame(CMD_ID, &data_frame(0, &[1, 2, 3, 4, 5, 6])));
         }
 
-        /// A command byte outside HELLO..=INFO, the engine's own reply marker
-        /// included, draws no reply.
+        /// A command byte that is neither HELLO..=INFO nor SERIAL, the
+        /// engine's own reply marker included, draws no reply.
         #[test]
         fn ignores_unknown_commands() {
             let mut e = engine();
             hello(&mut e);
-            for cmd in [0x00u8, 0x08, 0x42, 0xFF] {
+            for cmd in [0x00u8, 0x08, 0x0C, 0x42, 0xFF] {
                 assert_ignored(&mut e, &[cmd, F, F, F, F, F, F, F]);
             }
             // Our own reply marker echoed back on the command ID.
             assert_ignored(&mut e, &hello_ack_bytes());
+        }
+
+        /// `0x08`..=`0x0A`, the ESP32 bootloaders' commands between INFO and
+        /// SERIAL, are no protocol frames in any phase, whatever their
+        /// payload.
+        #[test]
+        fn ignores_esp32_commands() {
+            for phase in ALL_PHASES {
+                let mut e = engine_in_phase(phase);
+                for cmd in [0x08u8, 0x09, 0x0A] {
+                    assert_ignored(&mut e, &[cmd, F, F, F, F, F, F, F]);
+                    assert_ignored(&mut e, &[cmd, 0, 0, 0, 0, 0, 0, 0]);
+                    assert_ignored(&mut e, &[cmd, 1, F, F, F, F, F, F]);
+                }
+            }
         }
 
         /// `accepts_frame` is false on any ID but the command ID.
@@ -1390,6 +1482,15 @@ mod tests {
             }
         }
     }
+
+    const ALL_PHASES: [Phase; 6] = [
+        Phase::Idle,
+        Phase::Greeted,
+        Phase::Sized,
+        Phase::Transfer,
+        Phase::Transferred,
+        Phase::Verified,
+    ];
 
     /// Drive a fresh engine into `phase` via the wire (16-byte image).
     fn engine_in_phase(phase: Phase) -> Engine {
@@ -2077,6 +2178,226 @@ mod tests {
         }
     }
 
+    // ---- SERIAL ----
+
+    mod serial {
+        use super::*;
+
+        /// SERIAL is a protocol frame in every phase, also while the other
+        /// transport owns flash, and leaves the phase and flash ownership as
+        /// they were. It is answered (`Effect::SendSerial`, no reply frame
+        /// of the engine's own) in every phase but `Transfer` and
+        /// `Transferred`, where it draws nothing.
+        #[test]
+        fn served_outside_transfer() {
+            for phase in ALL_PHASES {
+                let expected = match phase {
+                    Phase::Transfer | Phase::Transferred => Output::none(),
+                    _ => Output {
+                        reply: None,
+                        effect: Some(Effect::SendSerial),
+                    },
+                };
+                for flash_locked in [false, true] {
+                    let mut e = engine_in_phase(phase);
+                    let owned = e.owns_flash();
+                    assert!(e.accepts_frame(CMD_ID, &serial_frame()), "{phase:?}");
+                    let out = e.handle(Event::Frame {
+                        id: CMD_ID,
+                        data: &serial_frame(),
+                        flash_locked,
+                    });
+                    assert_eq!(out, expected, "{phase:?}");
+                    assert_eq!(e.phase(), phase);
+                    assert_eq!(e.owns_flash(), owned, "{phase:?}");
+                }
+            }
+        }
+
+        /// SERIAL in the middle of a DATA window draws no reply and leaves
+        /// the window as it was, where INFO is answered.
+        #[test]
+        fn silent_inside_a_window() {
+            let img = make_image(2 * BLOCK_SIZE as usize);
+            let mut e = engine();
+            enter_transfer(&mut e, img.len() as u32);
+            assert_eq!(
+                e.handle_frame(CMD_ID, &data_frame(0, &img[..6])),
+                Output::none()
+            );
+            assert_eq!(e.handle_frame(CMD_ID, &serial_frame()), Output::none());
+            let info = e.handle_frame(CMD_ID, &[CMD_INFO, F, F, F, F, F, F, F]);
+            assert_eq!(info.effect, Some(Effect::SendInfo));
+            // The window continues seamlessly at seq 1.
+            assert_eq!(
+                e.handle_frame(CMD_ID, &data_frame(1, &img[6..12])),
+                Output::none()
+            );
+        }
+
+        /// A transfer with a SERIAL query before every DATA frame runs as
+        /// one without: no reply but the window ACKs, and the same commit.
+        #[test]
+        fn transfer_runs_through_queries() {
+            let img = make_image(BLOCK_SIZE as usize + 100);
+            let mut e = engine();
+            enter_transfer(&mut e, img.len() as u32);
+            let mut seq = 0u8;
+            let mut acks = 0;
+            // A window's last frame is cut at the block boundary.
+            let frames = img
+                .chunks(BLOCK_SIZE as usize)
+                .flat_map(|block| block.chunks(DATA_BYTES_PER_FRAME));
+            for chunk in frames {
+                assert_eq!(e.handle_frame(CMD_ID, &serial_frame()), Output::none());
+                let mut out = e.handle_frame(CMD_ID, &data_frame(seq, chunk));
+                if out.effect.is_some() {
+                    assert!(matches!(out.effect, Some(Effect::Program { .. })));
+                    out = e.handle(Event::ProgramDone(true));
+                    assert_eq!(out.reply, Some(ack_bytes(CMD_DATA, seq)));
+                    acks += 1;
+                } else {
+                    assert_eq!(out, Output::none());
+                }
+                seq = seq.wrapping_add(1);
+            }
+            assert_eq!(acks, 2);
+            assert_eq!(e.phase(), Phase::Transferred);
+            assert_eq!(e.handle_frame(CMD_ID, &serial_frame()), Output::none());
+            let out = e.handle_frame(CMD_ID, &verify_frame(0xDEAD_BEEF));
+            assert_eq!(
+                out.effect,
+                Some(Effect::ComputeCrc {
+                    len: img.len() as u32
+                })
+            );
+        }
+
+        /// SERIAL is never session activity, in any phase and whether it is
+        /// answered or not; INFO is, as it always was, and so is every other
+        /// protocol frame. App traffic on the command ID is not.
+        #[test]
+        fn never_counts_as_activity() {
+            for phase in ALL_PHASES {
+                let e = engine_in_phase(phase);
+                assert!(!e.counts_as_activity(CMD_ID, &serial_frame()), "{phase:?}");
+                assert!(
+                    e.counts_as_activity(CMD_ID, &[CMD_INFO, F, F, F, F, F, F, F]),
+                    "{phase:?}"
+                );
+                assert!(e.counts_as_activity(CMD_ID, &hello_frame()), "{phase:?}");
+                assert!(!e.counts_as_activity(CMD_ID, &[0x08, F, F, F, F, F, F, F]));
+                assert!(!e.counts_as_activity(0x79F, &hello_frame()));
+                assert!(!e.counts_as_activity(CMD_ID, &[]));
+            }
+            let e = engine_in_phase(Phase::Transfer);
+            assert!(e.counts_as_activity(CMD_ID, &data_frame(0, &[1, 2, 3, 4, 5, 6])));
+        }
+
+        /// The idle rule of `bootloader/src/tasks/can_update.rs`, on a clock
+        /// in seconds: a session that owns flash is dropped once
+        /// `IDLE_TIMEOUT_S` have passed since the last frame that counts as
+        /// activity. One `frame` arrives per second for `seconds` seconds;
+        /// returns the second at which the session was dropped.
+        fn poll_until_dropped(e: &mut Engine, frame: &[u8; 8], seconds: u32) -> Option<u32> {
+            const IDLE_TIMEOUT_S: u32 = 20;
+            let mut last_activity = 0;
+            for now in 1..=seconds {
+                let activity = e.counts_as_activity(CMD_ID, frame);
+                e.handle_frame(CMD_ID, frame);
+                if activity {
+                    last_activity = now;
+                }
+                if e.owns_flash() && now - last_activity >= IDLE_TIMEOUT_S {
+                    e.end_session();
+                    return Some(now);
+                }
+            }
+            None
+        }
+
+        /// A stream of SERIAL queries does not extend a session the host
+        /// walked away from: it runs into the idle timeout as if the bus
+        /// were silent, in every phase that owns flash, and gives flash up.
+        /// The same stream of INFO queries keeps the session, as before.
+        #[test]
+        fn stream_does_not_extend_session() {
+            for phase in [
+                Phase::Sized,
+                Phase::Transfer,
+                Phase::Transferred,
+                Phase::Verified,
+            ] {
+                let mut e = engine_in_phase(phase);
+                assert!(e.owns_flash());
+                assert_eq!(
+                    poll_until_dropped(&mut e, &serial_frame(), 60),
+                    Some(20),
+                    "{phase:?}"
+                );
+                assert_eq!(e.phase(), Phase::Idle);
+                assert!(!e.owns_flash());
+
+                let mut e = engine_in_phase(phase);
+                let info = [CMD_INFO, F, F, F, F, F, F, F];
+                assert_eq!(poll_until_dropped(&mut e, &info, 60), None, "{phase:?}");
+                assert_eq!(e.phase(), phase);
+                assert!(e.owns_flash());
+            }
+        }
+
+        /// A session that reached `Verified` still commits after SERIAL
+        /// queries along the way: GO is ACKed.
+        #[test]
+        fn session_completes_around_it() {
+            let mut e = engine_in_phase(Phase::Verified);
+            e.handle_frame(CMD_ID, &serial_frame());
+            let out = e.handle_frame(CMD_ID, &go_frame());
+            assert_eq!(out.reply, Some(ack_bytes(CMD_GO, 0)));
+            assert_eq!(out.effect, Some(Effect::Reset));
+        }
+
+        /// Not on the command ID, or not DLC 8: not a SERIAL query.
+        #[test]
+        fn needs_command_id_and_dlc_8() {
+            let mut e = engine();
+            assert_eq!(e.handle_frame(0x79F, &serial_frame()), Output::none());
+            assert_ignored(&mut e, &serial_frame()[..7]);
+            assert_ignored(&mut e, &[CMD_SERIAL]);
+        }
+
+        #[test]
+        fn reply_is_byte_exact() {
+            let frames = build_serial_reply(b"A7-000-IDU");
+            assert_eq!(frames[0], [0x79, 0x0B, 10, 0x01, 0xFF, 0xFF, 0xFF, 0xFF]);
+            assert_eq!(&frames[1], b"A7-000-I");
+            assert_eq!(&frames[2], b"DU\0\0\0\0\0\0");
+            assert_eq!(frames[3], [0x00; 8]);
+            assert_eq!(frames[4], [0x00; 8]);
+        }
+
+        /// No serial still gives a reply: length 0 and 32 zero bytes.
+        #[test]
+        fn reply_without_serial_is_zeroed() {
+            let frames = build_serial_reply(&[]);
+            assert_eq!(frames[0], [0x79, 0x0B, 0, 0x01, 0xFF, 0xFF, 0xFF, 0xFF]);
+            for frame in &frames[1..] {
+                assert_eq!(frame, &[0x00; 8]);
+            }
+        }
+
+        /// A serial of the full 32 bytes fills the four text frames.
+        #[test]
+        fn reply_carries_32_bytes() {
+            let serial: Vec<u8> = (b'A'..b'A' + 32).collect();
+            let frames = build_serial_reply(&serial);
+            assert_eq!(frames[0][2], 32);
+            assert_eq!(frames[1..].concat(), serial);
+            // More than the field holds is clamped to it.
+            assert_eq!(build_serial_reply(&[b'x'; 40])[0][2], 32);
+        }
+    }
+
     // ---- robustness ----
 
     mod completion_events {
@@ -2131,7 +2452,7 @@ mod tests {
     }
 
     /// Commands that arrive while an effect is outstanding are NAKed
-    /// `ERR_STATE`, but INFO is still served.
+    /// `ERR_STATE`, but INFO and SERIAL are still served.
     #[test]
     fn pending_effect_naks_commands() {
         let mut e = engine();
@@ -2143,6 +2464,8 @@ mod tests {
         assert_eq!(out.effect, None, "the erase in flight is not restarted");
         let out = e.handle_frame(CMD_ID, &[CMD_INFO, F, F, F, F, F, F, F]);
         assert_eq!(out.effect, Some(Effect::SendInfo));
+        let out = e.handle_frame(CMD_ID, &serial_frame());
+        assert_eq!(out.effect, Some(Effect::SendSerial));
         assert_eq!(
             e.handle(Event::EraseDone(true)).reply,
             Some(ack_bytes(CMD_ERASE, 0))

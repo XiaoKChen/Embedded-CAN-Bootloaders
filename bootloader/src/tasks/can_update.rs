@@ -6,7 +6,8 @@
 //! only exits are the GO reset (R13) and an external reset. One clock does run: in parked mode
 //! a session that owns flash and sees no accepted frame for `FLASH_OWNER_IDLE_TIMEOUT` is
 //! dropped, so a host that walked away does not lock USB DFU out (the C++
-//! `flash_ownership_timeouts`).
+//! `flash_ownership_timeouts`). SERIAL queries are not such frames
+//! (`Engine::counts_as_activity`): a master polling serials cannot hold the session open.
 //!
 //! Owns:        the CAN session loop: CAN0 bring-up (250 kbit/s, RX-filtered to the effective
 //!              cmd ID), RX polling cadence, ERASE chunking, and the terminal resets. Also
@@ -15,8 +16,9 @@
 //! Not here:    rail power-up and config load (`main::run_update_mode`, once, pre-executor); the
 //!              protocol state machine (`boot_logic::protocol`); the CAN register driver
 //!              (`drivers/can0.rs`); the flash sequencer (`drivers/flash_lp.rs`).
-//! Invariants:  entry order is load-bearing (SPEC §2.3): the task receives a powered rail and a
-//!              loaded [`DfuConfig`] and never re-reads the data-flash block. No app-slot block
+//! Invariants:  entry order is load-bearing (SPEC §2.3): the task receives a powered rail and
+//!              the loaded [`Provisioned`] (config and unit serial), and never reads data flash
+//!              itself, so INFO and SERIAL answer the same throughout a session. No app-slot block
 //!              is erased before the update-in-progress marker is in place, the app blocks are
 //!              erased first block first, and the image's vector unit and then its record are
 //!              programmed only at the commit — so a reset at any instant leaves the old image
@@ -39,7 +41,7 @@
 //!              retries every `CAN_REINIT_INTERVAL` while USB DFU and the LED keep running
 //!              (R35, the C++ parked loop).
 //! Depends on:  `boot_logic`, `drivers::can0`, `drivers::flash_lp`, `flash_read`, and
-//!              `main.rs` for `FlashMutex`, `FLASH_OWNER` and its idle timeout.
+//!              `main.rs` for `FlashMutex`, `Provisioned`, `FLASH_OWNER` and its idle timeout.
 //! See also:    `main.rs`; `tasks/usb_dfu.rs`; docs/plan.md §4; SPEC §2.3.
 //!
 //! RX drains the 4-deep hardware FIFO each tick — loss-proof at 250 kbit/s — up to and
@@ -48,20 +50,23 @@
 //! mid-ERASE wait in the FIFO exactly as they did in the C bootloader, whose `handle_erase`
 //! finishes the erase inside the handler (the host stop-and-waits on the ERASE ACK).
 
-use boot_logic::dfu_config::{self, DfuConfig};
+use boot_logic::dfu_config;
 use boot_logic::image_meta::{
     staged_crc, update_start_plan, MetadataRecord, UpdateStart, PENDING_MARKER,
     PENDING_MARKER_ADDR, PENDING_MARKER_LEN, VECTOR_UNIT_LEN,
 };
 use boot_logic::memory_map::{APP_BASE, APP_BLOCK_COUNT, FLASH_BLOCK_SIZE, METADATA_ADDR};
-use boot_logic::protocol::{build_info_reply, Effect, Engine, Event, Output};
+use boot_logic::protocol::{
+    build_info_reply, build_serial_reply, Effect, Engine, Event, Output, INFO_REPLY_FRAMES,
+};
+use boot_logic::serial_record::UnitSerial;
 use embassy_time::{Duration, Instant, Ticker, Timer};
 use embedded_can::StandardId;
 
 use crate::drivers::can0::{Bitrate, Can0, CanError, Frame};
 use crate::drivers::flash_lp::{FlashError, FlashLp};
 use crate::flash_read::CodeFlashReader;
-use crate::{FlashMutex, FlashOwner, FLASH_OWNER, FLASH_OWNER_IDLE_TIMEOUT};
+use crate::{FlashMutex, FlashOwner, Provisioned, FLASH_OWNER, FLASH_OWNER_IDLE_TIMEOUT};
 
 /// RX poll cadence. Sized for 250 kbit/s + the 4-deep hardware FIFO: a
 /// DLC-8 frame occupies ≥ ~444 µs of wire time, so draining the whole FIFO
@@ -122,6 +127,8 @@ struct Session {
     /// proved readability AND the config block parsed valid.
     info_name: [u8; dfu_config::NAME_LEN],
     info_name_len: u8,
+    /// The board's unit serial, which SERIAL reports; empty when it has none.
+    serial: &'static UnitSerial,
     /// ERASE progress: `Some(n)` = next step (0 = [`mark_update_pending`],
     /// 1..=119 = app block n−1); `None` = no erase in flight (R21 chunking).
     erase_next: Option<u32>,
@@ -194,11 +201,13 @@ pub fn commit_image(
 }
 
 #[embassy_executor::task]
-pub async fn run(mode: EntryMode, flash: &'static FlashMutex, config: &'static DfuConfig) {
+pub async fn run(mode: EntryMode, flash: &'static FlashMutex, provisioned: &'static Provisioned) {
     info!("can_update: entry ({})", mode);
+    let config = &provisioned.config;
 
-    // Rail (R33) and config (R34) were brought up by `main::run_update_mode`
-    // and handed in (U2.3) — shared with `usb_dfu`, never re-read here.
+    // Rail (R33), config and unit serial (R34) were brought up by
+    // `main::run_update_mode` and handed in (U2.3) — shared with `usb_dfu`,
+    // never re-read here.
 
     // CAN0 at the protocol bitrate, exact-match RX filter (R16/R29).
     // dfu_config guarantees IDs ≤ 0x7FF, so `new` cannot fail here.
@@ -233,6 +242,7 @@ pub async fn run(mode: EntryMode, flash: &'static FlashMutex, config: &'static D
         reply_id,
         info_name: config.product,
         info_name_len: config.product_len,
+        serial: &provisioned.serial,
         erase_next: None,
     };
 
@@ -241,7 +251,7 @@ pub async fn run(mode: EntryMode, flash: &'static FlashMutex, config: &'static D
     // No timeout on any await below BY DESIGN: the device is the server and
     // parks forever awaiting commands; the host owns retries (plan §4).
     let mut ticker = Ticker::every(CAN_RX_POLL);
-    // When the last accepted protocol frame had been handled.
+    // When the last frame that counts as session activity had been handled.
     let mut last_frame = Instant::now();
     'serve: loop {
         ticker.next().await;
@@ -273,8 +283,9 @@ pub async fn run(mode: EntryMode, flash: &'static FlashMutex, config: &'static D
             match can.try_receive() {
                 Ok(Some(frame)) => {
                     let (id, data) = (frame.id().as_raw(), frame.data());
-                    // App traffic on the command ID is not session activity.
-                    let accepted = session.engine.accepts_frame(id, data);
+                    // App traffic on the command ID is not session activity,
+                    // and neither is a SERIAL query.
+                    let activity = session.engine.counts_as_activity(id, data);
                     let out = session.engine.handle(Event::Frame {
                         id,
                         data,
@@ -283,7 +294,7 @@ pub async fn run(mode: EntryMode, flash: &'static FlashMutex, config: &'static D
                     if session.handle_output(&mut can, out).await == SessionExit::Reset {
                         break 'serve;
                     }
-                    if accepted {
+                    if activity {
                         last_frame = Instant::now();
                     }
                     // An ERASE is queued: take no further frame until it has
@@ -386,7 +397,12 @@ impl Session {
                     self.engine.handle(Event::CommitDone(ok))
                 }
                 Effect::SendInfo => {
-                    self.send_info(can);
+                    let len = usize::from(self.info_name_len).min(dfu_config::NAME_LEN);
+                    self.send_burst(can, &build_info_reply(&self.info_name[..len]));
+                    return SessionExit::Continue;
+                }
+                Effect::SendSerial => {
+                    self.send_burst(can, &build_serial_reply(self.serial.as_bytes()));
                     return SessionExit::Continue;
                 }
                 Effect::Reset => return SessionExit::Reset,
@@ -499,16 +515,20 @@ impl Session {
         }
     }
 
-    /// The 5-frame INFO reply (SPEC §4.7, R25): header + 32-byte
-    /// 0x00-padded name, sent back-to-back (each TX bounded ≤ ~208 ms).
-    fn send_info(&self, can: &mut Can0) {
-        let len = usize::from(self.info_name_len).min(dfu_config::NAME_LEN);
-        for payload in &build_info_reply(&self.info_name[..len]) {
+    /// A 5-frame INFO or SERIAL reply (SPEC §4.7, R25): header + 32-byte
+    /// 0x00-padded text, sent back-to-back (each TX bounded ≤ ~208 ms). The
+    /// first frame that fails ends the burst.
+    ///
+    /// No frame is received meanwhile, and the hardware RX FIFO holds four:
+    /// which is why the engine never asks for a SERIAL reply while DATA
+    /// frames may be on the bus (`boot_logic::protocol`, "Identity queries").
+    fn send_burst(&self, can: &mut Can0, frames: &[[u8; 8]; INFO_REPLY_FRAMES]) {
+        for payload in frames {
             let Some(frame) = Frame::standard(self.reply_id, payload) else {
                 return;
             };
             if let Err(err) = can.send(&frame) {
-                warn!("can_update: INFO tx failed ({}) — host retries", err);
+                warn!("can_update: INFO/SERIAL tx failed ({}) — host retries", err);
                 return;
             }
         }

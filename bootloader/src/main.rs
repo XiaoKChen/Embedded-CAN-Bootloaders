@@ -8,15 +8,18 @@
 //! Owns:        the boot decision (double-tap and CAN-update magics, the 500 ms double-tap
 //!              window, app validation), the jump sequence to `APP_BASE` (R12), the thread-mode
 //!              `EXECUTOR`, the shared `FLASH` driver, the one instance of its owner latch
-//!              ([`FLASH_OWNER`]) and `CONFIG`, and per-mode task spawning.
+//!              ([`FLASH_OWNER`]), `PROVISIONED` — the config and the unit serial — with its
+//!              one load from data flash, and per-mode task spawning.
 //! Not here:    clock bring-up and peripheral singletons (`board.rs`); the transceiver-rail
 //!              power-up (`drivers/usb_rail.rs`); the CAN, USB DFU and LED task bodies
 //!              (`tasks/`); image validation logic and the owner latch's rules (`boot_logic`).
 //! Invariants:  the boot decision and `jump_to_app` run pre-executor and never return into the
 //!              bootloader; the application is entered in the state the C++ bootloader's
-//!              `boot5` leaves (interrupts masked — see `jump_to_app`); the config block is
-//!              read exactly once (R37); `NoopRawMutex` is sound because one thread-mode
-//!              executor runs everything and no ISR touches the flash driver.
+//!              `boot5` leaves (interrupts masked — see `jump_to_app`); the config block and
+//!              the unit serial record are read exactly once, in one read behind the data-flash
+//!              gate (R34/R37), and never again during a session; `NoopRawMutex` is sound
+//!              because one thread-mode executor runs everything and no ISR touches the flash
+//!              driver.
 //! Concurrency: one thread-mode executor; the flash driver is shared behind [`FlashMutex`] and
 //!              guards are never held across an await. [`FLASH_OWNER`] gives one update
 //!              transport at a time the whole erase → program → commit sequence.
@@ -68,7 +71,8 @@ use boot_logic::dfu_config::{self, DfuConfig};
 pub use boot_logic::flash_owner::FlashOwner;
 use boot_logic::flash_owner::FlashOwnerLatch;
 use boot_logic::image_meta;
-use boot_logic::memory_map::APP_BASE;
+use boot_logic::memory_map::{APP_BASE, SERIAL_RECORD_ADDR};
+use boot_logic::serial_record::{self, UnitSerial};
 use cortex_m::peripheral::scb::SystemHandler;
 use cortex_m::peripheral::syst::SystClkSource;
 use cortex_m_rt::entry;
@@ -173,10 +177,30 @@ pub static FLASH_OWNER: FlashOwnerLatch = FlashOwnerLatch::new();
 /// `CAN_UPDATE_IDLE_TIMEOUT_MS`).
 pub const FLASH_OWNER_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Per-device config (USB names + CAN IDs), loaded once behind the data-flash
-/// gate (R34) and shared by both update tasks so the DFU config block at
-/// `DFU_CONFIG_ADDR` is read **exactly once** (R37 — never twice).
-static CONFIG: StaticCell<DfuConfig> = StaticCell::new();
+/// What the board was provisioned with at flash time.
+pub struct Provisioned {
+    /// USB names + CAN IDs, from the DFU config block; the compiled defaults
+    /// when the block is absent, invalid or unreadable.
+    pub config: DfuConfig,
+    /// The unit serial, from its record; empty when the record is absent,
+    /// invalid or unreadable. `can_update` answers SERIAL with it and
+    /// `usb_dfu` makes it the USB serial-number string.
+    pub serial: UnitSerial,
+}
+
+/// The one [`Provisioned`], loaded once behind the data-flash gate (R34) and
+/// shared by both update tasks so the DFU config block at `DFU_CONFIG_ADDR`
+/// and the unit serial record at `SERIAL_RECORD_ADDR` are read **exactly
+/// once** (R37 — never twice).
+static PROVISIONED: StaticCell<Provisioned> = StaticCell::new();
+
+/// Where the unit serial record starts in the bytes [`load_provisioned`] reads
+/// from the config base, and how many bytes that read takes: through the
+/// record's end.
+// Lossless: an offset inside one 1 KB data-flash block (const-asserted in
+// `boot_logic::memory_map`).
+const SERIAL_RECORD_AT: usize = (SERIAL_RECORD_ADDR - dfu_config::DFU_CONFIG_ADDR) as usize;
+const CONFIG_AREA_LEN: usize = SERIAL_RECORD_AT + serial_record::SERIAL_RECORD_LEN;
 
 #[entry]
 fn main() -> ! {
@@ -249,7 +273,9 @@ fn main() -> ! {
 ///   it is a legal pre-executor blocking one-shot (docs/plan.md §4).
 /// - **Config once (R34/R37):** the data-flash gate + config-block read run
 ///   once; `can_update` takes its CAN IDs and `usb_dfu` its USB name strings
-///   from the same `DfuConfig`, so the block is never read twice.
+///   from the same `DfuConfig`, so the block is never read twice. The unit
+///   serial record is read in the same pass, for both tasks
+///   ([`Provisioned`]).
 fn run_update_mode(board: board::Board, mode: EntryMode) -> ! {
     // Stage 1 (R33): power the transceiver/USB rail BEFORE any CAN or USB
     // register access — an unpowered rail makes the CAN controller deaf/mute
@@ -257,14 +283,18 @@ fn run_update_mode(board: board::Board, mode: EntryMode) -> ! {
     usb_rail::power_up_transceiver_rail();
     info!("boot: transceiver/USB rail powered");
 
-    // Stage 2 (R34): the one flash driver, and the per-device config loaded
-    // once behind the data-flash gate (shared by both tasks — never re-read).
+    // Stage 2 (R34): the one flash driver, and the per-device config and unit
+    // serial loaded once behind the data-flash gate (shared by both tasks —
+    // never re-read).
     let mut flash =
         FlashLp::take().expect("FlashLp::take: driver already taken — run_update_mode re-entered");
-    let config: &'static DfuConfig = CONFIG.init(load_config(&mut flash));
+    let provisioned: &'static Provisioned = PROVISIONED.init(load_provisioned(&mut flash));
     info!(
-        "boot: config cmd_id={=u16:#x} reply_id={=u16:#x} name_len={=u8}",
-        config.cmd_id, config.reply_id, config.product_len
+        "boot: config cmd_id={=u16:#x} reply_id={=u16:#x} name_len={=u8} serial={=[u8]:a}",
+        provisioned.config.cmd_id,
+        provisioned.config.reply_id,
+        provisioned.config.product_len,
+        provisioned.serial.as_bytes()
     );
     let flash: &'static FlashMutex = FLASH.init(Mutex::new(flash));
 
@@ -274,15 +304,16 @@ fn run_update_mode(board: board::Board, mode: EntryMode) -> ! {
         // Spawn failures are init errors — fail loudly (rules/embassy.md).
         // In embassy-executor 0.10 the task-pool claim is the fallible step.
         spawner.spawn(
-            can_update::run(mode, flash, config).expect("can_update pool empty: spawned twice"),
+            can_update::run(mode, flash, provisioned)
+                .expect("can_update pool empty: spawned twice"),
         );
         if mode == EntryMode::Parked {
             // USB DFU + LED blink are parked-mode only (SPEC §2.3 vs §2.5): the
             // C++ bootloader's CAN-only path runs neither. Both share the flash
-            // mutex; `usb_dfu` also shares the config strings.
+            // mutex; `usb_dfu` also shares the config strings and the serial.
             let [id0, id1, id2, id3] = board::unique_id();
             spawner.spawn(
-                usb_dfu::run(board.usbfs, id0, id1, id2, id3, flash, config)
+                usb_dfu::run(board.usbfs, id0, id1, id2, id3, flash, provisioned)
                     .expect("usb_dfu pool empty: spawned twice"),
             );
             spawner
@@ -312,24 +343,37 @@ fn wait_double_tap_window() {
     syst.disable_counter();
 }
 
-/// Data-flash gate + config-block load (R34/R40), run once at update-mode
-/// entry so `can_update` and `usb_dfu` share one [`DfuConfig`]. The ONLY
-/// proof of data-flash readability is the gate; unproven/unreadable/invalid
-/// all collapse to the compiled defaults (IDs `0x79E`/`0x79F`, empty names)
-/// and the board keeps serving — never a locked core (SPEC §2.4, §9.1.2).
-fn load_config(flash: &mut FlashLp) -> DfuConfig {
-    if !flash.data_flash_enable() {
-        warn!("boot: data flash unproven (R34) — compiled config defaults");
-        return DfuConfig::default();
-    }
-    info!("boot: data-flash gate passed");
-    let mut block = [0u8; dfu_config::V2_BLOCK_LEN];
-    match flash.read_data_flash(dfu_config::DFU_CONFIG_ADDR, &mut block) {
-        Ok(()) => dfu_config::effective_config(Some(&block)),
-        Err(err) => {
-            warn!("boot: config read failed ({}) — compiled defaults", err);
-            DfuConfig::default()
+/// Data-flash gate + config-block and unit-serial-record load (R34/R40), run
+/// once at update-mode entry so `can_update` and `usb_dfu` share one
+/// [`DfuConfig`] and one [`UnitSerial`]. The ONLY proof of data-flash
+/// readability is the gate; unproven/unreadable/invalid all collapse to the
+/// compiled defaults (IDs `0x79E`/`0x79F`, empty names) and to no serial, and
+/// the board keeps serving — never a locked core (SPEC §2.4, §9.1.2).
+///
+/// One read takes both, from the config base through the record's end; they
+/// lie in one data-flash block. The two are then parsed independently: a
+/// board may hold a valid record with any config block, or none.
+fn load_provisioned(flash: &mut FlashLp) -> Provisioned {
+    let mut area = [0u8; CONFIG_AREA_LEN];
+    let area = if !flash.data_flash_enable() {
+        warn!("boot: data flash unproven (R34) — compiled config defaults, no serial");
+        None
+    } else {
+        info!("boot: data-flash gate passed");
+        match flash.read_data_flash(dfu_config::DFU_CONFIG_ADDR, &mut area) {
+            Ok(()) => Some(&area[..]),
+            Err(err) => {
+                warn!(
+                    "boot: config read failed ({}) — compiled defaults, no serial",
+                    err
+                );
+                None
+            }
         }
+    };
+    Provisioned {
+        config: dfu_config::effective_config(area),
+        serial: serial_record::effective_serial(area.and_then(|area| area.get(SERIAL_RECORD_AT..))),
     }
 }
 

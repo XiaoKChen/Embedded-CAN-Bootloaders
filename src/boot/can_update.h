@@ -44,6 +44,12 @@
  *     {0x79, cmd, text_len, protocol version, 0xFF, 0xFF, 0xFF, 0xFF}, then
  *     the 32-byte text field, 8 bytes per frame in order, ASCII, 0x00-padded
  *     past text_len.
+ *   The 4 text frames carry no sequence number and no checksum, so the text
+ *   is only trustworthy when exactly ONE board answers on that ID pair. Two
+ *   boards on the same pair (e.g. both unprovisioned, on the default IDs)
+ *   interleave their frames, and a host can assemble a text neither of them
+ *   sent. Hosts reject what they can detect (non-0x00 bytes past text_len)
+ *   and must give each board its own ID pair before relying on the serial.
  *   0x08..0x0A are not commands here: other variants of this protocol use
  *   them (APP_INFO, ENTER_UPDATER, EXIT_UPDATER), so SERIAL sits past them
  *   and they get no reply, like any other unknown command byte.

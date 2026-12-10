@@ -203,9 +203,11 @@ board's unit serial: each board found is asked once with SERIAL (CMD `0x0B`) on
 its own pair. It shows `(none)` when no serial is provisioned and `(unknown)`
 for an updater that predates the command, which is otherwise listed exactly as
 before. Every updater answers at once (the serial, or the older updater's NAK),
-so the scan takes no longer; only an updater in the middle of a firmware
-transfer stays silent, which costs one probe timeout and also shows
-`(unknown)`. A reply is taken as a serial only when all five frames are DLC 8,
+so the scan takes no longer; only an updater that received DATA within the
+last 2 s (a firmware transfer in progress or just abandoned) stays silent,
+which costs one probe timeout and also shows `(unknown)`. Do not scan a bus
+while another master is flashing on it: the queries collide with its DATA
+frames. A reply is taken as a serial only when all five frames are DLC 8,
 the length is at most 32, every serial byte is printable ASCII and the padding
 is `0x00`; anything else is `(unknown)`, never an error. Device-supplied names
 and serials never reach the terminal raw: the table and `--info` replace
@@ -325,7 +327,7 @@ Required order: HELLO → SIZE → ERASE → DATA windows → VERIFY → GO.
 | VERIFY | `0x05` | bytes2..5 = CRC32 of image (uint32 LE, IEEE/zlib) | |
 | GO | `0x06` | — | boot the application |
 | INFO | `0x07` | — | updater identifies itself (5-frame reply, `--info`/`--scan`) |
-| SERIAL | `0x0B` | — | parked **updater** reports its unit serial: header `{0x79, 0x0B, serial_len, 0x01, FF…}` + the 32-byte serial field (5 frames, `serial_len` 0 = none provisioned); an updater that predates it NAKs `{0x79, 0x0B, 0x05, 0x00, ...}` = serial unknown; a running app, and an updater in the middle of a transfer, are silent |
+| SERIAL | `0x0B` | — | parked **updater** reports its unit serial: header `{0x79, 0x0B, serial_len, 0x01, FF…}` + the 32-byte serial field (5 frames, `serial_len` 0 = none provisioned); an updater that predates it NAKs `{0x79, 0x0B, 0x05, 0x00, ...}` = serial unknown; a running app, and an updater for 2 s after each DATA frame of a transfer, are silent |
 | APP_INFO | `0x08` | byte1 = protocol version | answered by a **running app** only (9-frame reply, below) |
 | ENTER_UPDATER | `0x09` | byte1 = protocol version, bytes2..5 = key `0xB007CAFE` (uint32 LE) | running app ACKs, then restarts into its updater |
 | EXIT_UPDATER | `0x0A` | byte1 = protocol version, bytes2..5 = key `0xB007CAFE` (uint32 LE) | idle **updater** ACKs `{0x79, 0x0A, 0x00, 0x00}`, then restarts into its app (`--exit-updater`); NAKs carry arg `0x0A`: `0x05` bad request or GO already done, `0x07` nothing bootable, `0x02` counters not cleared; a legacy updater's NAK has arg `0x00` |

@@ -137,7 +137,8 @@ entries add `name` (as before); `app` entries add `project` and `version`
 instead of a name. An `updater` entry also carries `serial` when the updater
 answered SERIAL: the unit serial, or `""` when none is provisioned. The field
 is **absent** when the serial is unknown (an updater that predates SERIAL, one
-in the middle of a firmware transfer, or a lost or malformed reply) and on
+that received DATA of a firmware transfer within the last 2 s, or a lost or
+malformed reply) and on
 every `app` entry, so existing clients see the entries they
 already parse. Clients that only know updaters should skip entries whose
 `mode` is not `updater`, and treat a missing `mode` as `updater` (older

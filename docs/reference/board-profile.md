@@ -141,8 +141,8 @@ Who reads it:
 
 | Reader | Use |
 |---|---|
-| Factory updater, CAN | answers [`SERIAL (0x0B)`](can-protocol.md#serial-the-unit-serial) with it; with no serial it still answers, with length 0. It stays silent only while a firmware transfer is in flight |
-| Factory updater, USB | a valid serial is the USB serial-number string; otherwise the string is the chip MAC as 12 uppercase hex digits, as before. esp_tinyusb 1.7.6 sends at most 31 characters of any string descriptor, so a 32-character serial loses its last character over USB only |
+| Factory updater, CAN | answers [`SERIAL (0x0B)`](can-protocol.md#serial-the-unit-serial) with it; with no serial it still answers, with length 0. It stays silent only for 2 s after each DATA frame and after the ERASE ACK of a firmware transfer |
+| Factory updater, USB | a valid serial is the USB serial-number string; otherwise the string is the chip MAC as 12 uppercase hex digits, as before. esp_tinyusb 1.7.6 sends at most 31 characters of any string descriptor, so a 32-character serial loses its last character over USB only (the updater logs a warning), and two serials that differ only in the 32nd character are the same USB serial |
 | Running node app | reads the record itself ([guide](../guides/writing-a-node-app.md#reading-the-unit-serial)); it does not answer `0x0B` |
 | 2nd-stage bootloader | does not read it |
 

@@ -58,9 +58,25 @@ All handled by `tools/can-flash` on this branch (the wire format is unchanged):
 
 The INFO reply is 5 frames: header `{0x79, 0x07, name_len, ver, FF…}` + the
 32-byte product-name field. INFO's five frames are unnumbered: an
-incomplete/foreign burst is retried (or a scan miss), not guessed.
+incomplete burst is retried (or a scan miss), not guessed. The C host skips
+frames on other IDs that arrive between the reply's frames (a bus with running
+apps is never quiet) and gives up only at the attempt's deadline or on a frame
+on the reply ID that is not DLC 8; `can_flash.py --scan` still counts a foreign
+frame inside the INFO burst as a miss.
 Provisioned names are ASCII, at most 32 bytes; unprovisioned boards answer
-with an empty name.
+with an empty name. The reply layout is encoded in one place,
+`can_update_encode_text_reply()` (`src/boot/can_update.c`), shared with SERIAL
+and pinned by golden frames in `tests/test_can_update.c`.
+
+**INFO is answered in every phase, also between the DATA frames of a
+transfer.** That is deliberate: existing hosts depend on it, so the quiet time
+described under [SERIAL](#serial-the-unit-serial) applies to SERIAL only. The
+consequence is a rule for whoever operates the bus: **do not scan or query a
+bus while another master is flashing on it.** A query sent on a command ID that
+master is streaming DATA on collides with its frames (same ID, different data:
+bit errors), and the five-frame INFO reply competes with DATA for
+the node's TX queue and service loop; both show up as window rewinds, or as a
+failed flash once the retries run out.
 
 A scan (`can_flash_host_scan`, updaters only) sends INFO to each candidate
 command ID and listens on **any** standard reply ID, because a board's reply
@@ -97,8 +113,10 @@ provisioning side's business. A missing, erased or invalid record is "no
 serial", never an error.
 
 Like INFO, SERIAL is answered by the integration layer
-(`node_updater/main/main.c`), not by the engine, and never changes an update
-session. Two rules differ from INFO:
+(`node_updater/main/main.c`), not by the engine's frame handler, and never
+changes an update session. Only an 8-byte `0x0B` frame is a query: a shorter
+one goes to the engine and gets its malformed-frame NAK
+`{0x79, 0x0B, 0x05, 0x00, ...}`. Two rules differ from INFO:
 
 - **SERIAL is never session activity.** Answering it must not refresh an idle
   timeout, a last-frame timestamp or a stay-in-updater timer, in any phase:
@@ -107,14 +125,20 @@ session. Two rules differ from INFO:
   EXIT_UPDATER), and the engine's state is byte-for-byte unchanged by `0x0B`
   (`tests/test_can_update.c`). INFO's behaviour is unchanged.
 - **A device may stay silent while a firmware transfer is in flight.** The
-  ESP32-S3 updater does: between the ERASE ACK and the last programmed image
-  byte (`can_update_transfer_in_flight()`) it does not answer SERIAL. Its reply
-  is five frames into an 8-frame TX queue; while the host's back-to-back DATA
-  frames win arbitration that queue can fill, and a full queue blocks the
-  service loop (50 ms per frame) long enough to overflow the 64-frame RX queue
-  and drop DATA. In every other phase (idle, after HELLO or SIZE, awaiting
-  VERIFY or GO) it answers. The polled RA4M1 bootloader is silent for the same
-  reason.
+  ESP32-S3 updater does, and decides it by time, not by session phase: it does
+  not answer SERIAL for **2 s after each DATA frame it receives and after the
+  ERASE ACK** (`SERIAL_QUIET_AFTER_DATA_MS` in `node_updater/main/main.c`), and
+  answers at any other time. Its reply is five frames into an 8-frame TX queue;
+  while the host's back-to-back DATA frames win arbitration that queue can
+  fill, and a full queue blocks the service loop (50 ms per frame) long enough
+  to overflow the 64-frame RX queue and drop DATA. The updater has no session
+  timeout, so a phase test would leave a node whose transfer was abandoned
+  answering INFO but never SERIAL until the next HELLO, EXIT_UPDATER or reset;
+  with the time test it answers again 2 s after the last DATA frame, in
+  whatever phase the session was left. DATA that arrives after the final image
+  byte (a host resending its last window) keeps it silent just the same.
+  SERIAL itself never restarts the 2 s. The polled RA4M1 bootloader stays
+  silent during a transfer for the same reason.
 
 A **running app never answers `0x0B`** (the app-control codec parses it as no
 app-control opcode), so hosts ask only a node that discovery reports as
@@ -126,13 +150,18 @@ is `0x01`, `serial_len` is at most 32, every serial byte is printable ASCII and
 the bytes past `serial_len` are all `0x00`. Anything else is **serial
 unknown**, which is not a failure and never a non-zero exit: a NAK header is a
 definitive "no SERIAL support" (an updater that predates the command) and is
-not retried; silence means no updater on those IDs or one in the middle of a
-transfer; a short, malformed or shifted burst is retried, not guessed, because
-the five frames are unnumbered like INFO's. A reply with `serial_len` 0 is a
-different answer, "none provisioned". `can_flash_host_serial()` (C) reports
-`known` plus the length and text and returns `OK` for all of these;
-`can_flash.py --info` prints a `SERIAL:` line and `--scan` a `SERIAL` column.
-Hosts sanitise or escape device-supplied names before printing them.
+not retried; silence means no updater on those IDs or one that received DATA
+within the last 2 s; a short, malformed or shifted burst is retried, not
+guessed, because the five frames are unnumbered like INFO's. Frames on other
+IDs between the reply's frames are skipped by both hosts. A reply with
+`serial_len` 0 is a different answer, "none provisioned".
+`can_flash_host_serial()` (C) reports `known` plus the length and text and
+returns `OK` for all of these; each of its up to four attempts ends 2 s after
+its send, so a query takes at most 8 s, and a node whose transfer has just
+stopped is read on the second attempt. `can_flash.py --info` prints a
+`SERIAL:` line (`unknown (no valid SERIAL reply)` for every unknown case) and
+`--scan` a `SERIAL` column. Hosts sanitise device-supplied names and serials
+before printing them.
 
 ## App control: APP_INFO and ENTER_UPDATER
 
@@ -183,9 +212,13 @@ Silent IDs cost one window, so a default scan is still about 38 x 300 ms
 (11.4 s); responders cost no extra waiting except a parked updater's INFO and
 SERIAL round trips. Every updater answers SERIAL at once, with its serial or,
 if it predates the command, the unknown-command NAK, so an older updater is
-listed exactly as before with its serial unknown; only an updater in the
-middle of a transfer lets that one extra window run out. Stale frames are flushed without waiting for a quiet bus, since
-running apps keep the bus busy. Nodes still need distinct command IDs.
+listed exactly as before with its serial unknown; only an updater that
+received DATA or acknowledged ERASE within the last 2 s stays silent, lets that
+one extra window run out and is listed without a serial. Stale frames are
+flushed without waiting for a quiet bus, since running apps keep the bus busy,
+and frames on other IDs inside an INFO or SERIAL reply are skipped. Nodes still
+need distinct command IDs. Do not run a discovery while another master is
+flashing on the bus ([INFO and discovery](#info-and-discovery)).
 
 Hosts send ENTER_UPDATER (up to three 0.5 s attempts) and, on an app ACK, wait
 1.5 s for the updater to boot before INFO/HELLO.

@@ -37,26 +37,27 @@
 //! event, matching the C engine where the flash call ran inline. The task
 //! performs each effect synchronously before draining more frames; should a
 //! frame slip in while an effect is outstanding anyway, the engine NAKs
-//! `ERR_STATE` (HELLO still restarts, INFO and SERIAL are still served) rather
-//! than corrupt the in-flight operation, and a completion that matches no
-//! outstanding effect is ignored — the machine can never wedge.
+//! `ERR_STATE` (HELLO still restarts, INFO is still served, SERIAL draws
+//! nothing) rather than corrupt the in-flight operation, and a completion that
+//! matches no outstanding effect is ignored — the machine can never wedge.
 //!
 //! # Identity queries (INFO, SERIAL)
 //!
 //! INFO and SERIAL are answered with one header frame and four text frames
-//! ([`build_info_reply`], [`build_serial_reply`]), also while an effect is outstanding. Neither
-//! changes the phase, the window in progress or flash ownership. SERIAL is `0x0B`: `0x08`,
+//! ([`build_info_reply`], [`build_serial_reply`]). Neither changes the phase, the window in
+//! progress or flash ownership. SERIAL is `0x0B`: `0x08`,
 //! `0x09` and `0x0A` are commands of the ESP32 bootloaders (APP_INFO, ENTER_UPDATER,
 //! EXIT_UPDATER) and are no protocol frames here. SERIAL differs from INFO in two ways:
 //!
 //! - **It is not session activity** ([`Engine::counts_as_activity`]), in any phase. A master
 //!   that polls the serials of a bus must not keep alive a session its host walked away from,
 //!   and with it the hold on flash. INFO counts, as it always did.
-//! - **It draws no reply while image data may be on the bus**, in `Transfer` and `Transferred`,
-//!   the phases in which DATA frames are protocol frames. The task transmits the five reply
-//!   frames without taking a received frame in between, and its hardware RX FIFO holds four:
-//!   answering there could drop DATA frames of the window in flight. A host reads the silence
-//!   as "serial unknown". INFO is answered in every phase, as before.
+//! - **It draws no reply between the ERASE of a session and the ACK of its VERIFY**: while an
+//!   effect is outstanding, and in `Transfer` and `Transferred`, the phases in which DATA
+//!   frames are protocol frames. The task transmits the five reply frames without taking a
+//!   received frame in between, and its hardware RX FIFO holds four: answering there could drop
+//!   DATA frames of the window in flight. A host reads the silence as "serial unknown". INFO is
+//!   answered in every phase and while an effect is outstanding, as before.
 //!
 //! # Retries (C++ `can_update_handle_frame`)
 //!
@@ -116,8 +117,8 @@ pub const CMD_GO: u8 = 0x06;
 /// INFO — any time, session state untouched (SPEC §4.7).
 pub const CMD_INFO: u8 = 0x07;
 /// SERIAL — the board's unit serial; session state untouched, no reply in
-/// `Transfer` and `Transferred`. `0x08`..=`0x0A` lie between it and INFO and
-/// are not commands here.
+/// `Transfer` and `Transferred` or while an effect is outstanding.
+/// `0x08`..=`0x0A` lie between it and INFO and are not commands here.
 pub const CMD_SERIAL: u8 = 0x0B;
 
 /// Unexpected DATA seq; NAK arg = window-start seq to rewind to.
@@ -233,7 +234,8 @@ pub enum Effect {
     SendInfo,
     /// Serve the 5-frame SERIAL reply ([`build_serial_reply`]); no
     /// completion event — session state is untouched, as for INFO. Never
-    /// emitted in `Transfer` or `Transferred`.
+    /// emitted in `Transfer` or `Transferred`, or while an effect is
+    /// outstanding.
     SendSerial,
     /// GO accepted: transmit the ACK in [`Output::reply`] FIRST, then deinit
     /// CAN and `NVIC_SystemReset()` (SPEC §4.6, R13). No completion event.
@@ -469,10 +471,14 @@ impl Engine {
             return Output::effect(Effect::SendInfo);
         }
         if cmd == CMD_SERIAL {
-            // Silent while DATA frames may be on the bus (module docs).
-            return match self.phase {
-                Phase::Transfer | Phase::Transferred => Output::none(),
-                _ => Output::effect(Effect::SendSerial),
+            // Silent from ERASE to the VERIFY ACK: while an effect is
+            // outstanding or DATA frames may be on the bus (module docs).
+            let silent = self.pending.is_some()
+                || matches!(self.phase, Phase::Transfer | Phase::Transferred);
+            return if silent {
+                Output::none()
+            } else {
+                Output::effect(Effect::SendSerial)
             };
         }
         if cmd == CMD_HELLO {
@@ -2185,9 +2191,10 @@ mod tests {
 
         /// SERIAL is a protocol frame in every phase, also while the other
         /// transport owns flash, and leaves the phase and flash ownership as
-        /// they were. It is answered (`Effect::SendSerial`, no reply frame
-        /// of the engine's own) in every phase but `Transfer` and
-        /// `Transferred`, where it draws nothing.
+        /// they were. With no effect outstanding it is answered
+        /// (`Effect::SendSerial`, no reply frame of the engine's own) in
+        /// every phase but `Transfer` and `Transferred`, where it draws
+        /// nothing.
         #[test]
         fn served_outside_transfer() {
             for phase in ALL_PHASES {
@@ -2452,23 +2459,42 @@ mod tests {
     }
 
     /// Commands that arrive while an effect is outstanding are NAKed
-    /// `ERR_STATE`, but INFO and SERIAL are still served.
+    /// `ERR_STATE`. INFO is still served; SERIAL draws nothing, also in
+    /// `Sized`, where it is answered once no ERASE is pending.
     #[test]
     fn pending_effect_naks_commands() {
+        let info = [CMD_INFO, F, F, F, F, F, F, F];
+
+        // ERASE pending: the phase is still `Sized`.
         let mut e = engine();
         hello(&mut e);
         e.handle_frame(CMD_ID, &size_frame(16));
+        let out = e.handle_frame(CMD_ID, &serial_frame());
+        assert_eq!(out.effect, Some(Effect::SendSerial));
         e.handle_frame(CMD_ID, &erase_frame());
+        assert_eq!(e.phase(), Phase::Sized);
         let out = e.handle_frame(CMD_ID, &erase_frame());
         assert_eq!(out.reply, Some(nak_bytes(CMD_ERASE, ERR_STATE, 0)));
         assert_eq!(out.effect, None, "the erase in flight is not restarted");
-        let out = e.handle_frame(CMD_ID, &[CMD_INFO, F, F, F, F, F, F, F]);
+        let out = e.handle_frame(CMD_ID, &info);
         assert_eq!(out.effect, Some(Effect::SendInfo));
-        let out = e.handle_frame(CMD_ID, &serial_frame());
-        assert_eq!(out.effect, Some(Effect::SendSerial));
+        assert_eq!(e.handle_frame(CMD_ID, &serial_frame()), Output::none());
         assert_eq!(
             e.handle(Event::EraseDone(true)).reply,
             Some(ack_bytes(CMD_ERASE, 0))
+        );
+
+        // Program pending.
+        let out = send_window(&mut e, &make_image(16), 0, 0);
+        assert_eq!(out.effect, Some(Effect::Program { offset: 8 }));
+        let out = e.handle_frame(CMD_ID, &go_frame());
+        assert_eq!(out.reply, Some(nak_bytes(CMD_GO, ERR_STATE, 0)));
+        let out = e.handle_frame(CMD_ID, &info);
+        assert_eq!(out.effect, Some(Effect::SendInfo));
+        assert_eq!(e.handle_frame(CMD_ID, &serial_frame()), Output::none());
+        assert_eq!(
+            e.handle(Event::ProgramDone(true)).reply,
+            Some(ack_bytes(CMD_DATA, 2))
         );
     }
 

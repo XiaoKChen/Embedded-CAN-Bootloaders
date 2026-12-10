@@ -9,7 +9,9 @@
  * a partial image (boot_decide in image_validate.h then parks the device, or
  * boots the intact old app).
  * Unused-byte rules per command are one bitmask each (bit n = byte n must be
- * 0xFF), indexed by command byte.
+ * 0xFF), indexed by command byte. The INFO / SERIAL reply header has the
+ * ACK/NAK frame's layout, so can_update_encode_text_reply builds it with
+ * make_reply.
  *
  * @see     can_update.h, test_can_update.c
  */
@@ -54,7 +56,8 @@ static void store_le32(uint8_t *p, uint32_t v)
 }
 
 /* Build an ACK (err == CAN_UPDATE_OK) or NAK reply. Returns true so call
- * sites can `return make_reply(...)` directly from handle_frame. */
+ * sites can `return make_reply(...)` directly from handle_frame. Also the
+ * header frame of a text reply: byte 2 = text_len, byte 3 = protocol version. */
 static bool make_reply(uint8_t reply[8], uint8_t cmd_echo, uint8_t err, uint8_t arg)
 {
     reply[0] = CAN_UPDATE_REPLY_MARKER;
@@ -392,4 +395,22 @@ bool can_update_handle_frame(can_update_state_t *st, uint32_t id, uint8_t dlc,
     }
 
     return make_reply(reply_data, cmd, CAN_UPDATE_ERR_STATE, 0u);
+}
+
+_Static_assert(CAN_UPDATE_TEXT_REPLY_SIZE == 8u + CAN_UPDATE_TEXT_FIELD_SIZE,
+               "a text reply is one header frame plus the text field");
+
+void can_update_encode_text_reply(uint8_t cmd, const uint8_t *text,
+                                  uint8_t text_len,
+                                  uint8_t reply[CAN_UPDATE_TEXT_REPLY_SIZE])
+{
+    if (text_len > CAN_UPDATE_TEXT_FIELD_SIZE) {
+        text_len = 0u;
+    }
+
+    (void)make_reply(reply, cmd, text_len, CAN_UPDATE_PROTOCOL_VERSION);
+    memset(&reply[8], CAN_UPDATE_TEXT_PAD_BYTE, CAN_UPDATE_TEXT_FIELD_SIZE);
+    if (text_len != 0u) {
+        memcpy(&reply[8], text, text_len);
+    }
 }

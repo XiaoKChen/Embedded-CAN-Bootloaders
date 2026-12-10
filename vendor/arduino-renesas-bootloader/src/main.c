@@ -453,16 +453,13 @@ static void can_deinit_and_reset(void)
   NVIC_SystemReset();
 }
 
-/* INFO (host CMD 0x07) and SERIAL (host CMD 0x0B): report the device's USB
- * product name / its unit serial text so a host can identify a board parked
- * in the bootloader. Answered here, not in the update engine, because the
- * reply is 5 frames (the engine emits one per frame). One reply path for
- * both: only the echoed command and the text differ.
- *
- * Reply on can_reply_id (frozen contract):
- *   frame 0  {0x79, cmd, text_len, protocol_version, 0xFF, 0xFF, 0xFF, 0xFF}
- *   frames 1..4  the 32-byte text field, 8 bytes each in order, ASCII,
- *                0x00-padded beyond text_len.
+/* INFO (host CMD 0x07) and SERIAL (host CMD 0x0B), the two text queries:
+ * report the device's USB product name / its unit serial text so a host can
+ * identify a board parked in the bootloader. Answered here, not in the update
+ * engine, because the reply is 5 frames (the engine emits one per frame);
+ * the frames themselves are encoded by can_update_encode_text_reply
+ * (src/boot/can_update.h, the frozen wire layout, host-tested). One reply
+ * path for both: only the echoed command and the text differ.
  *
  * Text source, both in data flash and read only when dfu_config_readable
  * proved the window readable (see flash_lp_open_df_read_ready):
@@ -475,43 +472,32 @@ static void can_deinit_and_reset(void)
  * text_len = 0 and all 32 text bytes 0x00; SERIAL is still answered then, so
  * a host can tell "no serial" from a bootloader without the command. A build
  * without DFU_CUSTOM_NAME has neither parser, so it reports text_len = 0. */
-_Static_assert(SERIAL_RECORD_STR_MAX == DFU_CONFIG_STR_MAX,
-               "INFO and SERIAL share one 32-byte reply field");
+_Static_assert(DFU_CONFIG_STR_MAX <= CAN_UPDATE_TEXT_FIELD_SIZE &&
+               SERIAL_RECORD_STR_MAX <= CAN_UPDATE_TEXT_FIELD_SIZE,
+               "the INFO and SERIAL texts must fit the reply's text field");
 
-static void can_service_info(uint8_t cmd)
+static void can_service_text_query(uint8_t cmd)
 {
-  uint8_t text[DFU_CONFIG_STR_MAX];
+  const char *text = NULL;
   uint8_t text_len = 0;
-
-  memset(text, 0x00, sizeof(text));  /* contract: 0x00 padding beyond text_len */
 
 #ifdef DFU_CUSTOM_NAME
   if (dfu_config_readable) {
     const char *mfr;
-    const char *src = NULL;
     uint8_t mfr_len;
     if (cmd == CAN_UPDATE_CMD_SERIAL) {
-      text_len = serial_record_parse((const uint8_t *) SERIAL_RECORD_ADDR, &src);
+      text_len = serial_record_parse((const uint8_t *) SERIAL_RECORD_ADDR, &text);
     } else if (dfu_config_parse((const uint8_t *) DFU_CONFIG_ADDR,
-                                &mfr, &mfr_len, &src, &text_len) != DFU_CFG_OK) {
+                                &mfr, &mfr_len, &text, &text_len) != DFU_CFG_OK) {
       text_len = 0;
-    }
-    if (text_len != 0) {
-      memcpy(text, src, text_len);    /* both parsers guarantee <= 32 */
     }
   }
 #endif
 
-  uint8_t frame[8];
-  frame[0] = CAN_UPDATE_REPLY_MARKER;      /* 0x79 */
-  frame[1] = cmd;                          /* 0x07 INFO / 0x0B SERIAL */
-  frame[2] = text_len;                     /* 0..32 */
-  frame[3] = CAN_UPDATE_PROTOCOL_VERSION;  /* same version HELLO reports (1) */
-  memset(&frame[4], CAN_UPDATE_FILL_BYTE, 4);
-  can_send_reply(frame);
-
-  for (uint32_t off = 0; off < DFU_CONFIG_STR_MAX; off += 8u) {
-    can_send_reply(&text[off]);
+  uint8_t reply[CAN_UPDATE_TEXT_REPLY_SIZE];
+  can_update_encode_text_reply(cmd, (const uint8_t *) text, text_len, reply);
+  for (uint32_t off = 0; off < sizeof(reply); off += 8u) {
+    can_send_reply(&reply[off]);
   }
 }
 
@@ -554,7 +540,7 @@ static bool can_service_once(void)
    * the update session state, so they count as activity only inside a
    * session. */
   if (data[0] >= CAN_UPDATE_CMD_INFO) {
-    can_service_info(data[0]);
+    can_service_text_query(data[0]);
     return can_state.phase != CAN_UPDATE_PHASE_IDLE;
   }
 

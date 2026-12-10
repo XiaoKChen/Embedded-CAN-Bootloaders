@@ -19,7 +19,7 @@ enable_testing()
 
 # -----------------------------------------------------------------------------
 # Host-side Unity tests (pure logic: crc32, image_validate, can_update,
-# dfu_config)
+# dfu_config, serial_record)
 # -----------------------------------------------------------------------------
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt)
     add_subdirectory(tests)

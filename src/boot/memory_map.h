@@ -21,20 +21,23 @@
  *                                LAST during an update — see image_header.h)
  *
  * Owns:         The code-flash, data-flash and SRAM addresses and sizes,
- *               including DFU_CONFIG_ADDR, the VTOR policy, and the
- *               BOOT_LOW_FLASH placement of code below the option bytes.
+ *               including DFU_CONFIG_ADDR and SERIAL_RECORD_ADDR, the VTOR
+ *               policy, and the BOOT_LOW_FLASH placement of code below the
+ *               option bytes.
  * Not here:     The metadata record layout (image_header.h); the config
- *               block layout (dfu_config.h).
+ *               block layout (dfu_config.h); the unit serial record layout
+ *               and its offset from the config base (serial_record.h).
  * Invariants:   MUST agree with the linker script; do not scatter these
  *               addresses anywhere else. The _Static_asserts below pin the
  *               partition's adjacency and block alignment. VTOR policy: the
  *               BOOTLOADER sets SCB->VTOR = APP_BASE immediately before the
  *               jump (stock boot5() behavior); the application does not need
  *               to.
- * Depends on:   <stdint.h> only: a pure host-compilable header, no target
- *               includes.
+ * Depends on:   <stdint.h>, dfu_config.h and serial_record.h (the sizes and
+ *               the offset of the two data-flash records): a pure
+ *               host-compilable header, no target includes.
  *
- * @see     image_header.h, dfu_config.h,
+ * @see     image_header.h, dfu_config.h, serial_record.h,
  *          vendor/tinyusb/hw/bsp/ra/linker/gcc/{ra4m1_minima_boot,ra4m1,fsp}.ld,
  *          rules/bootloader.md
  */
@@ -43,6 +46,9 @@
 #define MEMORY_MAP_H
 
 #include <stdint.h>
+
+#include "dfu_config.h"
+#include "serial_record.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -84,15 +90,20 @@ extern "C" {
 /* -----------------------------------------------------------------------------
  * Data flash (RA4M1: 8 KB at 0x4010_0000..0x4010_1FFF, 1 KB erase blocks).
  * Separately mapped from code flash; readable via normal loads once
- * R_FLASH_LP_Open() has enabled DFLCTL.DFLEN. Holds the optional flash-time DFU
- * name config block (dfu_config.h) in the last 1 KB block — frozen shared
- * contract with the provisioning flasher, do not move.
+ * R_FLASH_LP_Open() has enabled DFLCTL.DFLEN. The last 1 KB block holds two
+ * optional, independent flash-time records: the DFU config block (dfu_config.h:
+ * USB names, CAN IDs) at its start and the unit serial record
+ * (serial_record.h) 0x100 above it — frozen shared contract with the
+ * provisioning flasher and with applications that read the serial, do not
+ * move. The bootloader only reads them.
  * ----------------------------------------------------------------------------- */
 #define DATA_FLASH_BASE        0x40100000u
 #define DATA_FLASH_SIZE        0x00002000u  /* 8 KB                              */
 #define DATA_FLASH_BLOCK_SIZE  1024u        /* data flash erase block            */
 
 #define DFU_CONFIG_ADDR        0x40101C00u  /* last 1 KB block; DFU name config  */
+#define SERIAL_RECORD_ADDR     (DFU_CONFIG_ADDR + SERIAL_RECORD_CONFIG_OFFSET)
+                                            /* 0x40101D00; unit serial record    */
 
 /* -----------------------------------------------------------------------------
  * SRAM
@@ -116,6 +127,12 @@ _Static_assert(APP_SLOT_SIZE % FLASH_BLOCK_SIZE == 0u,
 _Static_assert(DFU_CONFIG_ADDR + DATA_FLASH_BLOCK_SIZE ==
                DATA_FLASH_BASE + DATA_FLASH_SIZE,
                "DFU config block must be the last data-flash block");
+_Static_assert(SERIAL_RECORD_CONFIG_OFFSET >= DFU_CONFIG_SIZE,
+               "unit serial record must start past the DFU config block");
+_Static_assert(SERIAL_RECORD_CONFIG_OFFSET + SERIAL_RECORD_SIZE <=
+               DATA_FLASH_BLOCK_SIZE,
+               "unit serial record must fit inside the config block's "
+               "data-flash block");
 
 #ifdef __cplusplus
 }

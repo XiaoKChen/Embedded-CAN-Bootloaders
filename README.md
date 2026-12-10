@@ -1,7 +1,7 @@
 # Arduino UNO R4 Minima — CAN + DFU Bootloader
 
 A fork of Arduino's stock TinyUSB **USB DFU** bootloader for the UNO R4 Minima
-(Renesas **RA4M1**, Cortex-M4F), extended with five added features while keeping
+(Renesas **RA4M1**, Cortex-M4F), extended with six added features while keeping
 the stock USB-DFU upload workflow, USB PID, and memory map unchanged:
 
 1. **Flash-over-CAN** — program an application `.bin` over classic CAN 2.0B on
@@ -31,6 +31,14 @@ the stock USB-DFU upload workflow, USB PID, and memory map unchanged:
    received matches flash. Anything else ends the download with a DFU error
    status and leaves the board parked. USB DFU and CAN never write flash at
    the same time.
+6. **Unit serial** — each board can carry a serial text such as `A7-000-IDU`
+   in a record of its own in data flash (written by the ESP-Prog-2 flasher,
+   `0x100` above the config block). The bootloader reports it as the USB DFU
+   serial-number string and over CAN (the `SERIAL` query, `0x0B`), and the
+   application can read the same record. A board without one reports its
+   chip ID over USB, as before. Bench-tested over USB on the ODU Air Sensor
+   (PR #60): the serial with a record, the chip ID without one. The CAN
+   query has not run on a real bus yet.
 
 > Full project map: **[PROJECT.md](PROJECT.md)**. Build & flash guide:
 > **[docs/build.md](docs/build.md)**. Design/decision record:
@@ -143,7 +151,7 @@ Builds are automated by GitHub Actions
   the run.
 - **Pushing a `c-cpp-ra4m1-v*` tag** additionally publishes a GitHub Release with the
   version-named `.hex`/`.bin`/`.elf` (the prefix is stripped, so tag
-  `c-cpp-ra4m1-v1.2.0` yields `bootloader-uno_r4-v1.2.0.*`) and auto-generated
+  `c-cpp-ra4m1-v1.3.0` yields `bootloader-uno_r4-v1.3.0.*`) and auto-generated
   notes. The release is titled `c-cpp/ra4m1 vX.Y.Z`: every line in this repo
   names its releases `<lang>/<target> vX.Y.Z` after its `version/<lang>/<target>`
   branch. Releases up to `v1.0.2` used the old plain `v*` tags.
@@ -155,7 +163,7 @@ the bootloader without a driver on Windows (Device Manager code 28).
 
 ```sh
 # Cut a release: tag and push — CI builds and publishes it.
-git tag c-cpp-ra4m1-v1.2.0 && git push origin c-cpp-ra4m1-v1.2.0
+git tag c-cpp-ra4m1-v1.3.0 && git push origin c-cpp-ra4m1-v1.3.0
 ```
 
 The bootloader firmware has no embedded version field; "version" here is the

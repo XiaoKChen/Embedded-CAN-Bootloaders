@@ -76,8 +76,15 @@ endif
 # config block in RA4M1 data flash (src/boot/dfu_config.*). Independent of the
 # CAN path; default on for the minima build. Other boards' Makefiles omit the
 # flag, so the shared descriptor code returns the compiled defaults untouched.
+# The flag also gates the unit serial (src/boot/serial_record.*): the record
+# next to the config block is parsed only in a DFU_CUSTOM_NAME=1 build, and
+# reported (CAN SERIAL, USB serial string) only when CAN_LOADER=1 as well.
+# Without the flag SERIAL answers "no serial"; without CAN_LOADER the USB
+# serial string stays the chip ID and serial_record.c is linked out.
 ifeq ($(DFU_CUSTOM_NAME),1)
-DFU_NAME_SOURCE = src/boot/dfu_config.c
+DFU_NAME_SOURCE = \
+	src/boot/dfu_config.c \
+	src/boot/serial_record.c
 CFLAGS += -DDFU_CUSTOM_NAME
 endif
 

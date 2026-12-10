@@ -5,9 +5,11 @@
  *
  * Implementation notes: fail-closed — every field is checked before the
  * out-params are populated, and the string bytes are exposed only after the
- * crc32 authenticates the whole record. All multi-byte reads go through
- * explicit little-endian byte loads — no aliased direct loads from the buffer
- * (mirrors image_validate.c).
+ * crc32 authenticates the whole record. The version and the two string
+ * lengths are read once, by dfu_config_validate: the values it checked are
+ * the ones the accessors hand out, never a second read of the block. All
+ * multi-byte reads go through explicit little-endian byte loads — no aliased
+ * direct loads from the buffer (mirrors image_validate.c).
  *
  * @see     dfu_config.h, test_dfu_config.c
  */
@@ -33,11 +35,19 @@ static uint16_t load_le16(const uint8_t *p)
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
 }
 
-/* Validate magic, version and the version's crc32 coverage. On DFU_CFG_OK,
- * *out_version holds the accepted version byte. Single source of the fail-closed
- * checks shared by both public accessors below. */
+/* The single-byte fields as dfu_config_validate read and checked them. */
+typedef struct {
+    uint8_t version;
+    uint8_t mfr_len;
+    uint8_t prod_len;
+} dfu_config_fields_t;
+
+/* Validate magic, version, string lengths and the version's crc32 coverage.
+ * On DFU_CFG_OK, *out_fields holds the accepted version byte and the bounded
+ * lengths. Single source of the fail-closed checks shared by both public
+ * accessors below. */
 static dfu_config_status_t dfu_config_validate(const uint8_t *blob,
-                                               uint8_t *out_version)
+                                               dfu_config_fields_t *out_fields)
 {
     if (load_le32(&blob[DFU_CONFIG_OFF_MAGIC]) != DFU_CONFIG_MAGIC) {
         return DFU_CFG_ERR_MAGIC;
@@ -56,8 +66,9 @@ static dfu_config_status_t dfu_config_validate(const uint8_t *blob,
         return DFU_CFG_ERR_VERSION;
     }
 
-    if (blob[DFU_CONFIG_OFF_MFR_LEN] > DFU_CONFIG_STR_MAX ||
-        blob[DFU_CONFIG_OFF_PROD_LEN] > DFU_CONFIG_STR_MAX) {
+    const uint8_t mfr_len  = blob[DFU_CONFIG_OFF_MFR_LEN];
+    const uint8_t prod_len = blob[DFU_CONFIG_OFF_PROD_LEN];
+    if (mfr_len > DFU_CONFIG_STR_MAX || prod_len > DFU_CONFIG_STR_MAX) {
         return DFU_CFG_ERR_LEN;
     }
 
@@ -65,7 +76,9 @@ static dfu_config_status_t dfu_config_validate(const uint8_t *blob,
         return DFU_CFG_ERR_CRC;
     }
 
-    *out_version = version;
+    out_fields->version  = version;
+    out_fields->mfr_len  = mfr_len;
+    out_fields->prod_len = prod_len;
     return DFU_CFG_OK;
 }
 
@@ -76,16 +89,16 @@ dfu_config_status_t dfu_config_parse(const uint8_t *blob,
                                      const char **out_mfr, uint8_t *out_mfr_len,
                                      const char **out_prod, uint8_t *out_prod_len)
 {
-    uint8_t version;
-    const dfu_config_status_t status = dfu_config_validate(blob, &version);
+    dfu_config_fields_t fields;
+    const dfu_config_status_t status = dfu_config_validate(blob, &fields);
     if (status != DFU_CFG_OK) {
         return status;
     }
 
     *out_mfr      = (const char *)&blob[DFU_CONFIG_OFF_MFR];
-    *out_mfr_len  = blob[DFU_CONFIG_OFF_MFR_LEN];
+    *out_mfr_len  = fields.mfr_len;
     *out_prod     = (const char *)&blob[DFU_CONFIG_OFF_PROD];
-    *out_prod_len = blob[DFU_CONFIG_OFF_PROD_LEN];
+    *out_prod_len = fields.prod_len;
     return DFU_CFG_OK;
 }
 
@@ -98,9 +111,9 @@ void dfu_config_can_ids(const uint8_t *blob,
     *out_boot_cmd_id   = (uint16_t)CAN_ID_HOST_TO_BOOT;
     *out_boot_reply_id = (uint16_t)CAN_ID_BOOT_TO_HOST;
 
-    uint8_t version;
-    if (dfu_config_validate(blob, &version) != DFU_CFG_OK ||
-        version != DFU_CONFIG_VERSION_V2) {
+    dfu_config_fields_t fields;
+    if (dfu_config_validate(blob, &fields) != DFU_CFG_OK ||
+        fields.version != DFU_CONFIG_VERSION_V2) {
         return;
     }
 

@@ -14,10 +14,15 @@
  *               re-ACKs of exact SIZE/ERASE/VERIFY repeats and of a resent
  *               final DATA window (nothing reprogrammed), the VERIFY vector
  *               check, the deferred vector unit (erased until VERIFY, then
- *               programmed exactly once, before the record), and the flash
- *               lock / ownership seen by USB DFU.
+ *               programmed exactly once, before the record), the flash
+ *               lock / ownership seen by USB DFU, and the byte-exact INFO /
+ *               SERIAL reply encoding (header, 8-byte split, 0x00 padding) at
+ *               text lengths 0, 10 and 32.
  * Not covered:  The target flash HAL and the update-in-progress marker write
- *               (the fork's src/main.c; the fake erase is atomic), and INFO.
+ *               (the fork's src/main.c; the fake erase is atomic), and what
+ *               main.c decides around a text query: where the text comes
+ *               from, SERIAL's silence during a transfer, and that SERIAL
+ *               never restarts a timeout.
  *
  * @see     can_update.h, rules/testing.md
  */
@@ -517,6 +522,7 @@ static void test_accepts_only_padded_protocol_frames(void)
         {0x05, 0xFF, 0x12, 0x34, 0x56, 0x78, 0xFF, 0xFF},  /* VERIFY          */
         {0x06, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF},  /* GO              */
         {0x07, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF},  /* INFO            */
+        {0x0B, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF},  /* SERIAL          */
     };
     static const uint8_t rejected[][8] = {
         {0x02, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00},  /* ISO-TP SF, 0x00 pad */
@@ -527,6 +533,8 @@ static void test_accepts_only_padded_protocol_frames(void)
         {0x06, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00},  /* GO, byte 7         */
         {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF},  /* below HELLO        */
         {0x08, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF},  /* above INFO         */
+        {0x0B, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00},  /* SERIAL, byte 7     */
+        {0x0C, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF},  /* above SERIAL       */
         {0x10, 0x14, 0x22, 0xF1, 0x90, 0x00, 0x00, 0x00},  /* ISO-TP first frame */
         {0x79, 0x05, 0x05, 0x00, 0xFF, 0xFF, 0xFF, 0xFF},  /* our own NAK        */
     };
@@ -570,6 +578,168 @@ static void test_info_is_left_to_the_integration_layer(void)
 {
     TEST_ASSERT_FALSE(send_cmd(CAN_UPDATE_CMD_INFO, 0xFFu, false, 0u));
     TEST_ASSERT_EQUAL(CAN_UPDATE_PHASE_IDLE, s_state.phase);
+}
+
+/* 0x08..0x0A are other variants' commands (APP_INFO, ENTER_UPDATER,
+ * EXIT_UPDATER). Here they stay what they were before SERIAL existed: not
+ * protocol frames, so no reply, no idle-timer refresh and no session change,
+ * in or out of a session. */
+static void test_commands_between_info_and_serial_stay_unknown(void)
+{
+    for (uint8_t cmd = 0x08u; cmd <= 0x0Au; cmd++) {
+        uint8_t d[8];
+        memset(d, 0xFF, sizeof(d));
+        d[0] = cmd;
+        TEST_ASSERT_FALSE(can_update_accepts_frame(&s_state, s_cmd_id, 8u, d));
+        TEST_ASSERT_FALSE(send_frame(d));
+        TEST_ASSERT_EQUAL(CAN_UPDATE_PHASE_IDLE, s_state.phase);
+    }
+
+    enter_transfer_phase();
+    const uint32_t erase_count = s_erase_count;
+    const uint8_t  expected_seq = s_state.expected_seq;
+    for (uint8_t cmd = 0x08u; cmd <= 0x0Au; cmd++) {
+        uint8_t d[8];
+        memset(d, 0xFF, sizeof(d));
+        d[0] = cmd;
+        TEST_ASSERT_FALSE(can_update_accepts_frame(&s_state, s_cmd_id, 8u, d));
+        TEST_ASSERT_FALSE(send_frame(d));
+        TEST_ASSERT_EQUAL(CAN_UPDATE_PHASE_TRANSFER, s_state.phase);
+        TEST_ASSERT_EQUAL_UINT8(expected_seq, s_state.expected_seq);
+        TEST_ASSERT_EQUAL_UINT32(erase_count, s_erase_count);
+    }
+}
+
+/* SERIAL (0x0B) may arrive at any point of a session: it is an accepted
+ * frame, but the engine neither answers it nor lets it move the session or
+ * its flash ownership. */
+static void test_serial_is_left_to_the_integration_layer_mid_session(void)
+{
+    static const uint8_t serial[8] = {0x0B, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+    TEST_ASSERT_EQUAL_HEX8(0x0Bu, CAN_UPDATE_CMD_SERIAL);
+
+    TEST_ASSERT_TRUE(can_update_accepts_frame(&s_state, s_cmd_id, 8u, serial));
+    TEST_ASSERT_FALSE(send_frame(serial));
+    TEST_ASSERT_EQUAL(CAN_UPDATE_PHASE_IDLE, s_state.phase);
+    TEST_ASSERT_FALSE(can_update_owns_flash(&s_state));
+
+    enter_transfer_phase();
+    const uint32_t erase_count = s_erase_count;
+    const uint8_t  expected_seq = s_state.expected_seq;
+    TEST_ASSERT_TRUE(can_update_accepts_frame(&s_state, s_cmd_id, 8u, serial));
+    TEST_ASSERT_FALSE(send_frame(serial));
+    TEST_ASSERT_EQUAL(CAN_UPDATE_PHASE_TRANSFER, s_state.phase);
+    TEST_ASSERT_EQUAL_UINT8(expected_seq, s_state.expected_seq);
+    TEST_ASSERT_EQUAL_UINT32(erase_count, s_erase_count);
+    TEST_ASSERT_TRUE(can_update_owns_flash(&s_state));
+}
+
+/* -----------------------------------------------------------------------------
+ * INFO / SERIAL reply encoding: the 5-frame wire layout every variant and
+ * host shares. The expected bytes are written out as literals on purpose.
+ * ----------------------------------------------------------------------------- */
+static const uint8_t TEXT_10[] = "A7-000-IDU";
+static const uint8_t TEXT_32[] = "A7-999999-ODU-0123456789-ABCDEFG";
+
+/* Encode into a buffer pre-filled with a value no reply byte takes here, and
+ * compare all 40 bytes: header, text in order, 0x00 padding. */
+static void assert_text_reply(uint8_t cmd, const uint8_t *text, uint8_t text_len)
+{
+    uint8_t reply[CAN_UPDATE_TEXT_REPLY_SIZE];
+    uint8_t expected[40];
+
+    memset(expected, 0x00, sizeof(expected));
+    expected[0] = 0x79u;
+    expected[1] = cmd;
+    expected[2] = text_len;
+    expected[3] = 0x01u;  /* protocol version */
+    memset(&expected[4], 0xFF, 4u);
+    for (uint8_t i = 0u; i < text_len; i++) {
+        expected[8u + i] = text[i];
+    }
+
+    memset(reply, 0xA5, sizeof(reply));
+    can_update_encode_text_reply(cmd, text, text_len, reply);
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(expected, reply, sizeof(expected));
+}
+
+static void test_text_reply_geometry_is_five_frames(void)
+{
+    TEST_ASSERT_EQUAL_UINT32(32u, CAN_UPDATE_TEXT_FIELD_SIZE);
+    TEST_ASSERT_EQUAL_UINT32(5u, CAN_UPDATE_TEXT_REPLY_FRAMES);
+    TEST_ASSERT_EQUAL_UINT32(40u, CAN_UPDATE_TEXT_REPLY_SIZE);
+    TEST_ASSERT_EQUAL_UINT32(10u, sizeof(TEXT_10) - 1u);
+    TEST_ASSERT_EQUAL_UINT32(32u, sizeof(TEXT_32) - 1u);
+}
+
+static void test_info_reply_at_lengths_0_10_32(void)
+{
+    assert_text_reply(CAN_UPDATE_CMD_INFO, NULL, 0u);
+    assert_text_reply(CAN_UPDATE_CMD_INFO, TEXT_10, 10u);
+    assert_text_reply(CAN_UPDATE_CMD_INFO, TEXT_32, 32u);
+}
+
+static void test_serial_reply_at_lengths_0_10_32(void)
+{
+    assert_text_reply(CAN_UPDATE_CMD_SERIAL, NULL, 0u);
+    assert_text_reply(CAN_UPDATE_CMD_SERIAL, TEXT_10, 10u);
+    assert_text_reply(CAN_UPDATE_CMD_SERIAL, TEXT_32, 32u);
+}
+
+/* The SERIAL reply for "A7-000-IDU", frame by frame as it goes on the bus. */
+static void test_serial_reply_golden_frames(void)
+{
+    static const uint8_t golden[5][8] = {
+        {0x79, 0x0B, 0x0A, 0x01, 0xFF, 0xFF, 0xFF, 0xFF},
+        {'A',  '7',  '-',  '0',  '0',  '0',  '-',  'I'},
+        {'D',  'U',  0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+        {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+        {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+    };
+    uint8_t reply[CAN_UPDATE_TEXT_REPLY_SIZE];
+
+    memset(reply, 0xA5, sizeof(reply));
+    can_update_encode_text_reply(CAN_UPDATE_CMD_SERIAL, TEXT_10, 10u, reply);
+    for (uint32_t frame = 0u; frame < 5u; frame++) {
+        TEST_ASSERT_EQUAL_HEX8_ARRAY(golden[frame], &reply[frame * 8u], 8u);
+    }
+}
+
+/* A 32-character text fills the field exactly: no padding, nothing past it. */
+static void test_text_reply_of_max_length_stays_inside_the_reply(void)
+{
+    uint8_t guarded[CAN_UPDATE_TEXT_REPLY_SIZE + 8u];
+
+    memset(guarded, 0xA5, sizeof(guarded));
+    can_update_encode_text_reply(CAN_UPDATE_CMD_SERIAL, TEXT_32, 32u, guarded);
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(TEXT_32, &guarded[8], 32u);
+    for (uint32_t i = CAN_UPDATE_TEXT_REPLY_SIZE; i < sizeof(guarded); i++) {
+        TEST_ASSERT_EQUAL_HEX8(0xA5u, guarded[i]);
+    }
+}
+
+/* A length the field cannot hold is "no text", never a copy past the field. */
+static void test_text_reply_length_over_the_field_encodes_no_text(void)
+{
+    uint8_t oversized[64];
+    uint8_t guarded[CAN_UPDATE_TEXT_REPLY_SIZE + 8u];
+    static const uint8_t no_text_header[8] =
+        {0x79, 0x0B, 0x00, 0x01, 0xFF, 0xFF, 0xFF, 0xFF};
+
+    memset(oversized, 'X', sizeof(oversized));
+    static const uint8_t too_long[] = {33u, 64u, 255u};
+    for (uint32_t i = 0u; i < sizeof(too_long); i++) {
+        memset(guarded, 0xA5, sizeof(guarded));
+        can_update_encode_text_reply(CAN_UPDATE_CMD_SERIAL, oversized,
+                                     too_long[i], guarded);
+        TEST_ASSERT_EQUAL_HEX8_ARRAY(no_text_header, guarded, 8u);
+        for (uint32_t b = 8u; b < CAN_UPDATE_TEXT_REPLY_SIZE; b++) {
+            TEST_ASSERT_EQUAL_HEX8(0x00u, guarded[b]);
+        }
+        for (uint32_t b = CAN_UPDATE_TEXT_REPLY_SIZE; b < sizeof(guarded); b++) {
+            TEST_ASSERT_EQUAL_HEX8(0xA5u, guarded[b]);
+        }
+    }
 }
 
 /* -----------------------------------------------------------------------------
@@ -922,6 +1092,14 @@ int main(void)
     RUN_TEST(test_accepts_only_padded_protocol_frames);
     RUN_TEST(test_unpadded_command_does_not_advance_session);
     RUN_TEST(test_info_is_left_to_the_integration_layer);
+    RUN_TEST(test_commands_between_info_and_serial_stay_unknown);
+    RUN_TEST(test_serial_is_left_to_the_integration_layer_mid_session);
+    RUN_TEST(test_text_reply_geometry_is_five_frames);
+    RUN_TEST(test_info_reply_at_lengths_0_10_32);
+    RUN_TEST(test_serial_reply_at_lengths_0_10_32);
+    RUN_TEST(test_serial_reply_golden_frames);
+    RUN_TEST(test_text_reply_of_max_length_stays_inside_the_reply);
+    RUN_TEST(test_text_reply_length_over_the_field_encodes_no_text);
     RUN_TEST(test_repeated_size_is_reacked);
     RUN_TEST(test_repeated_erase_is_reacked_without_erasing);
     RUN_TEST(test_repeated_verify_is_reacked_without_rewriting);

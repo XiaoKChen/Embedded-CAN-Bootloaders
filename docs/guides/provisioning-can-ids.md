@@ -81,26 +81,66 @@ Compare `cancfg-readback.bin` byte-for-byte with `cancfg.bin` before use. If mig
 
 `cancfg + 0x100` holds an optional 44-byte [unit serial record](../reference/board-profile.md#unit-serial-record): a per-board serial of up to 32 printable ASCII characters (`0x20..0x7E`) such as `S3-001-IDU`; a record with any other byte in the serial is ignored. The updater reports it over CAN ([SERIAL](../reference/can-protocol.md#serial-the-unit-serial)) and uses it as its USB serial-number string; a board without the record behaves exactly as before (SERIAL answers "none", USB serial = MAC).
 
-**Pending: ESP-PROG-2-PY-CLI does not write this record yet.** `--flash-solo` and `--provision-node` leave `0x100` erased, and because they rewrite the whole 4 KB `cancfg` sector they also erase a record written by hand. Until the tool supports it, add the record to the `cancfg.bin` of the manual recipe above before writing it (same trusted directory, Python 3.12):
+Rules for choosing and handling serials:
 
-```sh
-uv run --python 3.12 - <<'PY'
-import struct
-import zlib
-from pathlib import Path
+- **Use letters, digits, `-`, `_` and `.` only.** The record accepts any printable ASCII, but the serial is also a USB string: in particular **no comma**, because Windows ignores a USB serial number that contains one (the board then enumerates as if it had none).
+- **Keep the first 31 characters unique.** The USB library sends at most 31 characters of a string, so two serials that differ only in the 32nd character are the same serial over USB (CAN reports all 32, and the updater logs a warning on UART0).
+- **A `cancfg.bin` that carries a serial belongs to one board. Never clone it** to another board, and never keep it as a template: two boards with one serial cannot be told apart over CAN or USB.
+- **Writing or erasing the record changes the board's USB identity.** The updater's USB serial number switches between the MAC and the unit serial, so the host sees a new device and Windows assigns it a different COM port. Scripts that address the board by port or by USB serial must be updated.
 
-serial = b"S3-001-IDU"
-assert 1 <= len(serial) <= 32 and all(0x20 <= byte <= 0x7E for byte in serial)
-record = struct.pack("<IBBH", 0xDF5E71A1, 1, len(serial), 0xFFFF) + serial.ljust(32, b"\xff")
-record += struct.pack("<I", zlib.crc32(record))
-assert len(record) == 44
-image = bytearray(Path("cancfg.bin").read_bytes())
-image[0x100:0x100 + len(record)] = record
-Path("cancfg.bin").write_bytes(image)
-PY
-```
+**Pending: ESP-PROG-2-PY-CLI does not write this record yet.** `--flash-solo` and `--provision-node` leave `0x100` erased, and because they rewrite the whole 4 KB `cancfg` sector they also erase a record written by hand: add the serial again after every run of either.
 
-For `S3-001-IDU` the record is the [golden bytes](../reference/board-profile.md#unit-serial-record) ending in `c8689091`. Writing `cancfg.bin` replaces the whole sector, so it must carry the v2 block and the profile too. Check the result with `can_flash.py --info` (`SERIAL: 'S3-001-IDU'`) or `GET /node/scan`.
+### Adding a serial to a provisioned board (read, patch, write back)
+
+This is the way to add or change a serial: it keeps bytes `0x00..0x87` of the board's own `cancfg` (the CAN IDs, names and board profile) exactly as they are and changes only `0x100..0x12B`. `cancfg` is at `0x11000`, 4 KB, in all three layouts (`node-4MB`, `node-16MB`, `idu-16MB`). Put the board in [ROM download mode](../getting-started/first-flash.md#download-mode-and-the-boot-button), work in a trusted local directory with Python 3.12, and replace `<port>`:
+
+1. Read the board's `cancfg`. Keep `cancfg.bin` as the backup of this board:
+
+   ```sh
+   uv run --with esptool -m esptool --chip esp32s3 -p <port> --after no-reset read-flash 0x11000 0x1000 cancfg.bin
+   ```
+
+2. Patch the record into a copy, `cancfg-new.bin`. The serial is the script's one argument (`S3-001-IDU` here):
+
+   ```sh
+   uv run --python 3.12 - S3-001-IDU <<'PY'
+   import struct
+   import sys
+   import zlib
+   from pathlib import Path
+
+   if len(sys.argv) != 2:
+       sys.exit("usage: give the unit serial as the one argument")
+   serial = sys.argv[1].encode("ascii")
+   assert 1 <= len(serial) <= 32 and all(0x20 <= byte <= 0x7E for byte in serial)
+   record = struct.pack("<IBBH", 0xDF5E71A1, 1, len(serial), 0xFFFF) + serial.ljust(32, b"\xff")
+   record += struct.pack("<I", zlib.crc32(record))
+   assert len(record) == 44
+   image = bytearray(Path("cancfg.bin").read_bytes())
+   assert len(image) == 4096, "cancfg.bin must be the whole 4 KB partition"
+   image[0x100:0x100 + len(record)] = record
+   Path("cancfg-new.bin").write_bytes(image)
+   PY
+   ```
+
+   The length check matters: on a shorter file Python would append the record at the wrong offset instead of failing. For `S3-001-IDU` the record is the [golden bytes](../reference/board-profile.md#unit-serial-record) ending in `c8689091`.
+
+3. Write it back, read it back and compare:
+
+   ```sh
+   uv run --with esptool -m esptool --chip esp32s3 -p <port> --after no-reset write-flash 0x11000 cancfg-new.bin
+   uv run --with esptool -m esptool --chip esp32s3 -p <port> --after watchdog-reset read-flash 0x11000 0x1000 cancfg-readback.bin
+   ```
+
+   `cancfg-readback.bin` must equal `cancfg-new.bin` byte for byte, and both must equal `cancfg.bin` outside `0x100..0x12B`.
+
+esptool **erases the sector before it rewrites it**. If the write is interrupted (cable, power), `cancfg` is erased or partial: the board still boots its updater, but on the **default wiring** (TWAI TX 4/RX 5 at 250 kbit/s, IDs `0x79E/0x79F`, no holds, no I2C safe writes) until it is provisioned again. Repeat step 3 with `cancfg-new.bin`, or write the backup `cancfg.bin`, before the board goes back on a bus.
+
+Check the result with `can_flash.py --info` (`SERIAL: 'S3-001-IDU'`) or `GET /node/scan`. To remove a serial, write the backup `cancfg.bin` from before it was added, or patch `0x100..0x12B` back to `0xFF`.
+
+### Including a serial in a first flash
+
+For a board flashed with the [manual recipe](#manual-esptool-recipe-v2-block--v2-profile), run the script of step 2 on that recipe's `cancfg.bin` and write `cancfg-new.bin` at `0x11000` in its place. The file is then that board's alone: build a fresh `cancfg.bin` for the next board.
 
 ## Using provisioned IDs
 

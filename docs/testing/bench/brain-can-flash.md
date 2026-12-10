@@ -39,8 +39,14 @@ curl.exe "http://<ip>/node/scan?from=0x700&to=0x73F"
 With one unprovisioned node, expect (IDs are decimal in JSON):
 
 ```json
-{"nodes":[{"cmd_id":1950,"reply_id":1951,"name":"","protocol":1}],"truncated":false}
+{"nodes":[{"cmd_id":1950,"reply_id":1951,"mode":"updater","name":"","protocol":1,"serial":""}],"truncated":false}
 ```
+
+`"serial":""` means the updater answered SERIAL and has no unit serial
+provisioned; a provisioned board shows its serial there, and the field is
+absent for an updater that predates SERIAL. A running app is listed as
+`"mode":"app"` with `project` and `version`, as in the
+[API reference's example](../../reference/brain-http-api.md#get-nodescan).
 
 An empty/default scan takes about **11.4 s**. Scan rules, `truncated`, 400 and
 409: [`GET /node/scan`](../../reference/brain-http-api.md#get-nodescan).

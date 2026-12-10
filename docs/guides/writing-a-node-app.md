@@ -142,9 +142,11 @@ a missing, erased or corrupt one, or a `cancfg` too small to hold it, means "no
 serial" and must not fail the app. The serial bytes are not NUL-terminated in
 flash; `serial_record_parse()` returns them only when every one is printable
 ASCII (`0x20..0x7E`), so the text is safe to log. A stock Arduino-ESP32
-app does the same read with `esp_partition_read()` after adding
-`src/boot/serial_record.c` (and `crc32.c`) to its build; the Arduino node-app
-helper does not read the serial for it.
+app does the same read with `esp_partition_read()`: the
+[PlatformIO library](platformio-arduino.md) already compiles
+`src/boot/serial_record.c` and `crc32.c` (`library.json`), so the app only
+includes `serial_record.h`. The Arduino node-app helper does not read the
+serial for it.
 
 ## Recovery contract
 

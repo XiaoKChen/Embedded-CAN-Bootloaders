@@ -25,7 +25,7 @@ account installing it also needs read access to the repo's `.claude`
 submodule. For a local checkout use `symlink://<path>`; `file://<path>` copies
 the whole working tree, build outputs included.
 
-Always compiled: `src/boot/{app_control,crc32,dfu_config,update_pkg,boot_counter,board_profile}.c`,
+Always compiled: `src/boot/{app_control,crc32,dfu_config,serial_record,update_pkg,boot_counter,board_profile}.c`,
 `components/can_flash_host/can_flash_host.c`, `brain/main/ota_update.c`. With
 `custom_can_updater_client = yes` in the environment, the library's
 `platformio/library_build.py` also compiles

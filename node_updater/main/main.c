@@ -6,13 +6,15 @@
  * board, after an app called can_updater_client (which points the boot partition here), or when
  * every OTA app failed validation / was rolled back. Recovery counters also select factory
  * without changing otadata. Provisioned GPIO holds and I2C safe writes precede services and the
- * writes repeat every second while parked; cancfg also selects TWAI wiring and USB CDC identity,
- * with a 1200-baud ROM-download exit.
+ * writes repeat every second while parked; cancfg also selects TWAI wiring and USB CDC identity
+ * (names and, when provisioned, the unit serial), with a 1200-baud ROM-download exit.
  *
  * Owns:         The slot HAL of the shared pure-logic engine (src/boot/can_update.c) over the
- *               ESP-IDF OTA API, the INFO reply, CAN IDs and board profile from `cancfg`, the
- *               updater's GPIO-driver HAL for i2c_bitbang and the 1 s safe-write cadence.
- * Not here:     The protocol itself (can_update.h); the recovery-counter decision
+ *               ESP-IDF OTA API, the INFO and SERIAL replies, CAN IDs, board profile and unit
+ *               serial record from `cancfg`, the updater's GPIO-driver HAL for i2c_bitbang and
+ *               the 1 s safe-write cadence.
+ * Not here:     The protocol itself (can_update.h); the serial record layout
+ *               (serial_record.h); the recovery-counter decision
  *               (node_updater/bootloader_components/main/boot.c); the I2C sequence
  *               (i2c_bitbang.h).
  * Invariants:   In all those cases the user wants the updater, so it always parks serving CAN
@@ -24,8 +26,8 @@
  *               I2C safe writes. The writes repeat every SAFE_WRITE_PERIOD_MS (the CAN wait is
  *               cut to the next one), each run bounded by I2C_BB_WORST_CASE_US, well inside the
  *               TWAI RX queue's buffering; their failure never stops the updater.
- * Depends on:   can_link.h, can_update.h, ota_select.h, dfu_config.h, board_profile.h,
- *               i2c_bitbang.h, cancfg.h, can_updater_client.h, usb_cdc.h.
+ * Depends on:   can_link.h, can_update.h, ota_select.h, dfu_config.h, serial_record.h,
+ *               board_profile.h, i2c_bitbang.h, cancfg.h, can_updater_client.h, usb_cdc.h.
  *
  * @see     can_update.h, docs/testing/bench/node-updater.md, docs/concepts/recovery.md
  */
@@ -78,6 +80,7 @@
 #include "can_update.h"
 #include "ota_select.h"
 #include "dfu_config.h"
+#include "serial_record.h"
 #include "board_profile.h"
 #include "i2c_bitbang.h"
 #include "../cancfg.h"
@@ -110,6 +113,7 @@ static uint32_t               s_ota_written;  /* bytes accepted by s_ota       *
 static uint8_t                s_readback[CAN_UPDATE_WINDOW_SIZE];
 
 static uint8_t            s_cfg_block[BOARD_PROFILE_CANCFG_OFFSET + BOARD_PROFILE_SIZE];
+static uint8_t            s_serial_record[SERIAL_RECORD_SIZE];
 static board_profile_t    s_profile;
 static bool               s_profile_from_record;
 static uint16_t           s_cmd_id;
@@ -295,6 +299,15 @@ static void load_config_block(void)
         ESP_LOGW(TAG, "config partition unreadable; using default CAN IDs");
     }
 
+    /* The unit serial record is read on its own so that it can never disturb the block above:
+     * a failed read, or a partition too small to hold it (esp_partition_read bounds-checks),
+     * leaves it erased, which parses as "no serial". */
+    memset(s_serial_record, 0xFF, sizeof(s_serial_record));
+    if (cfg != NULL && esp_partition_read(cfg, SERIAL_RECORD_CONFIG_OFFSET, s_serial_record,
+                                          sizeof(s_serial_record)) != ESP_OK) {
+        memset(s_serial_record, 0xFF, sizeof(s_serial_record));
+    }
+
     s_profile_from_record = board_profile_parse(
         s_cfg_block + BOARD_PROFILE_CANCFG_OFFSET, BOARD_PROFILE_SIZE, &s_profile) == BOARD_PROFILE_OK;
     const uint64_t held = s_profile.hold_low_mask | s_profile.hold_high_mask;
@@ -409,37 +422,60 @@ static uint32_t service_safe_writes(uint32_t idle_ms)
  * CAN service
  * ----------------------------------------------------------------------------- */
 
-/* INFO (host CMD 0x07), byte-identical to the RA4M1 bootloader: header frame
- * {0x79, 0x07, name_len, protocol_version, 0xFF x4}, then the 32-byte product
- * name field in four frames, 0x00-padded past name_len. Name = the config
- * block's product string; absent/invalid block -> name_len 0, all zeros.
+_Static_assert(SERIAL_RECORD_STR_MAX == DFU_CONFIG_STR_MAX,
+               "INFO and SERIAL share one 32-byte reply field");
+
+/* The 5-frame reply INFO and SERIAL share: header frame {0x79, cmd, text_len,
+ * protocol_version, 0xFF x4}, then the 32-byte text field in four frames,
+ * 0x00-padded past text_len (<= 32; no text -> text_len 0, all zeros).
  * Answered here because the engine emits one reply per frame. */
+static void send_text_reply(uint8_t cmd, const char *text, uint8_t text_len)
+{
+    uint8_t field[DFU_CONFIG_STR_MAX];
+    memset(field, 0x00, sizeof(field));
+    if (text_len != 0u) {
+        memcpy(field, text, text_len);
+    }
+
+    uint8_t header[8];
+    header[0] = CAN_UPDATE_REPLY_MARKER;
+    header[1] = cmd;
+    header[2] = text_len;
+    header[3] = CAN_UPDATE_PROTOCOL_VERSION;
+    memset(&header[4], CAN_UPDATE_FILL_BYTE, 4u);
+    (void)can_link_send(s_reply_id, header);  /* host retries the query on loss */
+
+    for (uint32_t off = 0u; off < sizeof(field); off += 8u) {
+        (void)can_link_send(s_reply_id, &field[off]);
+    }
+}
+
+/* INFO (host CMD 0x07), byte-identical to the RA4M1 bootloader. Name = the
+ * config block's product string; absent/invalid block -> name_len 0. */
 static void serve_info(void)
 {
-    uint8_t name[DFU_CONFIG_STR_MAX];
+    const char *name = NULL;
     uint8_t name_len = 0u;
-    memset(name, 0x00, sizeof(name));
 
     const char *mfr;
     const char *prod;
     uint8_t mfr_len;
     uint8_t prod_len;
     if (dfu_config_parse(s_cfg_block, &mfr, &mfr_len, &prod, &prod_len) == DFU_CFG_OK) {
+        name     = prod;
         name_len = prod_len;  /* dfu_config_parse guarantees <= 32 */
-        memcpy(name, prod, prod_len);
     }
+    send_text_reply(CAN_UPDATE_CMD_INFO, name, name_len);
+}
 
-    uint8_t header[8];
-    header[0] = CAN_UPDATE_REPLY_MARKER;
-    header[1] = CAN_UPDATE_CMD_INFO;
-    header[2] = name_len;
-    header[3] = CAN_UPDATE_PROTOCOL_VERSION;
-    memset(&header[4], CAN_UPDATE_FILL_BYTE, 4u);
-    (void)can_link_send(s_reply_id, header);  /* host retries INFO on loss */
-
-    for (uint32_t off = 0u; off < DFU_CONFIG_STR_MAX; off += 8u) {
-        (void)can_link_send(s_reply_id, &name[off]);
-    }
+/* SERIAL (host CMD 0x0B): the unit serial record's text. No valid record still
+ * answers, with serial_len 0, so a host can tell "no serial" from an updater
+ * that predates the command (which NAKs it). */
+static void serve_serial(void)
+{
+    const char *serial = NULL;
+    const uint8_t serial_len = serial_record_parse(s_serial_record, &serial);  /* 0 or <= 32 */
+    send_text_reply(CAN_UPDATE_CMD_SERIAL, serial, serial_len);
 }
 
 static bool bring_up_link(void)
@@ -493,9 +529,13 @@ static void serve_can_forever(void)
             continue;
         }
 
-        /* INFO bypasses the engine and leaves the session state untouched. */
+        /* INFO and SERIAL bypass the engine and leave the session state untouched. */
         if (id == s_cmd_id && data[0] == CAN_UPDATE_CMD_INFO) {
             serve_info();
+            continue;
+        }
+        if (id == s_cmd_id && data[0] == CAN_UPDATE_CMD_SERIAL) {
+            serve_serial();
             continue;
         }
 
@@ -525,7 +565,7 @@ void app_main(void)
     load_config_block();  /* Holds and safe writes come before health, USB or CAN services. */
     start_safe_writes();
     ESP_ERROR_CHECK(can_updater_client_start_health());
-    const esp_err_t usb_err = updater_usb_cdc_init(s_cfg_block);
+    const esp_err_t usb_err = updater_usb_cdc_init(s_cfg_block, s_serial_record);
     if (usb_err != ESP_OK) {
         ESP_LOGE(TAG, "USB CDC unavailable: %s; CAN remains available", esp_err_to_name(usb_err));
     }
@@ -549,7 +589,7 @@ void app_main(void)
     can_update_init(&s_engine, &s_hal, s_cmd_id);
 
     if (s_target == NULL) {
-        /* Still serve HELLO/INFO (slot size 0 NAKs every SIZE) so the board
+        /* Still serve HELLO/INFO/SERIAL (slot size 0 NAKs every SIZE) so the board
          * stays identifiable on the bus instead of reboot-looping. */
         ESP_LOGE(TAG, "no OTA partition in the partition table");
     }

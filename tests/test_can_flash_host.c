@@ -13,9 +13,11 @@
  * Covers:       Clean multi-window flashes; lost, dropped and duplicate frames and ACKs;
  *               sequence wrap and rewind; clock wrap; CRC, size and image rejection; flash
  *               failure retry; INFO, scan and discovery (mixed apps and updaters, capacity,
- *               foreign frames); APP_INFO and ENTER_UPDATER outcomes; the SERIAL query (present,
- *               none, legacy NAK, silence, short and shifted bursts, non-printable bytes, an
- *               updater silent after DATA, in discovery); transport errors.
+ *               foreign frames, also inside an INFO or SERIAL reply); APP_INFO and ENTER_UPDATER
+ *               outcomes; the SERIAL query (present, none, legacy NAK, silence, short bursts,
+ *               non-zero padding, an oversized length, non-printable bytes, a slow burst
+ *               against the attempt deadline, an updater silent after DATA, in discovery);
+ *               transport errors.
  * Not covered:  Real TWAI timing and bus-off (can_link, the bench tests); the updater's own
  *               SERIAL gate in main.c (only the copy of its rule in this file's fake node).
  *
@@ -55,6 +57,8 @@ static bool s_serial_aware[NODES_MAX];
 static char s_serials[NODES_MAX][SERIAL_RECORD_STR_MAX + 1u];
 static uint8_t s_serial_len[NODES_MAX];
 static uint32_t s_serial_drop_frame;
+static bool s_text_noise;      /* a foreign frame before every frame of an INFO / SERIAL reply */
+static uint32_t s_frame_ms;    /* fake-clock time each delivered frame takes (a slow bus) */
 #define SERIAL_QUIET_MS 2000u  /* node_updater/main/main.c SERIAL_QUIET_AFTER_DATA_MS */
 static bool s_transfer_seen[NODES_MAX];
 static uint32_t s_transfer_at[NODES_MAX];  /* s_now at the last DATA frame or ERASE ACK */
@@ -98,6 +102,15 @@ static void enqueue(uint16_t id, const uint8_t data[8])
     f->id = id;
     f->dlc = s_bad_dlc ? 7u : CAN_FLASH_HOST_DLC;
     memcpy(f->data, data, sizeof(f->data));
+}
+
+/* One frame of an INFO / SERIAL reply; with s_text_noise, unrelated traffic that would pass
+ * for text is queued ahead of it. */
+static void enqueue_text(uint16_t id, const uint8_t data[8])
+{
+    static const uint8_t noise[8] = { 'N', 'O', 'I', 'S', 'E', '-', '-', '-' };
+    if (s_text_noise) { enqueue(NOISE_ID, noise); }
+    enqueue(id, data);
 }
 
 /* examples/node_app's CAN service in miniature. */
@@ -170,7 +183,7 @@ static void dispatch(uint32_t node, const can_flash_host_frame_t *frame)
                                     CAN_UPDATE_PROTOCOL_VERSION, 0xFFu, 0xFFu, 0xFFu, 0xFFu };
         for (uint32_t i = 0u; i <= SERIAL_RECORD_STR_MAX / CAN_FLASH_HOST_DLC; ++i) {
             if (i == s_serial_drop_frame) { s_serial_drop_frame = NO_FAULT; continue; }
-            enqueue(s_reply[node], i == 0u ? header : (const uint8_t *)&s_serials[node][(i - 1u) * CAN_FLASH_HOST_DLC]);
+            enqueue_text(s_reply[node], i == 0u ? header : (const uint8_t *)&s_serials[node][(i - 1u) * CAN_FLASH_HOST_DLC]);
         }
         return;
     }
@@ -178,9 +191,9 @@ static void dispatch(uint32_t node, const can_flash_host_frame_t *frame)
         uint8_t header[8] = { CAN_UPDATE_REPLY_MARKER, CAN_UPDATE_CMD_INFO, 0u,
                              CAN_UPDATE_PROTOCOL_VERSION, 0xFFu, 0xFFu, 0xFFu, 0xFFu };
         header[2] = s_name_len[node];
-        enqueue(s_reply[node], header);
+        enqueue_text(s_reply[node], header);
         for (uint32_t off = 0u; off < DFU_CONFIG_STR_MAX; off += CAN_FLASH_HOST_DLC) {
-            enqueue(s_reply[node], (const uint8_t *)&s_names[node][off]);
+            enqueue_text(s_reply[node], (const uint8_t *)&s_names[node][off]);
         }
         return;
     }
@@ -245,6 +258,7 @@ static can_flash_host_io_t bus_receive(void *user, can_flash_host_frame_t *f, ui
     (void)user;
     if (s_head == s_tail) { s_now += timeout; return CAN_FLASH_HOST_IO_TIMEOUT; }
     *f = s_queue[s_head++ % QUEUE_FRAMES];
+    s_now += s_frame_ms;
     return CAN_FLASH_HOST_IO_OK;
 }
 static uint32_t clock_ms(void *user) { (void)user; return s_now; }
@@ -284,6 +298,8 @@ void setUp(void)
     memset(s_serials, 0, sizeof(s_serials));
     memset(s_serial_len, 0, sizeof(s_serial_len));
     s_serial_drop_frame = NO_FAULT;
+    s_text_noise = false;
+    s_frame_ms = 0u;
     memset(s_transfer_seen, 0, sizeof(s_transfer_seen));
     memset(s_transfer_at, 0, sizeof(s_transfer_at));
     for (uint32_t i = 0u; i < SLOT_BYTES; ++i) { s_image[i] = (uint8_t)((i * 37u) ^ (i >> 8u)); }
@@ -924,8 +940,47 @@ static void test_serial_partial_burst_is_retried(void)
     TEST_ASSERT_EQUAL_STRING("S3-001-IDU", serial.serial);
     TEST_ASSERT_EQUAL_UINT32(2u, s_commands[CAN_UPDATE_CMD_SERIAL]);
 }
+/* The four field frames end at the attempt's deadline, not a fresh one each: with frames that
+ * take 300 ms each and one of them lost, the first attempt is over 2 s after its send. */
+static void test_serial_attempt_ends_at_its_deadline_when_frames_arrive_slowly(void)
+{
+    provision_serial(0u, "S3-001-IDU");
+    s_serial_drop_frame = 2u;
+    s_frame_ms = 300u;
+    can_flash_host_serial_t serial;
+    TEST_ASSERT_EQUAL(CAN_FLASH_HOST_STATUS_OK, query_serial(&serial));
+    TEST_ASSERT_TRUE(serial.known);
+    TEST_ASSERT_EQUAL_STRING("S3-001-IDU", serial.serial);
+    TEST_ASSERT_EQUAL_UINT32(2u, s_commands[CAN_UPDATE_CMD_SERIAL]);
+    TEST_ASSERT_EQUAL_UINT32(CAN_FLASH_HOST_ACK_MS + 5u * 300u, s_now);
+    TEST_ASSERT_TRUE(s_now <= CAN_FLASH_HOST_ATTEMPTS * CAN_FLASH_HOST_ACK_MS);
+}
+/* Running apps keep the bus busy and the brain's link accepts every ID: frames of other
+ * traffic between the reply's five frames are skipped, not taken for the end of the burst. */
+static void test_serial_reply_is_read_through_foreign_frames(void)
+{
+    provision_serial(0u, "S3-001-IDU");
+    s_text_noise = true;
+    can_flash_host_serial_t serial;
+    TEST_ASSERT_EQUAL(CAN_FLASH_HOST_STATUS_OK, query_serial(&serial));
+    TEST_ASSERT_TRUE(serial.known);
+    TEST_ASSERT_EQUAL_UINT8(10u, serial.serial_len);
+    TEST_ASSERT_EQUAL_STRING("S3-001-IDU", serial.serial);
+    TEST_ASSERT_EQUAL_UINT32(1u, s_commands[CAN_UPDATE_CMD_SERIAL]);
+    TEST_ASSERT_EQUAL_UINT32(0u, s_now);
+}
+static void test_info_reply_is_read_through_foreign_frames(void)
+{
+    name_node(0u, "Sensor-Node-B");
+    s_text_noise = true;
+    can_flash_host_info_t info;
+    TEST_ASSERT_EQUAL(CAN_FLASH_HOST_STATUS_OK, can_flash_host_info(&s_host, s_cmd[0], s_reply[0], &info));
+    TEST_ASSERT_EQUAL_UINT8(13u, info.name_len);
+    TEST_ASSERT_EQUAL_STRING("Sensor-Node-B", info.name);
+    TEST_ASSERT_EQUAL_UINT32(1u, s_commands[CAN_UPDATE_CMD_INFO]);
+}
 /* Bytes past serial_len must be 0x00, and serial_len at most 32: otherwise no serial is reported. */
-static void test_serial_shifted_or_oversized_burst_is_unknown(void)
+static void test_serial_nonzero_padding_or_oversized_length_is_unknown(void)
 {
     provision_serial(0u, "S3-001-IDU");
     s_serial_len[0] = 4u;
@@ -1080,6 +1135,28 @@ static void test_discover_lists_an_updater_mid_transfer_without_its_serial(void)
     TEST_ASSERT_EQUAL_UINT32((38u - NODES_MAX + 1u) * CAN_FLASH_HOST_SCAN_MS, s_now);
     TEST_ASSERT_EQUAL_MEMORY(&before, &s_nodes[2], sizeof(before));
 }
+/* Foreign frames inside the INFO and SERIAL replies cost a scan neither the name nor the
+ * serial, although it has a single try for each. */
+static void test_discover_reads_names_and_serials_through_foreign_frames(void)
+{
+    mixed_bus();
+    provision_serial(2u, "S3-001-IDU");
+    provision_serial(4u, "");
+    s_text_noise = true;
+    can_flash_host_node_t found[NODES_MAX];
+    uint32_t count;
+    TEST_ASSERT_EQUAL(CAN_FLASH_HOST_STATUS_OK, discover(found, NODES_MAX, &count));
+    TEST_ASSERT_EQUAL_UINT32(NODES_MAX, count);
+    assert_mixed_found(found);
+    TEST_ASSERT_TRUE(found[1].serial.known);
+    TEST_ASSERT_EQUAL_STRING("S3-001-IDU", found[1].serial.serial);
+    TEST_ASSERT_TRUE(found[2].serial.known);
+    TEST_ASSERT_EQUAL_UINT8(0u, found[2].serial.serial_len);
+    TEST_ASSERT_FALSE(found[4].serial.known);  /* legacy updater: NAK */
+    TEST_ASSERT_EQUAL_UINT32(3u, s_commands[CAN_UPDATE_CMD_INFO]);
+    TEST_ASSERT_EQUAL_UINT32(3u, s_commands[CAN_UPDATE_CMD_SERIAL]);
+    TEST_ASSERT_EQUAL_UINT32((38u - NODES_MAX) * CAN_FLASH_HOST_SCAN_MS, s_now);
+}
 static void test_scan_still_lists_updaters_only(void)
 {
     mixed_bus();
@@ -1164,7 +1241,10 @@ int main(int argc, char **argv)
     RUN_TEST(test_serial_timeout_is_unknown_after_every_attempt);
     RUN_TEST(test_serial_running_app_is_silent);
     RUN_TEST(test_serial_partial_burst_is_retried);
-    RUN_TEST(test_serial_shifted_or_oversized_burst_is_unknown);
+    RUN_TEST(test_serial_attempt_ends_at_its_deadline_when_frames_arrive_slowly);
+    RUN_TEST(test_serial_reply_is_read_through_foreign_frames);
+    RUN_TEST(test_info_reply_is_read_through_foreign_frames);
+    RUN_TEST(test_serial_nonzero_padding_or_oversized_length_is_unknown);
     RUN_TEST(test_serial_malformed_dlc_is_unknown);
     RUN_TEST(test_serial_transport_error_and_invalid_args);
     RUN_TEST(test_serial_with_a_non_printable_byte_is_unknown);
@@ -1172,6 +1252,7 @@ int main(int argc, char **argv)
     RUN_TEST(test_serial_query_leaves_the_update_session_alone);
     RUN_TEST(test_discover_reports_updater_serials);
     RUN_TEST(test_discover_lists_an_updater_mid_transfer_without_its_serial);
+    RUN_TEST(test_discover_reads_names_and_serials_through_foreign_frames);
     RUN_TEST(test_scan_still_lists_updaters_only);
     return UNITY_END();
 }

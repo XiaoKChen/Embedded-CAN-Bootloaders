@@ -174,15 +174,20 @@ typedef struct {
 can_flash_host_status_t can_flash_host_info(can_flash_host_t *host, uint16_t cmd_id,
                                            uint16_t reply_id, can_flash_host_info_t *info);
 /* Unit serial of a parked updater (a running app never answers it). Up to
- * CAN_FLASH_HOST_ATTEMPTS sends, CAN_FLASH_HOST_ACK_MS each; frames already queued are
- * discarded first (no quiet-bus wait). OK covers every answer and the lack of one: check
+ * CAN_FLASH_HOST_ATTEMPTS sends; each attempt, header and field frames together, ends
+ * CAN_FLASH_HOST_ACK_MS after its send, so the query is bounded by ATTEMPTS x ACK_MS. Frames
+ * already queued are discarded first (no quiet-bus wait), and frames on other IDs between the
+ * reply's frames are skipped. OK covers every answer and the lack of one: check
  * serial->known (see can_flash_host_serial_t). An updater's unknown-command NAK ends the query
- * at once (result.nak / result.arg hold it); only silence and short bursts are retried. A
+ * at once (result.nak / result.arg hold it); only silence and short bursts are retried, which
+ * is also how the serial of an updater that just stopped receiving DATA is read: its 2 s of
+ * silence use up the first attempt and the second is answered. A
  * reply is accepted only if all five frames are DLC 8, serial_len <= 32, every serial byte is
  * printable ASCII and the padding past serial_len is 0x00, so a shifted burst or a control
  * character is never handed on; a malformed or short frame on the reply ID also ends as
  * "unknown", not as an error. TRANSPORT and INVALID_ARG as elsewhere. Never changes the node's
- * update session, and the updater does not count the query as session activity. */
+ * update session, and the updater does not count the query as session activity. Do not query
+ * a node another master is flashing (can_update.h). */
 can_flash_host_status_t can_flash_host_serial(can_flash_host_t *host, uint16_t cmd_id,
                                              uint16_t reply_id, can_flash_host_serial_t *serial);
 /* Parked updaters only: a running app is silent to INFO (see _discover).
@@ -197,11 +202,14 @@ can_flash_host_status_t can_flash_host_scan(can_flash_host_t *host, uint16_t fro
  * ID: an app's complete valid burst reports APP; the updater's unknown-command
  * NAK (0x05/0x00) triggers the INFO exchange and reports UPDATER, followed by
  * one SERIAL query on its reply ID (answered at once by every updater: the
- * serial, or a legacy updater's NAK = serial.known false; only an updater in
- * the middle of a transfer lets that window run out); silence or
+ * serial, or a legacy updater's NAK = serial.known false; only an updater that
+ * received DATA or acknowledged ERASE in the last 2 s stays silent and lets
+ * that window run out: it is listed with serial.known false); silence or
  * anything else is skipped. Silent IDs cost one CAN_FLASH_HOST_SCAN_MS window
  * (as scan); a parked updater costs up to three. Like app requests, stale frames
- * are flushed without a quiet-bus wait, so a busy bus does not stall it.
+ * are flushed without a quiet-bus wait, so a busy bus does not stall it, and
+ * frames on other IDs inside an INFO or SERIAL reply are skipped. Do not run
+ * it while another master is flashing on the bus (can_update.h).
  * Results are sorted by cmd ID; count/CAPACITY as scan. */
 can_flash_host_status_t can_flash_host_discover(can_flash_host_t *host, uint16_t from,
                                                uint16_t to, can_flash_host_node_t results[],

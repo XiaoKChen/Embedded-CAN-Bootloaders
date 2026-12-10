@@ -67,6 +67,8 @@ static can_flash_host_status_t send_frame(can_flash_host_t *h, uint16_t id, cons
 }
 
 static can_flash_host_status_t flush_queued(can_flash_host_t *h);
+static can_flash_host_status_t text_field(can_flash_host_t *h, uint16_t reply_id, uint32_t start,
+                                          uint32_t timeout, char field[CAN_UPDATE_TEXT_FIELD_SIZE]);
 
 static can_flash_host_status_t drain(can_flash_host_t *h, uint32_t quiet)
 {
@@ -149,14 +151,9 @@ static can_flash_host_status_t info_probe(can_flash_host_t *h, uint16_t cmd_id,
             .cmd_id = cmd_id, .reply_id = (uint16_t)f.id,
             .name_len = f.data[2], .protocol_version = f.data[3],
         };
-        uint32_t off;
-        for (off = 0u; off < DFU_CONFIG_STR_MAX; off += CAN_FLASH_HOST_DLC) {
-            const can_flash_host_io_t io = h->receive(h->user, &f, scan ? remaining(h, start, timeout) : timeout);
-            if (io == CAN_FLASH_HOST_IO_ERROR) { return outcome(h, CAN_FLASH_HOST_STATUS_TRANSPORT); }
-            if (io != CAN_FLASH_HOST_IO_OK || !data_frame(&f) || f.id != found.reply_id) { break; }
-            memcpy(&found.name[off], f.data, CAN_FLASH_HOST_DLC);
-        }
-        if (off != DFU_CONFIG_STR_MAX || found.name_len > DFU_CONFIG_STR_MAX) { continue; }
+        status = text_field(h, found.reply_id, start, timeout, found.name);
+        if (status == CAN_FLASH_HOST_STATUS_TRANSPORT) { return status; }
+        if (status != CAN_FLASH_HOST_STATUS_OK || found.name_len > DFU_CONFIG_STR_MAX) { continue; }
         found.name[found.name_len] = '\0';
         *info = found;
         return outcome(h, CAN_FLASH_HOST_STATUS_OK);
@@ -352,6 +349,26 @@ static can_flash_host_status_t app_frame(can_flash_host_t *h, uint16_t reply_id,
             return f->dlc == CAN_FLASH_HOST_DLC ? CAN_FLASH_HOST_STATUS_OK : CAN_FLASH_HOST_STATUS_PROTOCOL;
         }
     }
+}
+
+_Static_assert(DFU_CONFIG_STR_MAX == CAN_UPDATE_TEXT_FIELD_SIZE &&
+               SERIAL_RECORD_STR_MAX == CAN_UPDATE_TEXT_FIELD_SIZE,
+               "an INFO name and a unit serial are each read through text_field");
+
+/* The four field frames of an INFO or SERIAL reply, after its header, into field. They carry
+ * no sequence numbers, so they are taken in order on reply_id until the attempt deadline;
+ * app_frame skips the frames of other traffic in between. Anything but OK leaves the field
+ * incomplete: TIMEOUT, PROTOCOL (a frame on reply_id that is not DLC 8) or TRANSPORT. */
+static can_flash_host_status_t text_field(can_flash_host_t *h, uint16_t reply_id, uint32_t start,
+                                          uint32_t timeout, char field[CAN_UPDATE_TEXT_FIELD_SIZE])
+{
+    for (uint32_t off = 0u; off < CAN_UPDATE_TEXT_FIELD_SIZE; off += CAN_FLASH_HOST_DLC) {
+        can_flash_host_frame_t f;
+        const can_flash_host_status_t status = app_frame(h, reply_id, start, timeout, &f);
+        if (status != CAN_FLASH_HOST_STATUS_OK) { return status; }
+        memcpy(&field[off], f.data, CAN_FLASH_HOST_DLC);
+    }
+    return CAN_FLASH_HOST_STATUS_OK;
 }
 
 /* The 8 APP_INFO body frames after an accepted header, then the codec's
@@ -553,14 +570,9 @@ static can_flash_host_status_t serial_probe(can_flash_host_t *h, uint16_t cmd_id
             break;
         }
         can_flash_host_serial_t found = { .known = true, .serial_len = f.data[2] };
-        uint32_t off;
-        for (off = 0u; off < SERIAL_RECORD_STR_MAX; off += CAN_FLASH_HOST_DLC) {
-            const can_flash_host_io_t io = h->receive(h->user, &f, scan ? remaining(h, start, timeout) : timeout);
-            if (io == CAN_FLASH_HOST_IO_ERROR) { return outcome(h, CAN_FLASH_HOST_STATUS_TRANSPORT); }
-            if (io != CAN_FLASH_HOST_IO_OK || !data_frame(&f) || f.id != reply_id) { break; }
-            memcpy(&found.serial[off], f.data, CAN_FLASH_HOST_DLC);
-        }
-        if (off != SERIAL_RECORD_STR_MAX || found.serial_len > SERIAL_RECORD_STR_MAX) { continue; }
+        const can_flash_host_status_t body = text_field(h, reply_id, start, timeout, found.serial);
+        if (body == CAN_FLASH_HOST_STATUS_TRANSPORT) { return body; }
+        if (body != CAN_FLASH_HOST_STATUS_OK || found.serial_len > SERIAL_RECORD_STR_MAX) { continue; }
         /* The frames carry no sequence numbers: a serial byte that is not printable ASCII (the
          * record's own rule) or non-zero padding means a lost or foreign frame, and such text
          * must never reach a caller's terminal or JSON. */

@@ -5,6 +5,8 @@
  * Implementation notes: every slot access goes through the injected HAL. The slot is handed to
  * the target for acceptance only after its read-back CRC matches VERIFY, and made bootable only
  * on GO, so an interrupted update always leaves the device coming back up in the updater.
+ * The INFO / SERIAL reply header has the ACK/NAK frame's layout, so
+ * can_update_encode_text_reply builds it with make_reply.
  *
  * @see     can_update.h, test_can_update.c
  */
@@ -323,4 +325,22 @@ bool can_update_handle_frame(can_update_state_t *st, uint32_t id, uint8_t dlc,
 bool can_update_transfer_in_flight(const can_update_state_t *st)
 {
     return st->phase == CAN_UPDATE_PHASE_TRANSFER;
+}
+
+_Static_assert(CAN_UPDATE_TEXT_REPLY_SIZE == 8u + CAN_UPDATE_TEXT_FIELD_SIZE,
+               "a text reply is one header frame plus the text field");
+
+void can_update_encode_text_reply(uint8_t cmd, const uint8_t *text,
+                                  uint8_t text_len,
+                                  uint8_t reply[CAN_UPDATE_TEXT_REPLY_SIZE])
+{
+    if (text_len > CAN_UPDATE_TEXT_FIELD_SIZE) {
+        text_len = 0u;
+    }
+
+    (void)make_reply(reply, cmd, text_len, CAN_UPDATE_PROTOCOL_VERSION);
+    memset(&reply[8], CAN_UPDATE_TEXT_PAD_BYTE, CAN_UPDATE_TEXT_FIELD_SIZE);
+    if (text_len != 0u) {
+        memcpy(&reply[8], text, text_len);
+    }
 }

@@ -13,7 +13,8 @@
  *               ESP-IDF OTA API, the INFO and SERIAL replies, CAN IDs, board profile and unit
  *               serial record from `cancfg`, the updater's GPIO-driver HAL for i2c_bitbang and
  *               the 1 s safe-write cadence.
- * Not here:     The protocol itself (can_update.h); the serial record layout
+ * Not here:     The protocol itself and the INFO / SERIAL reply layout (can_update.h); the
+ *               serial record layout
  *               (serial_record.h); the recovery-counter decision
  *               (node_updater/bootloader_components/main/boot.c); the I2C sequence
  *               (i2c_bitbang.h).
@@ -422,31 +423,19 @@ static uint32_t service_safe_writes(uint32_t idle_ms)
  * CAN service
  * ----------------------------------------------------------------------------- */
 
-_Static_assert(SERIAL_RECORD_STR_MAX == DFU_CONFIG_STR_MAX,
-               "INFO and SERIAL share one 32-byte reply field");
+_Static_assert(DFU_CONFIG_STR_MAX == CAN_UPDATE_TEXT_FIELD_SIZE &&
+               SERIAL_RECORD_STR_MAX == CAN_UPDATE_TEXT_FIELD_SIZE,
+               "an INFO name and a unit serial each fill the reply's text field at most");
 
-/* The 5-frame reply INFO and SERIAL share: header frame {0x79, cmd, text_len,
- * protocol_version, 0xFF x4}, then the 32-byte text field in four frames,
- * 0x00-padded past text_len (<= 32; no text -> text_len 0, all zeros).
- * Answered here because the engine emits one reply per frame. */
+/* The 5-frame reply INFO and SERIAL share (layout: can_update_encode_text_reply).
+ * Sent from here because the engine emits one reply per frame. */
 static void send_text_reply(uint8_t cmd, const char *text, uint8_t text_len)
 {
-    uint8_t field[DFU_CONFIG_STR_MAX];
-    memset(field, 0x00, sizeof(field));
-    if (text_len != 0u) {
-        memcpy(field, text, text_len);
-    }
+    uint8_t reply[CAN_UPDATE_TEXT_REPLY_SIZE];
+    can_update_encode_text_reply(cmd, (const uint8_t *)text, text_len, reply);
 
-    uint8_t header[8];
-    header[0] = CAN_UPDATE_REPLY_MARKER;
-    header[1] = cmd;
-    header[2] = text_len;
-    header[3] = CAN_UPDATE_PROTOCOL_VERSION;
-    memset(&header[4], CAN_UPDATE_FILL_BYTE, 4u);
-    (void)can_link_send(s_reply_id, header);  /* host retries the query on loss */
-
-    for (uint32_t off = 0u; off < sizeof(field); off += 8u) {
-        (void)can_link_send(s_reply_id, &field[off]);
+    for (uint32_t off = 0u; off < sizeof(reply); off += 8u) {
+        (void)can_link_send(s_reply_id, &reply[off]);  /* host retries the query on loss */
     }
 }
 

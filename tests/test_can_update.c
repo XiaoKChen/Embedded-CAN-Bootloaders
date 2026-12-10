@@ -7,9 +7,11 @@
  *
  * Covers:       The happy path end-to-end (transfer -> read-back CRC -> commit -> activate on GO),
  *               every NAK path, window rewind after a seq gap, flash/read/commit/activate failure
- *               injection, the final short window, and per-device command-ID matching.
- * Not covered:  The ESP-IDF slot HAL (node_updater/main/main.c) and the INFO and SERIAL replies
- *               it sends (only that the engine itself NAKs both, session untouched).
+ *               injection, the final short window, per-device command-ID matching, and the
+ *               INFO / SERIAL reply encoding (golden frames at lengths 0, 10 and 32).
+ * Not covered:  The ESP-IDF slot HAL (node_updater/main/main.c) and its decision whether to
+ *               answer INFO and SERIAL (only that the engine itself NAKs both, session
+ *               untouched).
  *
  * @see     can_update.h, rules/testing.md
  */
@@ -704,6 +706,134 @@ static void test_transfer_in_flight_ends_with_a_session_restart(void)
     TEST_ASSERT_FALSE(can_update_transfer_in_flight(&s_state));
 }
 
+/* -----------------------------------------------------------------------------
+ * INFO / SERIAL reply encoding (can_update_encode_text_reply)
+ * ----------------------------------------------------------------------------- */
+static const uint8_t TEXT_10[] = "A7-000-IDU";
+static const uint8_t TEXT_32[] = "A7-999999-ODU-0123456789-ABCDEFG";
+
+static void test_text_reply_geometry_is_five_frames(void)
+{
+    TEST_ASSERT_EQUAL_UINT32(32u, CAN_UPDATE_TEXT_FIELD_SIZE);
+    TEST_ASSERT_EQUAL_UINT32(5u, CAN_UPDATE_TEXT_REPLY_FRAMES);
+    TEST_ASSERT_EQUAL_UINT32(40u, CAN_UPDATE_TEXT_REPLY_SIZE);
+    TEST_ASSERT_EQUAL_UINT32(10u, sizeof(TEXT_10) - 1u);
+    TEST_ASSERT_EQUAL_UINT32(32u, sizeof(TEXT_32) - 1u);
+}
+
+/* Encode into a buffer pre-filled with a value no reply byte takes here, and compare all 40
+ * bytes with the frames as they go on the bus. */
+static void assert_golden_text_reply(uint8_t cmd, const uint8_t *text, uint8_t text_len,
+                                     const uint8_t golden[5][8])
+{
+    uint8_t reply[CAN_UPDATE_TEXT_REPLY_SIZE];
+
+    memset(reply, 0xA5, sizeof(reply));
+    can_update_encode_text_reply(cmd, text, text_len, reply);
+    for (uint32_t frame = 0u; frame < 5u; frame++) {
+        TEST_ASSERT_EQUAL_HEX8_ARRAY(golden[frame], &reply[frame * 8u], 8u);
+    }
+}
+
+/* No text: length 0 and 32 zero bytes, with the query's own command echoed. */
+static void test_text_reply_golden_frames_length_0(void)
+{
+    static const uint8_t info[5][8] = {
+        {0x79, 0x07, 0x00, 0x01, 0xFF, 0xFF, 0xFF, 0xFF},
+        {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+        {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+        {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+        {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+    };
+    static const uint8_t serial[5][8] = {
+        {0x79, 0x0B, 0x00, 0x01, 0xFF, 0xFF, 0xFF, 0xFF},
+        {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+        {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+        {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+        {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+    };
+    assert_golden_text_reply(CAN_UPDATE_CMD_INFO, NULL, 0u, info);
+    assert_golden_text_reply(CAN_UPDATE_CMD_SERIAL, NULL, 0u, serial);
+}
+
+static void test_text_reply_golden_frames_length_10(void)
+{
+    static const uint8_t info[5][8] = {
+        {0x79, 0x07, 0x0A, 0x01, 0xFF, 0xFF, 0xFF, 0xFF},
+        {'A',  '7',  '-',  '0',  '0',  '0',  '-',  'I'},
+        {'D',  'U',  0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+        {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+        {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+    };
+    static const uint8_t serial[5][8] = {
+        {0x79, 0x0B, 0x0A, 0x01, 0xFF, 0xFF, 0xFF, 0xFF},
+        {'A',  '7',  '-',  '0',  '0',  '0',  '-',  'I'},
+        {'D',  'U',  0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+        {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+        {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+    };
+    assert_golden_text_reply(CAN_UPDATE_CMD_INFO, TEXT_10, 10u, info);
+    assert_golden_text_reply(CAN_UPDATE_CMD_SERIAL, TEXT_10, 10u, serial);
+}
+
+/* A 32-character text fills the field exactly: no padding. */
+static void test_text_reply_golden_frames_length_32(void)
+{
+    static const uint8_t info[5][8] = {
+        {0x79, 0x07, 0x20, 0x01, 0xFF, 0xFF, 0xFF, 0xFF},
+        {'A',  '7',  '-',  '9',  '9',  '9',  '9',  '9'},
+        {'9',  '-',  'O',  'D',  'U',  '-',  '0',  '1'},
+        {'2',  '3',  '4',  '5',  '6',  '7',  '8',  '9'},
+        {'-',  'A',  'B',  'C',  'D',  'E',  'F',  'G'},
+    };
+    static const uint8_t serial[5][8] = {
+        {0x79, 0x0B, 0x20, 0x01, 0xFF, 0xFF, 0xFF, 0xFF},
+        {'A',  '7',  '-',  '9',  '9',  '9',  '9',  '9'},
+        {'9',  '-',  'O',  'D',  'U',  '-',  '0',  '1'},
+        {'2',  '3',  '4',  '5',  '6',  '7',  '8',  '9'},
+        {'-',  'A',  'B',  'C',  'D',  'E',  'F',  'G'},
+    };
+    assert_golden_text_reply(CAN_UPDATE_CMD_INFO, TEXT_32, 32u, info);
+    assert_golden_text_reply(CAN_UPDATE_CMD_SERIAL, TEXT_32, 32u, serial);
+}
+
+/* Nothing is written past the 40 reply bytes, whatever the length. */
+static void test_text_reply_stays_inside_the_reply(void)
+{
+    static const uint8_t lengths[] = { 0u, 10u, 32u };
+    uint8_t guarded[CAN_UPDATE_TEXT_REPLY_SIZE + 8u];
+
+    for (uint32_t i = 0u; i < sizeof(lengths); i++) {
+        memset(guarded, 0xA5, sizeof(guarded));
+        can_update_encode_text_reply(CAN_UPDATE_CMD_SERIAL, TEXT_32, lengths[i], guarded);
+        for (uint32_t b = CAN_UPDATE_TEXT_REPLY_SIZE; b < sizeof(guarded); b++) {
+            TEST_ASSERT_EQUAL_HEX8(0xA5u, guarded[b]);
+        }
+    }
+}
+
+/* A length the field cannot hold is "no text", never a copy past the field. */
+static void test_text_reply_length_over_the_field_encodes_no_text(void)
+{
+    static const uint8_t no_text_header[8] = {0x79, 0x0B, 0x00, 0x01, 0xFF, 0xFF, 0xFF, 0xFF};
+    static const uint8_t too_long[] = { 33u, 64u, 255u };
+    uint8_t oversized[255];
+    uint8_t guarded[CAN_UPDATE_TEXT_REPLY_SIZE + 8u];
+
+    memset(oversized, 'X', sizeof(oversized));
+    for (uint32_t i = 0u; i < sizeof(too_long); i++) {
+        memset(guarded, 0xA5, sizeof(guarded));
+        can_update_encode_text_reply(CAN_UPDATE_CMD_SERIAL, oversized, too_long[i], guarded);
+        TEST_ASSERT_EQUAL_HEX8_ARRAY(no_text_header, guarded, 8u);
+        for (uint32_t b = 8u; b < CAN_UPDATE_TEXT_REPLY_SIZE; b++) {
+            TEST_ASSERT_EQUAL_HEX8(0x00u, guarded[b]);
+        }
+        for (uint32_t b = CAN_UPDATE_TEXT_REPLY_SIZE; b < sizeof(guarded); b++) {
+            TEST_ASSERT_EQUAL_HEX8(0xA5u, guarded[b]);
+        }
+    }
+}
+
 /* Adding 0x0B left its neighbours alone: 0x08/0x09 keep their byte-exact unknown-command NAK
  * and 0x0A still releases the node, also right after a SERIAL query. */
 static void test_serial_opcode_leaves_app_control_and_exit_unchanged(void)
@@ -929,6 +1059,12 @@ int main(void)
     RUN_TEST(test_serial_query_does_not_disturb_a_session);
     RUN_TEST(test_transfer_is_in_flight_only_while_data_is_outstanding);
     RUN_TEST(test_transfer_in_flight_ends_with_a_session_restart);
+    RUN_TEST(test_text_reply_geometry_is_five_frames);
+    RUN_TEST(test_text_reply_golden_frames_length_0);
+    RUN_TEST(test_text_reply_golden_frames_length_10);
+    RUN_TEST(test_text_reply_golden_frames_length_32);
+    RUN_TEST(test_text_reply_stays_inside_the_reply);
+    RUN_TEST(test_text_reply_length_over_the_field_encodes_no_text);
     RUN_TEST(test_serial_opcode_leaves_app_control_and_exit_unchanged);
     RUN_TEST(test_exit_updater_acks_clears_counters_and_requests_exit);
     RUN_TEST(test_exit_updater_without_bootable_app_naks_no_app_and_stays_parked);

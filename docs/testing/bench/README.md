@@ -6,21 +6,23 @@ boards, open serial ports, or run these tests. HTTP is trusted-LAN-only.
 
 | Guide | Tests | Brain runs | History |
 |---|---|---|---|
-| [node-updater.md](node-updater.md) | existing 4 MB node CAN test plus **not-yet-run** one-updater board-profile/USB checklist for ODU and IDU | SLCAN bridge (or USB-CAN adapter) | Phase 0, #2, #3; #20 pending |
+| [node-updater.md](node-updater.md) | existing 4 MB node CAN test plus the **partly run** one-updater board-profile/USB/unit-serial checklist for ODU and IDU | SLCAN bridge (or USB-CAN adapter) | Phase 0, #2, #3; #20 and #63 partly pending |
 | [brain-ota.md](brain-ota.md) | the brain updating itself over Ethernet | `brain_ota` | #5 |
 | [brain-can-flash.md](brain-can-flash.md) | the brain flashing a parked node over CAN (`/node/scan`, `/node/flash`) | `brain_ota` | Phase 2, #8 |
 | [node-recovery.md](node-recovery.md) | crash-loop and brain-forced node recovery | `brain_ota` | Phase 3, #9 |
 | [update-package.md](update-package.md) | brain-first update package and resumable node relay | `brain_ota` | Phase 5, #10 |
 | [node-app.md](node-app.md) | the reference node app, parked over CAN without GPIO3 | `brain_ota` | Phase 6, #11 |
 
-## Issue #20: pending bench validation
+## Issues #20 and #63: partly pending bench validation
 
-The [new checklist](node-updater.md#one-updater-board-profile-and-usb-checklist-not-yet-run)
-checks the shared bootloader/updater on both flash layouts, profile GPIOs,
-held-pin TWAI fallback, provisioned CDC identity and 1200-baud touch. **It
-has not been run.** Existing pass notes elsewhere cover earlier firmware,
-not this board-profile/USB change. Do not treat a host-test or build result
-as a hardware pass.
+The [one-updater checklist](node-updater.md#one-updater-board-profile-and-usb-checklist)
+checks the shared bootloader/updater on the SOLO flash layouts, profile GPIOs,
+held-pin TWAI fallback, provisioned CDC identity, 1200-baud touch and the
+unit serial. **It is only partly run:** provisioning, USB enumeration without a
+unit serial, the 1200-baud touch, the ODU app and the boot counter passed on
+2026-10-19/20; the rest is open, including every unit-serial item (#63). Each
+item records its own result. Do not treat a host-test or build result as a
+hardware pass.
 
 ## Common setup
 

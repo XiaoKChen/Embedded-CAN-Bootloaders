@@ -223,7 +223,7 @@ static uint32_t service_safe_writes(uint32_t idle_ms);
  * pass the bootloader's own image check, else the restart would just land back here. The verify
  * of a 1.75 MB slot takes a moment: the task watchdog and the I2C safe writes are serviced
  * around it, and a repeat within EXIT_VERIFY_RETRY_MS of a refusal is refused without verifying
- * again. Static storage keeps the 3.5 KB main stack free. */
+ * again. Static storage keeps these large locals off the main task stack. */
 static bool selected_app_bootable(void)
 {
     static ota_select_entry_t entries[OTA_SELECT_ENTRY_COUNT];

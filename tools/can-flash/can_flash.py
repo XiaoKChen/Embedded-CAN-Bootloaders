@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host-side CAN flashing tool for the Arduino UNO R4 Minima CAN bootloader.
+"""Host-side CAN flashing tool for the ESP32-S3 CAN updater (node_updater/).
 
 Streams a .bin application image to the bootloader over classic CAN 2.0B
 (11-bit IDs, DLC 8) using the CAN Update Protocol v1:
@@ -974,7 +974,7 @@ class FakeBootloader(threading.Thread):
 
     def __init__(self, channel, id_host, id_boot,
                  slot_size=EXPECTED_SLOT_SIZE, drop_frame=SELFTEST_DROP_FRAME,
-                 name="UNO R4 Minima", serial=None):
+                 name="ESP32-S3 CAN updater", serial=None):
         super().__init__(name="fake-bootloader", daemon=True)
         self.bus = can.Bus(interface="virtual", channel=channel)
         self.bus.set_filters([{"can_id": id_host, "can_mask": 0x7FF, "extended": False}])
@@ -1645,10 +1645,10 @@ class BinPickerScreen(ModalScreen):
 
 
 class FlasherApp(App):
-    """Flash a .bin over CAN to the UNO R4 Minima bootloader (Protocol v1)."""
+    """Flash a .bin over CAN to the ESP32-S3 CAN updater (Protocol v1)."""
 
     TITLE = "CAN Flasher"
-    SUB_TITLE = "UNO R4 Minima CAN bootloader  -  Protocol v1"
+    SUB_TITLE = "ESP32-S3 CAN updater  -  Protocol v1"
 
     CSS = """
     Screen { background: $surface; }
@@ -1942,7 +1942,7 @@ def _int_any_base(text):
 def parse_args(argv):
     parser = argparse.ArgumentParser(
         description="Flash a .bin application image over CAN to the "
-                    "UNO R4 Minima CAN bootloader (protocol v1).",
+                    "ESP32-S3 CAN updater (protocol v1).",
         epilog="Examples:  %(prog)s app.bin --interface slcan --channel COM5 | "
                "%(prog)s app.bin --interface socketcan --channel can0 | "
                "%(prog)s --selftest")

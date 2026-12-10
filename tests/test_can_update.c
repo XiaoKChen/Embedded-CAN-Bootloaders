@@ -10,8 +10,8 @@
  *               injection, the final short window, per-device command-ID matching, and the
  *               INFO / SERIAL reply encoding (golden frames at lengths 0, 10 and 32).
  * Not covered:  The ESP-IDF slot HAL (node_updater/main/main.c) and its decision whether to
- *               answer INFO and SERIAL (only that the engine itself NAKs both, session
- *               untouched).
+ *               answer INFO and SERIAL, including the 2 s quiet time after DATA (only that the
+ *               engine itself NAKs both, session untouched).
  *
  * @see     can_update.h, rules/testing.md
  */
@@ -670,42 +670,6 @@ static void test_serial_query_does_not_disturb_a_session(void)
     TEST_ASSERT_EQUAL_HEX8_ARRAY(s_image, s_slot, TEST_IMAGE_SIZE);
 }
 
-/* The updater stays silent to SERIAL exactly while DATA windows are in flight: from the ERASE
- * ACK until the last image byte is programmed, and in no other phase. */
-static void test_transfer_is_in_flight_only_while_data_is_outstanding(void)
-{
-    TEST_ASSERT_FALSE(can_update_transfer_in_flight(&s_state));  /* IDLE        */
-    TEST_ASSERT_TRUE(send_cmd(CAN_UPDATE_CMD_HELLO, CAN_UPDATE_PROTOCOL_VERSION, false, 0u));
-    TEST_ASSERT_FALSE(can_update_transfer_in_flight(&s_state));  /* GREETED     */
-    TEST_ASSERT_TRUE(send_cmd(CAN_UPDATE_CMD_SIZE, 0xFFu, true, TEST_IMAGE_SIZE));
-    TEST_ASSERT_FALSE(can_update_transfer_in_flight(&s_state));  /* SIZED       */
-
-    enter_transfer_phase();
-    TEST_ASSERT_TRUE(can_update_transfer_in_flight(&s_state));   /* TRANSFER    */
-    stream_block(0u);
-    TEST_ASSERT_TRUE(can_update_transfer_in_flight(&s_state));   /* mid-image   */
-    TEST_ASSERT_TRUE(send_cmd(CAN_UPDATE_CMD_SERIAL, 0xFFu, false, 0u));
-    TEST_ASSERT_TRUE(can_update_transfer_in_flight(&s_state));   /* a query changes nothing */
-    stream_block(CAN_UPDATE_WINDOW_SIZE);
-    stream_block(2u * CAN_UPDATE_WINDOW_SIZE);
-    TEST_ASSERT_FALSE(can_update_transfer_in_flight(&s_state));  /* TRANSFERRED */
-    verify_good_crc();
-    assert_reply(CAN_UPDATE_CMD_VERIFY, CAN_UPDATE_OK, 0u);
-    TEST_ASSERT_FALSE(can_update_transfer_in_flight(&s_state));  /* VERIFIED    */
-    TEST_ASSERT_TRUE(send_cmd(CAN_UPDATE_CMD_GO, 0xFFu, false, 0u));
-    TEST_ASSERT_FALSE(can_update_transfer_in_flight(&s_state));  /* after GO    */
-}
-
-/* A session stranded mid-transfer is silent to SERIAL only until something ends it. */
-static void test_transfer_in_flight_ends_with_a_session_restart(void)
-{
-    enter_transfer_phase();
-    stream_block(0u);
-    TEST_ASSERT_TRUE(can_update_transfer_in_flight(&s_state));
-    TEST_ASSERT_TRUE(send_cmd(CAN_UPDATE_CMD_HELLO, CAN_UPDATE_PROTOCOL_VERSION, false, 0u));
-    TEST_ASSERT_FALSE(can_update_transfer_in_flight(&s_state));
-}
-
 /* The integration layer answers SERIAL only at DLC 8 and hands a shorter 0x0B frame to the
  * engine, which NAKs it as malformed like any other frame, session untouched. */
 static void test_short_serial_frame_naks_as_malformed(void)
@@ -1078,8 +1042,6 @@ int main(void)
     RUN_TEST(test_custom_cmd_id_is_matched_and_default_ignored);
     RUN_TEST(test_app_control_opcodes_naked_in_every_phase);
     RUN_TEST(test_serial_query_does_not_disturb_a_session);
-    RUN_TEST(test_transfer_is_in_flight_only_while_data_is_outstanding);
-    RUN_TEST(test_transfer_in_flight_ends_with_a_session_restart);
     RUN_TEST(test_short_serial_frame_naks_as_malformed);
     RUN_TEST(test_text_reply_geometry_is_five_frames);
     RUN_TEST(test_text_reply_golden_frames_length_0);

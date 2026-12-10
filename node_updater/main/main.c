@@ -10,9 +10,9 @@
  * (names and, when provisioned, the unit serial), with a 1200-baud ROM-download exit.
  *
  * Owns:         The slot HAL of the shared pure-logic engine (src/boot/can_update.c) over the
- *               ESP-IDF OTA API, the INFO and SERIAL replies, CAN IDs, board profile and unit
- *               serial record from `cancfg`, the updater's GPIO-driver HAL for i2c_bitbang and
- *               the 1 s safe-write cadence.
+ *               ESP-IDF OTA API, answering INFO and SERIAL (and SERIAL's quiet time after DATA),
+ *               CAN IDs, board profile and unit serial record from `cancfg`, the updater's
+ *               GPIO-driver HAL for i2c_bitbang and the 1 s safe-write cadence.
  * Not here:     The protocol itself and the INFO / SERIAL reply layout (can_update.h); the
  *               serial record layout
  *               (serial_record.h); the recovery-counter decision
@@ -100,6 +100,10 @@
                                            * without another image verify              */
 #define SAFE_WRITE_PERIOD_MS       1000u  /* re-arm a re-powered output chip well before
                                            * the EMC2305's 4 s power-up watchdog       */
+#define SERIAL_QUIET_AFTER_DATA_MS 2000u  /* no SERIAL reply this long after a DATA frame
+                                           * or the ERASE ACK: far longer than the pause
+                                           * between two windows of a live transfer, short
+                                           * enough that an abandoned one frees SERIAL  */
 
 static const char *TAG = "can_updater";
 
@@ -123,6 +127,8 @@ static can_update_hal_t   s_hal;
 static can_update_state_t s_engine;
 static bool               s_i2c_ready;      /* I2C pins configured for safe writes */
 static TickType_t         s_last_safe_write;
+static bool               s_transfer_seen;  /* s_last_transfer_tick holds a real tick */
+static TickType_t         s_last_transfer_tick;  /* last DATA frame or ERASE ACK    */
 
 
 /* -----------------------------------------------------------------------------
@@ -467,6 +473,15 @@ static void serve_serial(void)
     send_text_reply(CAN_UPDATE_CMD_SERIAL, serial, serial_len);
 }
 
+/* True for SERIAL_QUIET_AFTER_DATA_MS after the last DATA frame or ERASE ACK. The flag keeps
+ * the first seconds after boot, when the tick count is still below that, from looking like a
+ * transfer. */
+static bool transfer_recently_active(void)
+{
+    return s_transfer_seen &&
+           (xTaskGetTickCount() - s_last_transfer_tick) < pdMS_TO_TICKS(SERIAL_QUIET_AFTER_DATA_MS);
+}
+
 static bool bring_up_link(void)
 {
     const uint64_t held_low_mask = s_profile.hold_low_mask;
@@ -519,7 +534,8 @@ static void serve_can_forever(void)
         }
 
         /* INFO and SERIAL bypass the engine and leave the session state untouched. No timer
-         * keeps a session alive here, so neither can hold a stranded one open. */
+         * keeps a session alive here, so neither can hold a stranded one open. INFO answers
+         * in every phase, as existing hosts expect (can_update.h). */
         if (id == s_cmd_id && data[0] == CAN_UPDATE_CMD_INFO) {
             serve_info();
             continue;
@@ -529,17 +545,28 @@ static void serve_can_forever(void)
             /* Silent while DATA windows are in flight: five more frames in the 8-deep TX queue
              * can fill it while the host's back-to-back DATA wins arbitration, and a full queue
              * blocks this loop (CAN_LINK_TX_WAIT_MS per frame) long enough to overflow the RX
-             * queue. The host reads the silence as "serial unknown". */
-            if (!can_update_transfer_in_flight(&s_engine)) {
+             * queue. The host reads the silence as "serial unknown". Gated on how recently
+             * DATA arrived, not on the session phase: nothing here ends an abandoned transfer,
+             * and a host may still resend its last window after the final image byte. */
+            if (!transfer_recently_active()) {
                 serve_serial();
             }
-            continue;
+            continue;  /* never refreshes s_last_transfer_tick: SERIAL is not session activity */
         }
 
+        const bool was_in_transfer = (s_engine.phase == CAN_UPDATE_PHASE_TRANSFER);
         uint8_t reply[8];
         can_update_action_t action = CAN_UPDATE_ACTION_NONE;
         if (can_update_handle_frame(&s_engine, id, dlc, data, reply, &action)) {
             (void)can_link_send(s_reply_id, reply);  /* host retries on loss */
+        }
+        /* Stamped after the engine returns, so a window's flash write does not use up the
+         * quiet time. ERASE acknowledged counts too: the first DATA frame follows at once. */
+        if (id == s_cmd_id &&
+            (data[0] == CAN_UPDATE_CMD_DATA ||
+             (!was_in_transfer && s_engine.phase == CAN_UPDATE_PHASE_TRANSFER))) {
+            s_transfer_seen      = true;
+            s_last_transfer_tick = xTaskGetTickCount();
         }
         if (action == CAN_UPDATE_ACTION_RESET || action == CAN_UPDATE_ACTION_EXIT) {
             /* GO: the boot partition is already switched (slot_activate). EXIT_UPDATER:

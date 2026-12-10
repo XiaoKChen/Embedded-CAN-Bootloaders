@@ -322,11 +322,6 @@ bool can_update_handle_frame(can_update_state_t *st, uint32_t id, uint8_t dlc,
     return make_reply(reply_data, cmd, CAN_UPDATE_ERR_STATE, 0u);
 }
 
-bool can_update_transfer_in_flight(const can_update_state_t *st)
-{
-    return st->phase == CAN_UPDATE_PHASE_TRANSFER;
-}
-
 _Static_assert(CAN_UPDATE_TEXT_REPLY_SIZE == 8u + CAN_UPDATE_TEXT_FIELD_SIZE,
                "a text reply is one header frame plus the text field");
 

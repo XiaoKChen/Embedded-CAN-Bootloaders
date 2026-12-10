@@ -114,9 +114,17 @@
  *   last-frame timestamp or a stay-in-updater timer, or a master polling serials could hold a
  *   stranded session open. (This engine keeps no clock; an integration layer that does must
  *   leave it alone for 0x0B.)
- *   While a transfer is in flight (can_update_transfer_in_flight) the updater stays silent to
- *   SERIAL, so the 5-frame reply can neither delay nor crowd out a DATA window; the host reads
- *   the silence as "serial unknown" and asks again later.
+ *   A device may stay silent to SERIAL while a transfer is in flight, so the 5-frame reply can
+ *   neither delay nor crowd out a DATA window; the host reads the silence as "serial unknown"
+ *   and asks again later. The rule needs a clock, so it is the integration layer's: the
+ *   ESP32-S3 updater is silent for 2 s after each DATA frame and after the ERASE ACK, in
+ *   whatever phase, and answers at any other time. An abandoned transfer therefore silences
+ *   SERIAL for 2 s, not until the next HELLO.
+ *   That protection is SERIAL's only. INFO keeps answering in every phase, also between DATA
+ *   frames, on purpose: existing hosts depend on it. So do not scan or query a bus while
+ *   another master is flashing on it: a query on a command ID that master is streaming DATA on
+ *   collides with its frames (same ID, different data: bit errors), and an INFO reply can crowd
+ *   out DATA; both end in window rewinds.
  *
  * Session restart: HELLO is additionally accepted in ANY phase and resets the
  * session (documented deviation for host-retry robustness; every other
@@ -313,13 +321,6 @@ void can_update_init(can_update_state_t *st, const can_update_hal_t *hal,
 bool can_update_handle_frame(can_update_state_t *st, uint32_t id, uint8_t dlc,
                              const uint8_t data[8], uint8_t reply_data[8],
                              can_update_action_t *out_action);
-
-/**
- * True while a firmware transfer is in flight: ERASE accepted and image bytes
- * still outstanding, the phase in which DATA windows arrive back to back. The
- * integration layer does not answer SERIAL then.
- */
-bool can_update_transfer_in_flight(const can_update_state_t *st);
 
 /**
  * Encode the 5-frame reply to a text query (INFO or SERIAL). This is the

@@ -126,8 +126,8 @@ typedef struct {
 
 /* A parked updater's unit serial (SERIAL, 0x0B). known is false when the updater did not give
  * the complete, valid v1 reply: it predates SERIAL (unknown-command NAK), stayed silent (as it
- * does while a firmware transfer is in flight), or the burst was short or malformed. known with
- * serial_len 0 means "no serial provisioned". */
+ * does for 2 s after each DATA frame and after the ERASE ACK of a firmware transfer), or the
+ * burst was short or malformed. known with serial_len 0 means "no serial provisioned". */
 typedef struct {
     bool known;
     uint8_t serial_len;

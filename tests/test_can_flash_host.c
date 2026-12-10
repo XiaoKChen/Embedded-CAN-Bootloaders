@@ -6,15 +6,18 @@
  * A node is either parked (the real can_update engine, plus INFO and, when s_serial_aware, SERIAL)
  * or running its app (s_app_mode: answers only APP_INFO / ENTER_UPDATER through the same
  * app_control codec as examples/node_app; ENTER "restarts" it into the updater). A parked node
- * that is not serial-aware is an older updater: the real engine NAKs SERIAL as unknown.
+ * that is not serial-aware is an older updater: the real engine NAKs SERIAL as unknown. A
+ * serial-aware one is silent to SERIAL for SERIAL_QUIET_MS after a DATA frame or the ERASE ACK,
+ * the rule of node_updater/main/main.c restated here on the fake clock.
  *
  * Covers:       Clean multi-window flashes; lost, dropped and duplicate frames and ACKs;
  *               sequence wrap and rewind; clock wrap; CRC, size and image rejection; flash
  *               failure retry; INFO, scan and discovery (mixed apps and updaters, capacity,
  *               foreign frames); APP_INFO and ENTER_UPDATER outcomes; the SERIAL query (present,
  *               none, legacy NAK, silence, short and shifted bursts, non-printable bytes, an
- *               updater silent mid-transfer, in discovery); transport errors.
- * Not covered:  Real TWAI timing and bus-off (can_link, the bench tests).
+ *               updater silent after DATA, in discovery); transport errors.
+ * Not covered:  Real TWAI timing and bus-off (can_link, the bench tests); the updater's own
+ *               SERIAL gate in main.c (only the copy of its rule in this file's fake node).
  *
  * @see     can_flash_host.h, can_update.h, app_control.h, rules/testing.md
  */
@@ -52,6 +55,9 @@ static bool s_serial_aware[NODES_MAX];
 static char s_serials[NODES_MAX][SERIAL_RECORD_STR_MAX + 1u];
 static uint8_t s_serial_len[NODES_MAX];
 static uint32_t s_serial_drop_frame;
+#define SERIAL_QUIET_MS 2000u  /* node_updater/main/main.c SERIAL_QUIET_AFTER_DATA_MS */
+static bool s_transfer_seen[NODES_MAX];
+static uint32_t s_transfer_at[NODES_MAX];  /* s_now at the last DATA frame or ERASE ACK */
 #define NOISE_ID 0x123u
 #define APP_VERSION "v2.4.1-node"
 #define APP_PROJECT "node_app"
@@ -158,7 +164,8 @@ static void dispatch(uint32_t node, const can_flash_host_frame_t *frame)
         return;
     }
     if (frame->data[0] == CAN_UPDATE_CMD_SERIAL && s_serial_aware[node]) {
-        if (can_update_transfer_in_flight(&s_nodes[node])) { return; }  /* as the updater: silent mid-transfer */
+        /* As the updater: silent while DATA is recent, and SERIAL itself is not activity. */
+        if (s_transfer_seen[node] && s_now - s_transfer_at[node] < SERIAL_QUIET_MS) { return; }
         const uint8_t header[8] = { CAN_UPDATE_REPLY_MARKER, CAN_UPDATE_CMD_SERIAL, s_serial_len[node],
                                     CAN_UPDATE_PROTOCOL_VERSION, 0xFFu, 0xFFu, 0xFFu, 0xFFu };
         for (uint32_t i = 0u; i <= SERIAL_RECORD_STR_MAX / CAN_FLASH_HOST_DLC; ++i) {
@@ -179,8 +186,14 @@ static void dispatch(uint32_t node, const can_flash_host_frame_t *frame)
     }
     uint8_t reply[8];
     can_update_action_t action;
+    const bool was_in_transfer = (s_nodes[node].phase == CAN_UPDATE_PHASE_TRANSFER);
     const bool replied = can_update_handle_frame(&s_nodes[node], frame->id, frame->dlc, frame->data,
                                                  reply, &action);
+    if (frame->data[0] == CAN_UPDATE_CMD_DATA ||
+        (!was_in_transfer && s_nodes[node].phase == CAN_UPDATE_PHASE_TRANSFER)) {
+        s_transfer_seen[node] = true;
+        s_transfer_at[node] = s_now;
+    }
     if (action == CAN_UPDATE_ACTION_EXIT) {
         s_app_mode[node] = true;  /* restart into the selected app, which never answers EXIT */
         s_app_silent_until = s_now + s_exit_boot_delay;
@@ -271,6 +284,8 @@ void setUp(void)
     memset(s_serials, 0, sizeof(s_serials));
     memset(s_serial_len, 0, sizeof(s_serial_len));
     s_serial_drop_frame = NO_FAULT;
+    memset(s_transfer_seen, 0, sizeof(s_transfer_seen));
+    memset(s_transfer_at, 0, sizeof(s_transfer_at));
     for (uint32_t i = 0u; i < SLOT_BYTES; ++i) { s_image[i] = (uint8_t)((i * 37u) ^ (i >> 8u)); }
     for (uint32_t i = 0u; i < NODES_MAX; ++i) { can_update_init(&s_nodes[i], &s_hal, s_cmd[i]); }
     s_host = (can_flash_host_t){ .send = bus_send, .receive = bus_receive,
@@ -952,30 +967,41 @@ static void test_serial_with_a_non_printable_byte_is_unknown(void)
     TEST_ASSERT_TRUE(serial.known);
     TEST_ASSERT_EQUAL_STRING(" S3 001/IDU_#7 (rev.B) ~!\"", serial.serial);
 }
-/* While DATA windows are in flight the updater does not answer SERIAL: the host reports the
- * serial as unknown, and the stranded session is exactly where it was (SERIAL is not activity). */
-static void test_serial_during_a_transfer_is_unknown_and_leaves_the_session(void)
+/* HELLO -> SIZE -> ERASE -> one DATA frame, then nothing: a transfer its host abandoned. */
+static void strand_mid_transfer(uint32_t node)
 {
     static const uint8_t hello[8] = { CAN_UPDATE_CMD_HELLO, CAN_UPDATE_PROTOCOL_VERSION, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
     static const uint8_t size[8]  = { CAN_UPDATE_CMD_SIZE, 0xFF, 0x00, 0x10, 0x00, 0x00, 0xFF, 0xFF };
     static const uint8_t erase[8] = { CAN_UPDATE_CMD_ERASE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
     static const uint8_t data[8]  = { CAN_UPDATE_CMD_DATA, 0x00, 1, 2, 3, 4, 5, 6 };
-    static can_update_state_t before;
     const uint8_t *const session[] = { hello, size, erase, data };
-    uint8_t reply[8];
-    can_update_action_t action;
+
+    for (uint32_t i = 0u; i < sizeof(session) / sizeof(session[0]); ++i) {
+        can_flash_host_frame_t frame = { .id = s_cmd[node], .dlc = CAN_FLASH_HOST_DLC };
+        memcpy(frame.data, session[i], sizeof(frame.data));
+        dispatch(node, &frame);
+    }
+    s_head = s_tail;  /* drop the ACKs */
+    TEST_ASSERT_EQUAL(CAN_UPDATE_PHASE_TRANSFER, s_nodes[node].phase);
+}
+/* The updater does not answer SERIAL while DATA is recent, so the first attempt runs out. No
+ * session timeout ends the abandoned transfer, yet the serial is not lost with it: the second
+ * attempt, 2 s after the last DATA frame, is answered, and the session is exactly where it was
+ * (SERIAL is not activity). */
+static void test_serial_after_an_abandoned_transfer_is_read_on_the_second_attempt(void)
+{
+    static can_update_state_t before;
 
     provision_serial(0u, "S3-001-IDU");
-    for (uint32_t i = 0u; i < sizeof(session) / sizeof(session[0]); ++i) {
-        (void)can_update_handle_frame(&s_nodes[0], s_cmd[0], CAN_FLASH_HOST_DLC, session[i], reply, &action);
-    }
-    TEST_ASSERT_EQUAL(CAN_UPDATE_PHASE_TRANSFER, s_nodes[0].phase);
+    strand_mid_transfer(0u);
     memcpy(&before, &s_nodes[0], sizeof(before));
 
     can_flash_host_serial_t serial;
     TEST_ASSERT_EQUAL(CAN_FLASH_HOST_STATUS_OK, query_serial(&serial));
-    TEST_ASSERT_FALSE(serial.known);
-    TEST_ASSERT_EQUAL_UINT32(CAN_FLASH_HOST_ATTEMPTS, s_commands[CAN_UPDATE_CMD_SERIAL]);
+    TEST_ASSERT_TRUE(serial.known);
+    TEST_ASSERT_EQUAL_STRING("S3-001-IDU", serial.serial);
+    TEST_ASSERT_EQUAL_UINT32(2u, s_commands[CAN_UPDATE_CMD_SERIAL]);
+    TEST_ASSERT_EQUAL_UINT32(CAN_FLASH_HOST_ACK_MS, s_now);
     TEST_ASSERT_EQUAL_MEMORY(&before, &s_nodes[0], sizeof(before));
 }
 static void test_serial_transport_error_and_invalid_args(void)
@@ -1026,6 +1052,33 @@ static void test_discover_reports_updater_serials(void)
     TEST_ASSERT_FALSE(found[4].serial.known);            /* legacy updater: NAK       */
     TEST_ASSERT_EQUAL_UINT32(3u, s_commands[CAN_UPDATE_CMD_SERIAL]);
     TEST_ASSERT_EQUAL_UINT32((38u - NODES_MAX) * CAN_FLASH_HOST_SCAN_MS, s_now);
+}
+/* A node that is receiving a transfer is still found and named (the engine NAKs APP_INFO and
+ * INFO is answered in every phase); only its serial is unknown, at the cost of the one window
+ * its silence lets run out. The probes leave its session alone. */
+static void test_discover_lists_an_updater_mid_transfer_without_its_serial(void)
+{
+    static can_update_state_t before;
+
+    mixed_bus();
+    provision_serial(2u, "S3-001-IDU");  /* 0x07: mid-transfer */
+    provision_serial(4u, "S3-002-ODU");  /* 0x701: idle        */
+    strand_mid_transfer(2u);
+    memcpy(&before, &s_nodes[2], sizeof(before));
+
+    can_flash_host_node_t found[NODES_MAX];
+    uint32_t count;
+    TEST_ASSERT_EQUAL(CAN_FLASH_HOST_STATUS_OK, discover(found, NODES_MAX, &count));
+    TEST_ASSERT_EQUAL_UINT32(NODES_MAX, count);
+    assert_mixed_found(found);
+    TEST_ASSERT_FALSE(found[1].serial.known);
+    TEST_ASSERT_EQUAL_UINT8(0u, found[1].serial.serial_len);
+    TEST_ASSERT_EQUAL_STRING("", found[1].serial.serial);
+    TEST_ASSERT_TRUE(found[2].serial.known);
+    TEST_ASSERT_EQUAL_STRING("S3-002-ODU", found[2].serial.serial);
+    TEST_ASSERT_EQUAL_UINT32(3u, s_commands[CAN_UPDATE_CMD_SERIAL]);  /* one try per updater */
+    TEST_ASSERT_EQUAL_UINT32((38u - NODES_MAX + 1u) * CAN_FLASH_HOST_SCAN_MS, s_now);
+    TEST_ASSERT_EQUAL_MEMORY(&before, &s_nodes[2], sizeof(before));
 }
 static void test_scan_still_lists_updaters_only(void)
 {
@@ -1115,9 +1168,10 @@ int main(int argc, char **argv)
     RUN_TEST(test_serial_malformed_dlc_is_unknown);
     RUN_TEST(test_serial_transport_error_and_invalid_args);
     RUN_TEST(test_serial_with_a_non_printable_byte_is_unknown);
-    RUN_TEST(test_serial_during_a_transfer_is_unknown_and_leaves_the_session);
+    RUN_TEST(test_serial_after_an_abandoned_transfer_is_read_on_the_second_attempt);
     RUN_TEST(test_serial_query_leaves_the_update_session_alone);
     RUN_TEST(test_discover_reports_updater_serials);
+    RUN_TEST(test_discover_lists_an_updater_mid_transfer_without_its_serial);
     RUN_TEST(test_scan_still_lists_updaters_only);
     return UNITY_END();
 }

@@ -6,8 +6,9 @@
  * hardware, mirrors test_dfu_config.c.
  *
  * Covers:       A valid record, the 32-char and empty boundaries, every rejection (length over
- *               the maximum, magic, version, crc), the erased and all-zero flash images, and the
- *               golden record shared with the provisioning tools.
+ *               the maximum, magic, version, crc, a serial byte that is not printable ASCII),
+ *               the erased and all-zero flash images, and the golden record shared with the
+ *               provisioning tools.
  * Not covered:  Reading the record from flash on target.
  *
  * @see     serial_record.h, rules/testing.md
@@ -89,15 +90,27 @@ static void test_len_exactly_max_is_allowed(void)
     TEST_ASSERT_EQUAL_MEMORY(TEST_SERIAL32, serial, SERIAL_RECORD_STR_MAX);
 }
 
-/* Length-only policy: bytes that are not printable ASCII still parse. */
-static void test_characters_are_not_checked(void)
+/* Any printable ASCII is a serial: the naming scheme is not firmware's business. */
+static void test_space_and_punctuation_are_allowed(void)
 {
-    const char odd[] = { 0x01, (char)0x80, ' ', (char)0xFF };
+    static const char punctuated[] = " S3 001/IDU_#7 (rev.B) ~!\"";
     const char *serial = NULL;
-    build_valid_record(odd, (uint8_t)sizeof(odd));
+    build_valid_record(punctuated, (uint8_t)strlen(punctuated));
 
-    TEST_ASSERT_EQUAL_UINT8(sizeof(odd), serial_record_parse(s_record, &serial));
-    TEST_ASSERT_EQUAL_MEMORY(odd, serial, sizeof(odd));
+    TEST_ASSERT_EQUAL_UINT8(strlen(punctuated), serial_record_parse(s_record, &serial));
+    TEST_ASSERT_EQUAL_MEMORY(punctuated, serial, strlen(punctuated));
+}
+
+static void test_every_printable_ascii_byte_is_allowed(void)
+{
+    for (uint32_t c = SERIAL_RECORD_CHAR_MIN; c <= SERIAL_RECORD_CHAR_MAX; ++c) {
+        const char one = (char)c;
+        const char *serial = NULL;
+        build_valid_record(&one, 1u);
+        TEST_ASSERT_EQUAL_UINT8(1u, serial_record_parse(s_record, &serial));
+    }
+    TEST_ASSERT_EQUAL_HEX8(0x20u, SERIAL_RECORD_CHAR_MIN);
+    TEST_ASSERT_EQUAL_HEX8(0x7Eu, SERIAL_RECORD_CHAR_MAX);
 }
 
 /* The reserved field is ignored on read (it is still covered by the crc). */
@@ -177,6 +190,33 @@ static void test_serial_change_without_crc_fix_fails(void)
     assert_no_serial();
 }
 
+/* A crc-valid record is still "no serial" when one serial byte is not printable ASCII, wherever
+ * it sits: ESC, LF, NUL, DEL, a high byte, and the bytes just outside 0x20..0x7E. */
+static void test_non_printable_serial_byte_fails(void)
+{
+    static const uint8_t rejected[] = { 0x1Bu, 0x0Au, 0x00u, 0x7Fu, 0x80u, 0x1Fu, 0xFFu };
+    const uint8_t serial_len = (uint8_t)strlen(TEST_SERIAL);
+
+    for (uint32_t i = 0u; i < sizeof(rejected); ++i) {
+        for (uint8_t at = 0u; at < serial_len; ++at) {
+            build_valid_record(TEST_SERIAL, serial_len);
+            s_record[SERIAL_RECORD_OFF_SERIAL + at] = rejected[i];
+            fix_crc();  /* crc valid: the character check alone must reject it */
+            assert_no_serial();
+        }
+    }
+}
+
+/* Only the serial_len serial bytes are checked: the fill after them is not a character. */
+static void test_fill_past_serial_len_is_not_checked(void)
+{
+    const char *serial = NULL;
+    s_record[SERIAL_RECORD_OFF_SERIAL + strlen(TEST_SERIAL)] = 0x1Bu;
+    fix_crc();
+
+    TEST_ASSERT_EQUAL_UINT8(strlen(TEST_SERIAL), serial_record_parse(s_record, &serial));
+}
+
 static void test_erased_record_is_no_serial(void)
 {
     memset(s_record, 0xFF, sizeof(s_record));
@@ -194,7 +234,8 @@ int main(void)
     UNITY_BEGIN();
     RUN_TEST(test_valid_record_returns_serial);
     RUN_TEST(test_len_exactly_max_is_allowed);
-    RUN_TEST(test_characters_are_not_checked);
+    RUN_TEST(test_space_and_punctuation_are_allowed);
+    RUN_TEST(test_every_printable_ascii_byte_is_allowed);
     RUN_TEST(test_reserved_field_is_ignored);
     RUN_TEST(test_golden_record);
     RUN_TEST(test_serial_len_zero_is_no_serial);
@@ -203,6 +244,8 @@ int main(void)
     RUN_TEST(test_unknown_version_fails);
     RUN_TEST(test_bad_crc_fails);
     RUN_TEST(test_serial_change_without_crc_fix_fails);
+    RUN_TEST(test_non_printable_serial_byte_fails);
+    RUN_TEST(test_fill_past_serial_len_is_not_checked);
     RUN_TEST(test_erased_record_is_no_serial);
     RUN_TEST(test_all_zero_record_is_no_serial);
     return UNITY_END();

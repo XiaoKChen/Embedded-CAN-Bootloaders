@@ -29,16 +29,20 @@
 
 #ifdef DFU_CUSTOM_NAME
 /* Flash-time-configurable manufacturer (index 1) / product (index 2) strings,
- * read from a config block in RA4M1 data flash, and serial (index 3), read
- * from the unit serial record next to it. Independent of CAN_LOADER. */
+ * read from a config block in RA4M1 data flash; independent of CAN_LOADER.
+ * The serial (index 3) is the unit serial only in a CAN_LOADER build. */
 #include "memory_map.h"
 #include "dfu_config.h"
-#include "serial_record.h"
 
 #ifdef CAN_LOADER
-/* dfu_config_readable, main.c's data-flash read gate. A CAN_LOADER=0 build
- * opens flash the stock way and reads as before. */
+/* main.c's data-flash read gate (dfu_config_readable) and the unit serial it
+ * latched behind that gate at startup (unit_serial). A CAN_LOADER=0 build has
+ * neither: it opens flash the stock way, reads the name strings ungated as
+ * it always did, and keeps the chip ID as its serial string. */
 #include "flash.h"
+#define DFU_CUSTOM_STRING_LAST 3  /* manufacturer, product, serial */
+#else
+#define DFU_CUSTOM_STRING_LAST 2  /* manufacturer, product */
 #endif
 #endif
 
@@ -158,33 +162,36 @@ char const* string_desc_arr [] =
 static uint16_t _desc_str[128];
 
 #ifdef DFU_CUSTOM_NAME
-// Widen the flash-provisioned string for manufacturer (index 1) / product
-// (index 2) / serial (index 3) into _desc_str[1..] as UTF-16LE and report its
-// length. Returns false when no valid config block (index 1, 2) or unit serial
-// record with a serial (index 3) is present, or (CAN_LOADER) when main.c could
-// not prove the data-flash window readable, so the caller falls back to the
-// compiled default (the chip-ID string for the serial). An unreadable window
-// can bus-fault into a lockup.
+// Widen the provisioned string for manufacturer (index 1) / product (index 2)
+// / serial (index 3, CAN_LOADER only) into _desc_str[1..] as UTF-16LE and
+// report its length. Returns false when there is none, so the caller falls
+// back to the compiled default (the chip-ID string for the serial):
+//  - index 1, 2: no valid config block, or (CAN_LOADER) main.c's data-flash
+//    gate is closed. An unreadable window can bus-fault into a lockup.
+//  - index 3: no unit serial was latched at startup. The latch is a RAM copy,
+//    so this path never reads data flash and does not depend on the gate: the
+//    serial string stays the same for the whole run.
 static bool dfu_custom_string(uint8_t index, size_t* out_len)
 {
-  const char* mfr;
-  const char* prod;
-  uint8_t mfr_len;
-  uint8_t prod_len;
-  const char* str;
-  uint8_t len;
+  const char* str = NULL;
+  uint8_t len = 0;
 
 #ifdef CAN_LOADER
-  if (!dfu_config_readable) {
+  if (index == 3) {
+    if (unit_serial_len == 0) {
+      return false;
+    }
+    str = (const char*) unit_serial;
+    len = unit_serial_len;
+  } else if (!dfu_config_readable) {
     return false;
   }
 #endif
-  if (index == 3) {
-    len = serial_record_parse((const uint8_t*) SERIAL_RECORD_ADDR, &str);
-    if (len == 0) {
-      return false;
-    }
-  } else {
+  if (str == NULL) {
+    const char* mfr;
+    const char* prod;
+    uint8_t mfr_len;
+    uint8_t prod_len;
     if (dfu_config_parse((const uint8_t*) DFU_CONFIG_ADDR,
                          &mfr, &mfr_len, &prod, &prod_len) != DFU_CFG_OK) {
       return false;
@@ -233,10 +240,12 @@ uint16_t const* tud_descriptor_string_cb(uint8_t index, uint16_t langid)
 
     bool custom = false;
 #ifdef DFU_CUSTOM_NAME
-    // Manufacturer (index 1) / product (index 2) / serial (index 3): use the
-    // flash-provisioned string when a valid config block (serial: unit serial
-    // record) exists, else the compiled default (serial: the chip ID).
-    if (index >= 1 && index <= 3) {
+    // Manufacturer (index 1) / product (index 2): use the flash-provisioned
+    // string when a valid config block exists, else the compiled default.
+    // Serial (index 3, CAN_LOADER builds): the unit serial main.c latched at
+    // startup when there is one, else the chip ID. A CAN_LOADER=0 build has
+    // no latch and always reports the chip ID.
+    if (index >= 1 && index <= DFU_CUSTOM_STRING_LAST) {
       custom = dfu_custom_string(index, &chr_count);
     }
 #endif

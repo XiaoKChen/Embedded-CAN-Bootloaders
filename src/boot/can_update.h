@@ -26,10 +26,12 @@
  *   text, this file encodes the reply: can_update_encode_text_reply):
  *     0x07 INFO    -> the USB product name
  *     0x0B SERIAL  -> the unit serial text (serial_record.h: printable ASCII
- *                  only). A board without one still answers, with length 0,
- *                  so a host can tell it from a bootloader that predates
- *                  SERIAL (no reply, or a single NAK frame from releases
- *                  before the frame filter)
+ *                  only). It is read from its record once, at startup, so a
+ *                  board reports the same serial for the whole run. A board
+ *                  without one still answers, with length 0, so a host can
+ *                  tell it from a bootloader that predates SERIAL (no reply,
+ *                  or a single NAK frame from releases before the frame
+ *                  filter)
  *   Reply to both, 5 frames on the reply ID:
  *     {0x79, cmd, text_len, protocol version, 0xFF, 0xFF, 0xFF, 0xFF}, then
  *     the 32-byte text field, 8 bytes per frame in order, ASCII, 0x00-padded

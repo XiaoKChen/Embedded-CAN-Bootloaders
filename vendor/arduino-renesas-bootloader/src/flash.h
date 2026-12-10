@@ -24,11 +24,22 @@
 
 #ifdef CAN_LOADER
 #include <stdbool.h>
+#include <stdint.h>
+#include "boot/serial_record.h"  /* SERIAL_RECORD_STR_MAX */
 /* Data-flash read gate (main.c flash_lp_open_df_read_ready): true only while
- * DFU_CONFIG_ADDR is provably readable; cleared by a failed flash erase or
- * program. Nothing reads DFU_CONFIG_ADDR while it is false (main.c INFO and
- * CAN IDs, usb_descriptors.c name strings). */
+ * the last data-flash block, which holds the DFU config block
+ * (DFU_CONFIG_ADDR) and the unit serial record (SERIAL_RECORD_ADDR), is
+ * provably readable; cleared by a failed flash erase or program. Nothing
+ * reads that block while it is false (main.c INFO, CAN IDs and the unit
+ * serial latch; usb_descriptors.c name strings). */
 extern bool dfu_config_readable;
+
+/* The unit serial, latched once at startup behind that gate (main.c
+ * unit_serial_latch) and fixed for the whole run: unit_serial_len bytes of
+ * printable ASCII, 0 = no serial. CAN SERIAL (main.c) and USB string 3
+ * (usb_descriptors.c) read this copy, never the record in data flash. */
+extern uint8_t unit_serial_len;
+extern uint8_t unit_serial[SERIAL_RECORD_STR_MAX];
 #endif
 
 /* Key code for writing PRCR register. */

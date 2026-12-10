@@ -46,7 +46,7 @@
 #include "boot/crc32.h"
 #include "boot/dfu_config.h"  /* DFU_CONFIG_STR_MAX; dfu_config_parse (INFO)   */
 #include "boot/image_validate.h"
-#include "boot/serial_record.h"  /* serial_record_parse (SERIAL)               */
+#include "boot/serial_record.h"  /* serial_record_parse (unit serial latch)    */
 #include "drivers/can_polled.h"
 
 static bool can_initialized = false;
@@ -221,7 +221,9 @@ static void set_can_update_request(uint32_t data)
 
 /* ---- Data-flash read gate ----------------------------------------------
  * Target-specific (RA4M1 flash, FSP r_flash_lp MF3): loads from the data
- * flash window (0x4010_0000, DFU_CONFIG_ADDR) are legal only when
+ * flash window (0x4010_0000; the bootloader reads only its last 1 KB block,
+ * which holds the DFU config block at DFU_CONFIG_ADDR and the unit serial
+ * record at SERIAL_RECORD_ADDR) are legal only when
  * DFLCTL.DFLEN = 1 and tDSTOP (~6 us; FSP FLASH_LP_WAIT_TDSTOP) has elapsed
  * after the 0->1 edge, and the FACI is in read mode. Violating that returns
  * garbage at best and bus-faults at worst — and this image's BusFault/
@@ -240,12 +242,24 @@ static void set_can_update_request(uint32_t data)
  * So the only PROOF of readability is Open and Reset both returning
  * FSP_SUCCESS, plus an unconditional re-assert + settle that does not depend
  * on FSP's skip-if-already-1 shortcut. dfu_config_readable latches that
- * proof; nothing reads DFU_CONFIG_ADDR while it is false — the compiled
- * default IDs / empty INFO name are used instead (fail-safe: the board
- * always keeps serving CAN, never a dead board). */
+ * proof; nothing reads that block (config block or unit serial record) while
+ * it is false — the compiled default IDs / empty INFO name / no unit serial
+ * are used instead (fail-safe: the board always keeps serving CAN, never a
+ * dead board). */
 #define DATA_FLASH_TDSTOP_SETTLE_US  6u
 
 bool dfu_config_readable = false;  /* declared in flash.h for usb_descriptors.c */
+
+/* The unit serial, read from its record ONCE per run, right after the gate
+ * above is established (unit_serial_latch). CAN SERIAL and USB string 3 are
+ * both served from this RAM copy and never from data flash, so the identity
+ * a board reports cannot change during a run: a failed erase or program
+ * closes the gate, and a host retrying with `dfu-util -S <serial>` must
+ * still find the board. unit_serial_len 0 = no serial (no valid record,
+ * unproven window, or a build without DFU_CUSTOM_NAME). Declared in flash.h
+ * for usb_descriptors.c. */
+uint8_t unit_serial_len = 0;
+uint8_t unit_serial[SERIAL_RECORD_STR_MAX];
 
 static BOOT_LOW_FLASH bool flash_lp_open_df_read_ready(void)
 {
@@ -277,6 +291,25 @@ static BOOT_LOW_FLASH bool flash_lp_open_df_read_ready(void)
   return true;
 }
 
+/* Call once, right after dfu_config_readable is established. The record is
+ * copied out of data flash in one read and validated in RAM, so the bytes
+ * that passed serial_record_parse are the bytes kept. */
+static void unit_serial_latch(void)
+{
+#ifdef DFU_CUSTOM_NAME
+  if (!dfu_config_readable) {
+    return;
+  }
+  uint8_t record[SERIAL_RECORD_SIZE];
+  const char *serial = NULL;
+  memcpy(record, (const void *) SERIAL_RECORD_ADDR, sizeof(record));
+  unit_serial_len = serial_record_parse(record, &serial);
+  if (unit_serial_len != 0) {
+    memcpy(unit_serial, serial, unit_serial_len);
+  }
+#endif
+}
+
 /* ---- can_update engine flash HAL (r_flash_lp) --------------------------
  * Power-loss outcomes of every mutation here are enumerated in
  * src/boot/can_update.h; in short: the update-in-progress marker is in
@@ -288,9 +321,12 @@ static BOOT_LOW_FLASH bool flash_lp_open_df_read_ready(void)
  * (0x0000-0x3FFF) are never touched. Shared with the USB DFU download. */
 
 /* Both helpers close the data-flash read gate on any failure: a failed P/E
- * operation may leave the FACI in P/E mode, where reading DFU_CONFIG_ADDR is
- * not safe, so INFO and the USB name strings fall back to their defaults
- * until the next reset re-proves the gate. */
+ * operation may leave the FACI in P/E mode, where reading the last
+ * data-flash block (DFU config block, unit serial record) is not safe, so
+ * INFO and the USB name strings fall back to their defaults until the next
+ * reset re-proves the gate. The unit serial is not read again after startup
+ * (unit_serial_latch), so SERIAL and the USB serial string keep reporting
+ * it. */
 
 /* The bootloader never erases or writes its own region (rules/bootloader.md):
  * both helpers refuse a range outside [APP_BASE, end of the metadata block)
@@ -461,14 +497,14 @@ static void can_deinit_and_reset(void)
  * (src/boot/can_update.h, the frozen wire layout, host-tested). One reply
  * path for both: only the echoed command and the text differ.
  *
- * Text source, both in data flash and read only when dfu_config_readable
- * proved the window readable (see flash_lp_open_df_read_ready):
+ * Text source:
  *   INFO    dfu_config_parse's product name, from the v1 (76 B) or v2 (80 B)
- *           config block at DFU_CONFIG_ADDR;
- *   SERIAL  serial_record_parse, from the unit serial record at
- *           SERIAL_RECORD_ADDR. The two are independent: either may be
- *           present without the other.
- * Unproven window, absent/invalid block or record, or no such text ->
+ *           config block at DFU_CONFIG_ADDR in data flash, read only while
+ *           dfu_config_readable holds (see flash_lp_open_df_read_ready);
+ *   SERIAL  the RAM copy latched at startup (unit_serial_latch), never data
+ *           flash. The two are independent: either may be present without
+ *           the other.
+ * No such text (unproven window, absent/invalid block or record) ->
  * text_len = 0 and all 32 text bytes 0x00; SERIAL is still answered then, so
  * a host can tell "no serial" from a bootloader without the command. A build
  * without DFU_CUSTOM_NAME has neither parser, so it reports text_len = 0. */
@@ -478,24 +514,29 @@ _Static_assert(DFU_CONFIG_STR_MAX <= CAN_UPDATE_TEXT_FIELD_SIZE &&
 
 static void can_service_text_query(uint8_t cmd)
 {
-  const char *text = NULL;
+  const uint8_t *text = NULL;
   uint8_t text_len = 0;
 
+  if (cmd == CAN_UPDATE_CMD_SERIAL) {
+    text = unit_serial;
+    text_len = unit_serial_len;
+  }
 #ifdef DFU_CUSTOM_NAME
-  if (dfu_config_readable) {
+  else if (dfu_config_readable) {
     const char *mfr;
+    const char *prod;
     uint8_t mfr_len;
-    if (cmd == CAN_UPDATE_CMD_SERIAL) {
-      text_len = serial_record_parse((const uint8_t *) SERIAL_RECORD_ADDR, &text);
-    } else if (dfu_config_parse((const uint8_t *) DFU_CONFIG_ADDR,
-                                &mfr, &mfr_len, &text, &text_len) != DFU_CFG_OK) {
-      text_len = 0;
+    uint8_t prod_len;
+    if (dfu_config_parse((const uint8_t *) DFU_CONFIG_ADDR,
+                         &mfr, &mfr_len, &prod, &prod_len) == DFU_CFG_OK) {
+      text = (const uint8_t *) prod;
+      text_len = prod_len;
     }
   }
 #endif
 
   uint8_t reply[CAN_UPDATE_TEXT_REPLY_SIZE];
-  can_update_encode_text_reply(cmd, (const uint8_t *) text, text_len, reply);
+  can_update_encode_text_reply(cmd, text, text_len, reply);
   for (uint32_t off = 0; off < sizeof(reply); off += 8u) {
     can_send_reply(&reply[off]);
   }
@@ -616,9 +657,10 @@ static void can_xcvr_usb_rail_power_on(void)
  * This entry always follows the application's NVIC_SystemReset(), so the
  * flash open runs against whatever FACI/data-flash state survived that
  * software reset — the
- * gated helper (never a raw DFU_CONFIG_ADDR read) is what keeps a dirty
+ * gated helper (never a raw data-flash read) is what keeps a dirty
  * entry state from bus-faulting into a locked-up board. If the open fails,
- * the board still parks and serves CAN on the compiled default IDs. */
+ * the board still parks and serves CAN on the compiled default IDs, with no
+ * unit serial. */
 static void run_can_update_mode(void)
 {
 #ifdef CAN_DIAG
@@ -632,6 +674,7 @@ static void run_can_update_mode(void)
 #endif
 
   dfu_config_readable = flash_lp_open_df_read_ready();
+  unit_serial_latch();
 
   can_load_ids();  /* per-device IDs from the v2 config block (or defaults) */
   can_update_init(&can_state, &can_hal, can_cmd_id);
@@ -839,8 +882,10 @@ bootloader:
 #if BSP_FEATURE_FLASH_LP_VERSION
  #ifdef CAN_LOADER
   /* Same Open+Reset as stock, through the shared gate so the CAN service in
-   * run_bootloader() only reads DFU_CONFIG_ADDR once provably readable. */
+   * run_bootloader() only reads the config block, and the unit serial is
+   * only latched, once the last data-flash block is provably readable. */
   dfu_config_readable = flash_lp_open_df_read_ready();
+  unit_serial_latch();
  #else
   R_FLASH_LP_Open(g_flash.p_ctrl, g_flash.p_cfg);
   R_FLASH_LP_Reset(g_flash.p_ctrl);

@@ -119,13 +119,13 @@ this region is exactly `0x0000–0x3FFF`. The other UNO R4 Makefiles (WiFi,
 Opta) link `ra4m1.ld` directly, unbounded: Opta's BOSSA + DFU bootloader
 needs 32 KB. The 16 KB figure lives in three places (that value,
 `BOOT_SIZE`, and the Makefile's `BOOT_REGION_LIMIT`); change them together.
-Current output with gcc 14.2.1 (#40, after the second review):
+Current output with gcc 14.2.1 (with the unit serial record):
 
 ```
-SIZE GATE OK: 15236 / 16384 bytes
+SIZE GATE OK: 15388 / 16384 bytes
 ```
 
-That leaves **1 148 B** of headroom. Since #34 the build reclaims space it
+That leaves **996 B** of headroom. Since #34 the build reclaims space it
 used to waste or carry for nothing:
 
 - **Low-flash gap:** functions marked `BOOT_LOW_FLASH`
@@ -146,7 +146,7 @@ used to waste or carry for nothing:
 
 The diagnostic build (`CAN_DIAG=1`, stage-marker CAN frames + a
 self-bisecting boot staircase for CAN bring-up debugging, in
-`vendor/arduino-renesas-bootloader/src/can_diag.{c,h}`) fits at 15 860 B
+`vendor/arduino-renesas-bootloader/src/can_diag.{c,h}`) fits at 16 012 B
 (it was 16 456 B and failed the gate before #34). It is never shipped and
 CI does not build it; unless both `CAN_LOADER=1` and `CAN_DIAG=1`,
 `can_diag.c` is not compiled (and its body is guarded, since the other
@@ -256,9 +256,9 @@ or the same hex via `rfp-cli` in ROM boot mode (path 1).
      **Idle timeout:** after `CAN_UPDATE_IDLE_TIMEOUT_MS` (20 s,
      `src/boot/boot_config.h`) with no accepted update-protocol frame on the
      command ID, the board resets. Accepted means DLC 8, command byte
-     `0x01`–`0x07` and `0xFF` in every unused byte
-     (`can_update_accepts_frame`, `src/boot/can_update.h`); INFO is
-     answered but counts only once HELLO has started a session, so a host
+     `0x01`–`0x07` or `0x0B` and `0xFF` in every unused byte
+     (`can_update_accepts_frame`, `src/boot/can_update.h`); INFO and SERIAL
+     are answered but count only once HELLO has started a session, so a host
      that only scans cannot hold the board either. Other traffic on that ID
      gets no reply and does not count: a provisioned board's boot
      command ID equals its app request ID, so the master's periodic app polls
@@ -341,7 +341,9 @@ or the same hex via `rfp-cli` in ROM boot mode (path 1).
     and the board parks with the default IDs and an empty INFO name instead of
     faulting. A failed flash erase or program (CAN or DFU update) closes the
     gate again until the next reset, because it may leave the flash
-    controller in P/E mode; INFO and the USB strings then use the defaults. (Previously this path could hard-fault into a CPU lockup —
+    controller in P/E mode; INFO and the USB strings then use the defaults
+    (SERIAL reports length 0, the USB serial string is the chip ID).
+    (Previously this path could hard-fault into a CPU lockup —
     a board silent on every CAN ID after `/enter_bootloader`.)
   - **Transceiver rail power-up (board dependency).** CAN update mode enables
     the USBFS module, USB clock, and the internal USB regulator
@@ -374,7 +376,31 @@ or the same hex via `rfp-cli` in ROM boot mode (path 1).
     the same gate). Unproven window, block absent/invalid, or a build without
     `DFU_CUSTOM_NAME` -> `name_len = 0` and all 32 name bytes `0x00`.
   - Host helper: `python can_flash.py --info --interface <if> --channel <ch>`
-    prints the reported product name.
+    prints the reported product name and the serial (below).
+- **SERIAL (CMD `0x0B`)** — read the board's unit serial text (see
+  [Unit serial record](#unit-serial-record)). Same rules and the same code
+  path as INFO: answered by the integration layer on the per-device IDs, in
+  any phase, without touching the update session or the flash-owner
+  interlock, and counted as activity only inside a session.
+  - Host -> boot: `[0x0B, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]`.
+  - Boot -> host, exactly 5 frames of DLC 8, framed like INFO's reply:
+    `[0x79, 0x0B, serial_len, protocol_version, 0xFF, 0xFF, 0xFF, 0xFF]`
+    (`protocol_version` = `0x01`), then the **32-byte serial field** in 4
+    frames, ASCII, `0x00`-padded beyond `serial_len`.
+  - `serial_len = 0` (all 32 bytes `0x00`) means no serial: record absent or
+    invalid, a record with `serial_len` 0, unreadable data flash, or a build
+    without `DFU_CUSTOM_NAME`. The reply is still sent, so a host can tell
+    "no serial" from a bootloader without the command: v1.2.0 ignores `0x0B`
+    (no reply), v1.1.0 and older answer with a single NAK frame
+    `[0x79, 0x0B, 0x05, 0x00, 0xFF ×4]` and no field frames. A host should
+    treat anything but the full 5-frame reply with `protocol_version` `0x01`
+    as "serial unknown".
+  - The opcode is `0x0B`, not the next free one, because the ESP32 line of
+    this protocol already uses `0x08` (APP_INFO), `0x09` (ENTER_UPDATER) and
+    `0x0A` (EXIT_UPDATER). This bootloader does not implement those: like
+    any other unknown command byte they get no reply and do not count as
+    activity.
+  - Every other command, and INFO's reply, are unchanged.
 - **USB DFU download** (`CAN_LOADER` builds; #40). Only alt 0
   (`@CodeFlash`) accepts downloads; alt 1 (`@DataFlash`) fails with
   `errTARGET` before any flash operation, and the descriptor advertises the
@@ -432,3 +458,83 @@ or the same hex via `rfp-cli` in ROM boot mode (path 1).
   - During the commit (vector unit, then record), the board parks: the
     marker is set and the record is absent or torn.
   - Once the record is written, the new, CRC-validated image boots.
+
+## Unit serial record
+
+Each board can carry a serial text such as `A7-000-IDU`, `A7-1000-IDU` or
+`A7-999999-ODU`, so host software, USB and the application can tell which
+unit a board belongs to. It is provisioned at flash time in a record of its
+own, the unit serial record (contract in `src/boot/serial_record.h`), at
+`SERIAL_RECORD_ADDR` = `0x40101D00` (`src/boot/memory_map.h`): `0x100` above
+the DFU config block (`DFU_CONFIG_ADDR` = `0x40101C00`), in the same 1 KB
+data-flash erase block. The bootloader only reads the record, it never
+writes it, and there is no runtime command that sets the serial.
+
+The record is independent of the config block: a board may have a valid
+record with a v1, a v2 or no config block, and the USB names and CAN IDs do
+not depend on it. A bootloader that predates the record never looks at it,
+so such a board keeps its names and CAN IDs and simply reports no serial
+(USB: the chip ID; CAN: no SERIAL answer). The layout, the `0x100` offset
+and the SERIAL query are the same on every variant of this bootloader.
+
+### Layout (v1, 44 bytes, little-endian)
+
+| Offset | Type | Field |
+|---|---|---|
+| `0x00` | u32 | magic `0xDF5E71A1` |
+| `0x04` | u8 | version = `1` |
+| `0x05` | u8 | `serial_len` (0..32; 0 = no serial) |
+| `0x06` | u16 | reserved = `0xFFFF` (ignored on read) |
+| `0x08` | char[32] | serial (ASCII, `0xFF` past `serial_len`, not NUL-terminated) |
+| `0x28` | u32 | crc32 (IEEE 802.3 / zlib) over `0x00..0x27` |
+
+The record is valid only if the magic, the version, the length (≤ 32) and
+the CRC hold; anything else means the board has no serial. The serial is
+free text: the bootloader checks its length only, not the `AX-XXX-IDU/ODU`
+pattern. Keep it printable ASCII without commas and unique per board:
+Windows ignores a USB serial that contains control characters, bytes above
+`0x7F` or a comma, and two attached devices with the same VID/PID and serial
+conflict.
+
+The record shares its erase block with the config block. A tool that has to
+erase the block to rewrite one of them must write the other back.
+
+### Where the serial shows up
+
+- **USB.** With a serial provisioned, the DFU device's serial-number string
+  (`iSerialNumber`, string index 3) is the serial text; `dfu-util -l` shows
+  it and `dfu-util -S <serial>` selects the board. Without one (no valid
+  record, `serial_len` 0, unreadable data flash, or a `DFU_CUSTOM_NAME=0`
+  build) the string is the 32-hex-digit chip ID, exactly as before.
+- **CAN.** The SERIAL query (CMD `0x0B`, above). `can_flash.py --info`
+  prints it and `--scan` lists it in a `SERIAL` column (`-` = none
+  provisioned, `?` = the bootloader does not answer SERIAL).
+- **Application.** No handoff is needed: the application reads the same
+  record.
+
+### Reading the serial from the application
+
+1. Enable data-flash reads. Data flash is not readable after reset: until
+   `DFLCTL.DFLEN` (`0x407EC090`) is set and has settled (tDSTOP, about
+   6 µs), loads from `0x40100000..0x40101FFF` return zeros, which fails the
+   magic check below. `R_FLASH_LP_Open()` sets it. Do not count on the
+   bootloader having done so: on a normal boot it jumps to the application
+   before it opens the flash driver.
+2. Read the 44 bytes at `0x40101D00` and validate them the way
+   `src/boot/serial_record.c` does: magic, version `1`, `serial_len` ≤ 32,
+   and the CRC32 over the first 40 bytes equal to the u32 at `0x28`. Never
+   use the text without the CRC check. The two files
+   `src/boot/serial_record.c` and `src/boot/crc32.c` are plain C with no
+   hardware access and can be compiled into the application as they are:
+   `len = serial_record_parse((const uint8_t *) 0x40101D00, &serial);`
+3. `serial_len` bytes at `0x08` of the record (`0x40101D08`) are the serial
+   (not NUL-terminated); a length of 0, or a record that fails validation,
+   means the board has none.
+
+The record survives re-flashing: it lives in data flash, which neither the
+bootloader's CAN and USB DFU updates (code flash `0x4000..0x3FFFF` only; the
+`@DataFlash` DFU alt refuses downloads) nor an SWD or ROM-boot flash of the
+bootloader or the application with sector erase touches. A chip erase wipes
+it, and so does an application that erases the last data-flash block itself
+(`0x40101C00..0x40101FFF`): keep the application's own data-flash use out of
+that block.

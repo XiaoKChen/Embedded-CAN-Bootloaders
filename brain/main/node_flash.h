@@ -2,10 +2,11 @@
  * @file    node_flash.h
  * @brief   Brain CAN host and disposable node-image staging.
  *
- * Serves the brain's /node routes: stages a node image into node_fw, flashes it over CAN,
- * recovers a node, identifies a running node app and reports the last job. A node running an app
- * with the CAN service (examples/node_app) is parked with ENTER_UPDATER instead of a GPIO3 pulse
- * (can_update.h, app-control).
+ * Serves the brain's /node routes: discovers nodes (with a parked updater's name and unit
+ * serial), stages a node image into node_fw, flashes it over CAN, recovers a node, identifies a
+ * running node app and reports the last job. A node running an app with the CAN service
+ * (examples/node_app) is parked with ENTER_UPDATER instead of a GPIO3 pulse (can_update.h,
+ * app-control).
  *
  * Owns:         The CAN transport and host context, the node_fw staging and the last-job status.
  * Not here:     The worker that serializes jobs (http_ota_server.c); the GPIO3 recovery pulses

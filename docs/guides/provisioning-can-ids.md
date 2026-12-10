@@ -77,9 +77,34 @@ uv run --with esptool -m esptool --chip esp32s3 -p <port> read-flash 0x11000 0x1
 
 Compare `cancfg-readback.bin` byte-for-byte with `cancfg.bin` before use. If migrating from stock, erase `0x10000` for `0x10000` bytes *before* writing. Keep the bootloader/table/updater on the board's own layout; never use the normal app upload to overwrite `factory`. A v2-only re-provision without a profile makes the updater use ODU wiring, no holds and no I2C writes.
 
+## Unit serial
+
+`cancfg + 0x100` holds an optional 44-byte [unit serial record](../reference/board-profile.md#unit-serial-record): a per-board serial of up to 32 printable ASCII characters (`0x20..0x7E`) such as `S3-001-IDU`; a record with any other byte in the serial is ignored. The updater reports it over CAN ([SERIAL](../reference/can-protocol.md#serial-the-unit-serial)) and uses it as its USB serial-number string; a board without the record behaves exactly as before (SERIAL answers "none", USB serial = MAC).
+
+**Pending: ESP-PROG-2-PY-CLI does not write this record yet.** `--flash-solo` and `--provision-node` leave `0x100` erased, and because they rewrite the whole 4 KB `cancfg` sector they also erase a record written by hand. Until the tool supports it, add the record to the `cancfg.bin` of the manual recipe above before writing it (same trusted directory, Python 3.12):
+
+```sh
+uv run --python 3.12 - <<'PY'
+import struct
+import zlib
+from pathlib import Path
+
+serial = b"S3-001-IDU"
+assert 1 <= len(serial) <= 32 and all(0x20 <= byte <= 0x7E for byte in serial)
+record = struct.pack("<IBBH", 0xDF5E71A1, 1, len(serial), 0xFFFF) + serial.ljust(32, b"\xff")
+record += struct.pack("<I", zlib.crc32(record))
+assert len(record) == 44
+image = bytearray(Path("cancfg.bin").read_bytes())
+image[0x100:0x100 + len(record)] = record
+Path("cancfg.bin").write_bytes(image)
+PY
+```
+
+For `S3-001-IDU` the record is the [golden bytes](../reference/board-profile.md#unit-serial-record) ending in `c8689091`. Writing `cancfg.bin` replaces the whole sector, so it must carry the v2 block and the profile too. Check the result with `can_flash.py --info` (`SERIAL: 'S3-001-IDU'`) or `GET /node/scan`.
+
 ## Using provisioned IDs
 
-- Give each board on a shared bus a distinct command/reply pair. Replies need not be command + 1. Product names are not serial numbers.
+- Give each board on a shared bus a distinct command/reply pair. Replies need not be command + 1. Product names are not serial numbers; the [unit serial](#unit-serial) is the per-board identifier.
 - Discover with `GET /node/scan` or `can_flash.py --scan` ([INFO and discovery](../reference/can-protocol.md#info-and-discovery)). The default band is `0x700..0x71F`; widen it with `?from=&to=` or `--scan-from`/`--scan-to`.
 - Supply **both** IDs for `/node/flash`, `can_flash.py --id-tx/--id-rx` or a package `--node` entry. Package `name=` compares the updater's product name exactly, including case and length.
 

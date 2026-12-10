@@ -100,6 +100,52 @@ the updater. Deliver apps over CAN, or use the provisioning tool's `--app`
 option with the matching layout (4 MB `ota_0` at `0x80000`; IDU `ota_0`
 at `0x20000`) and matching `otadata`.
 
+## Reading the unit serial
+
+A provisioned board carries its per-board serial (for example `S3-001-IDU`) in
+the 44-byte [unit serial record](../reference/board-profile.md#unit-serial-record)
+at `cancfg + 0x100`. Only the parked updater answers the CAN `SERIAL` query; a
+running app reads the same record itself with `serial_record_parse()`
+(`src/boot/serial_record.h`, pure C, no heap). Add `components/boot_core` to
+`EXTRA_COMPONENT_DIRS` and `REQUIRES boot_core`, as `examples/node_app` does:
+
+```c
+#include <string.h>
+#include "esp_partition.h"
+#include "serial_record.h"
+
+/* Returns the length 1..32 and a NUL-terminated copy, or 0 when no serial is provisioned. */
+uint8_t load_unit_serial(char serial[SERIAL_RECORD_STR_MAX + 1u])
+{
+    uint8_t record[SERIAL_RECORD_SIZE];
+    const char *text = NULL;
+    const esp_partition_t *cfg = esp_partition_find_first(
+        ESP_PARTITION_TYPE_DATA, (esp_partition_subtype_t)0x40, "cancfg");
+
+    serial[0] = '\0';
+    if (cfg == NULL || esp_partition_read(cfg, SERIAL_RECORD_CONFIG_OFFSET, record,
+                                          sizeof(record)) != ESP_OK) {
+        return 0u;
+    }
+    const uint8_t len = serial_record_parse(record, &text);
+    if (len != 0u) {
+        memcpy(serial, text, len);
+        serial[len] = '\0';
+    }
+    return len;
+}
+```
+
+`examples/node_app` ships this as `can_service_load_serial()`
+(`main/can_service.c`) and logs the serial at start. The record is optional:
+a missing, erased or corrupt one, or a `cancfg` too small to hold it, means "no
+serial" and must not fail the app. The serial bytes are not NUL-terminated in
+flash; `serial_record_parse()` returns them only when every one is printable
+ASCII (`0x20..0x7E`), so the text is safe to log. A stock Arduino-ESP32
+app does the same read with `esp_partition_read()` after adding
+`src/boot/serial_record.c` (and `crc32.c`) to its build; the Arduino node-app
+helper does not read the serial for it.
+
 ## Recovery contract
 
 For ESP-IDF apps using `can_updater_client`, call

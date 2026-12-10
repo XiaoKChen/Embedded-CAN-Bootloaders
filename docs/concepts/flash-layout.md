@@ -1,6 +1,6 @@
 # Flash layout
 
-The universal bundle uses **one bootloader and one factory updater**, with a different partition table per flash size. `esptool write-flash --flash-size 4MB|16MB` patches the common bootloader image header at write time. The updater does not use PSRAM. The first 80 bytes of `cancfg` are the v2 identity/ID block; the [board profile](../reference/board-profile.md) (24-byte v1 or 56-byte v2) follows at `+0x50`.
+The universal bundle uses **one bootloader and one factory updater**, with a different partition table per flash size. `esptool write-flash --flash-size 4MB|16MB` patches the common bootloader image header at write time. The updater does not use PSRAM. The first 80 bytes of `cancfg` are the v2 identity/ID block; the [board profile](../reference/board-profile.md) (24-byte v1 or 56-byte v2) follows at `+0x50`, and the 44-byte [unit serial record](../reference/board-profile.md#unit-serial-record) sits at `+0x100` ([`cancfg` contents](#cancfg-contents)).
 
 ## Which board uses which layout
 
@@ -65,6 +65,20 @@ The SOLO IDU is both brain and node. Its app runs from `ota_0`/`ota_1`, handles 
 | `factory` | `0xFA0000` | `0x60000` (384 KB) | CAN updater |
 
 An IDU updater with no app flashed boots from `factory` and enumerates on USB as `SOLO IDU Controller`. The profile holds GPIO3 LOW from the 2nd-stage bootloader onward; ROM boot happens earlier and may leave it floating.
+
+## `cancfg` contents
+
+`cancfg` is 4 KB at `0x11000` in all three node layouts. It holds three records that are validated independently; firmware only reads them, and everything else is `0xFF`.
+
+| Offset in `cancfg` | Size | Record | Defined in |
+|---|---|---|---|
+| `0x000..0x04F` | 80 | v2 DFU configuration: CAN command/reply IDs, manufacturer and product names | `src/boot/dfu_config.h` |
+| `0x050..0x087` | 24 or 56 | [board profile](../reference/board-profile.md) v1 or v2 | `src/boot/board_profile.h` |
+| `0x088..0x0FF` | | unused (`0xFF`) | |
+| `0x100..0x12B` | 44 | [unit serial record](../reference/board-profile.md#unit-serial-record) v1: the per-board serial | `src/boot/serial_record.h` |
+| `0x12C..0xFFF` | | unused (`0xFF`) | |
+
+A table whose `cancfg` is too small to hold a record simply has none: a missing record selects that record's defaults (no serial), never an error.
 
 ## Brain example (16 MB, `brain/partitions.csv`)
 

@@ -14,7 +14,7 @@ the `cancfg` block (same 80-byte v2 format the RA4M1 parses,
 `src/boot/dfu_config.h`; [provisioning](../guides/provisioning-can-ids.md)).
 Required order: `HELLO → SIZE → ERASE → DATA windows → VERIFY → GO`, 2 KB
 ACK-paced windows, CRC32 (IEEE/zlib) over the image, plus `INFO (0x07)` for
-discovery (`--scan`).
+discovery (`--scan`) and `SERIAL (0x0B)` for the per-board unit serial.
 
 | Cmd | byte0 | Payload | Notes |
 |-----|-------|---------|-------|
@@ -28,6 +28,7 @@ discovery (`--scan`).
 | APP_INFO | `0x08` | byte1 = protocol version | answered by a **running app** only (9-frame reply) |
 | ENTER_UPDATER | `0x09` | byte1 = protocol version, bytes2..5 = key `0xB007CAFE` (uint32 LE) | running app ACKs, then restarts into its updater |
 | EXIT_UPDATER | `0x0A` | byte1 = protocol version, bytes2..5 = key `0xB007CAFE` (uint32 LE) | answered by the **parked updater** only (`c-cpp-esp32-v1.4.0`+): ACKs, then restarts into the app `otadata` selects. See [EXIT_UPDATER](#exit_updater-releasing-a-parked-node) |
+| SERIAL | `0x0B` | — | answered by the **parked updater** only: its unit serial (5-frame reply). See [SERIAL](#serial-the-unit-serial) |
 
 Replies: ACK `{0x79, cmd_echo, 0x00, arg, ...}` / NAK `{0x79, cmd_echo, err, arg, ...}`
 with err `0x01` unexpected seq (arg = seq to rewind to), `0x02` flash failure,
@@ -74,6 +75,65 @@ IDs and unambiguous reply IDs. Brain specifics:
 [`/node/scan`](brain-http-api.md#get-nodescan); PC: `can_flash.py --scan`
 ([tool README](../../tools/can-flash/README.md#discovering-multiple-parked-boards---scan)).
 
+## SERIAL: the unit serial
+
+`SERIAL (0x0B)` asks a parked updater for the board's **unit serial** (for
+example `S3-001-IDU`): the 44-byte record at `cancfg + 0x100`
+([layout](board-profile.md#unit-serial-record), `src/boot/serial_record.h`).
+The serial is per board; the INFO name is per product.
+
+| | Frames (all DLC 8) |
+|---|---|
+| Request | `{0x0B, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}` on the node's command ID (padding and filtering as INFO) |
+| Reply, frame 0 | `{0x79, 0x0B, serial_len, 0x01, 0xFF, 0xFF, 0xFF, 0xFF}` on the reply ID; byte 3 is the protocol version |
+| Reply, frames 1..4 | the 32-byte serial field, `0x00`-padded past `serial_len` |
+| No serial provisioned | the same five frames with `serial_len` 0 and 32 zero bytes |
+| Updater without SERIAL | one frame, the unknown-command NAK `{0x79, 0x0B, 0x05, 0x00, ...}` |
+
+The updater validates the record (magic, version, length `0..32`, CRC, and
+every serial byte printable ASCII `0x20..0x7E`), so no control character ever
+reaches a CAN reply, a USB string or a host terminal; the naming pattern is the
+provisioning side's business. A missing, erased or invalid record is "no
+serial", never an error.
+
+Like INFO, SERIAL is answered by the integration layer
+(`node_updater/main/main.c`), not by the engine, and never changes an update
+session. Two rules differ from INFO:
+
+- **SERIAL is never session activity.** Answering it must not refresh an idle
+  timeout, a last-frame timestamp or a stay-in-updater timer, in any phase:
+  otherwise a master polling serials could hold a stranded session open. The
+  ESP32-S3 updater keeps no such timer (it stays parked until GO or
+  EXIT_UPDATER), and the engine's state is byte-for-byte unchanged by `0x0B`
+  (`tests/test_can_update.c`). INFO's behaviour is unchanged.
+- **A device may stay silent while a firmware transfer is in flight.** The
+  ESP32-S3 updater does: between the ERASE ACK and the last programmed image
+  byte (`can_update_transfer_in_flight()`) it does not answer SERIAL. Its reply
+  is five frames into an 8-frame TX queue; while the host's back-to-back DATA
+  frames win arbitration that queue can fill, and a full queue blocks the
+  service loop (50 ms per frame) long enough to overflow the 64-frame RX queue
+  and drop DATA. In every other phase (idle, after HELLO or SIZE, awaiting
+  VERIFY or GO) it answers. The polled RA4M1 bootloader is silent for the same
+  reason.
+
+A **running app never answers `0x0B`** (the app-control codec parses it as no
+app-control opcode), so hosts ask only a node that discovery reports as
+`updater`; a running app reads the record itself
+([guide](../guides/writing-a-node-app.md#reading-the-unit-serial)).
+
+Hosts accept a reply only if all five frames arrive with DLC 8, frame 0 byte 3
+is `0x01`, `serial_len` is at most 32, every serial byte is printable ASCII and
+the bytes past `serial_len` are all `0x00`. Anything else is **serial
+unknown**, which is not a failure and never a non-zero exit: a NAK header is a
+definitive "no SERIAL support" (an updater that predates the command) and is
+not retried; silence means no updater on those IDs or one in the middle of a
+transfer; a short, malformed or shifted burst is retried, not guessed, because
+the five frames are unnumbered like INFO's. A reply with `serial_len` 0 is a
+different answer, "none provisioned". `can_flash_host_serial()` (C) reports
+`known` plus the length and text and returns `OK` for all of these;
+`can_flash.py --info` prints a `SERIAL:` line and `--scan` a `SERIAL` column.
+Hosts sanitise or escape device-supplied names before printing them.
+
 ## App control: APP_INFO and ENTER_UPDATER
 
 A running app (`examples/node_app`) answers `APP_INFO (0x08)` and
@@ -116,12 +176,15 @@ INFO scan) with **APP_INFO** once, listening on any standard reply ID for one
 | First valid frame | Result |
 |---|---|
 | APP_INFO ACK header (arg `0xA5`) followed by a complete, check-valid 9-frame burst on the same ID | `app`: project, version, protocol; reply ID = that burst's ID |
-| NAK err `0x05`, arg `0x00` | `updater`: the usual INFO exchange follows on the same ID for name and protocol |
+| NAK err `0x05`, arg `0x00` | `updater`: the usual INFO exchange follows on the same ID for name and protocol, then one SERIAL query on that pair |
 | nothing, or a partial/corrupt/foreign burst | skipped |
 
 Silent IDs cost one window, so a default scan is still about 38 x 300 ms
-(11.4 s); responders cost no extra waiting except a parked updater's INFO
-round trip. Stale frames are flushed without waiting for a quiet bus, since
+(11.4 s); responders cost no extra waiting except a parked updater's INFO and
+SERIAL round trips. Every updater answers SERIAL at once, with its serial or,
+if it predates the command, the unknown-command NAK, so an older updater is
+listed exactly as before with its serial unknown; only an updater in the
+middle of a transfer lets that one extra window run out. Stale frames are flushed without waiting for a quiet bus, since
 running apps keep the bus busy. Nodes still need distinct command IDs.
 
 Hosts send ENTER_UPDATER (up to three 0.5 s attempts) and, on an app ACK, wait

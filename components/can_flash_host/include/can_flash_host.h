@@ -2,9 +2,9 @@
  * @file    can_flash_host.h
  * @brief   Allocation-free CAN Update Protocol v1 host: discovery, flashing and app control.
  *
- * Drives nodes over injected bus, clock and image callbacks: INFO, scan and discovery, the
- * HELLO -> GO flash sequence and the app-control requests. Constants and CRC are shared with the
- * real node engine, which the host tests run it against.
+ * Drives nodes over injected bus, clock and image callbacks: INFO, the unit serial query, scan
+ * and discovery, the HELLO -> GO flash sequence and the app-control requests. Constants and CRC
+ * are shared with the real node engine, which the host tests run it against.
  *
  * Owns:         The host-side timeouts, retries and window rewinds, and the last operation's
  *               result (can_flash_host_t.result).
@@ -15,7 +15,7 @@
  * Concurrency:  Blocking, single-owner API. Use one context per bus and serialize operations.
  * Errors:       Every operation returns can_flash_host_status_t and records the step, NAK and
  *               window in result; can_flash_host_result_text() renders it.
- * Depends on:   app_control.h, can_update.h, dfu_config.h.
+ * Depends on:   app_control.h, can_update.h, dfu_config.h, serial_record.h (field size only).
  *
  * @see     can_flash_host.c, test_can_flash_host.c, docs/reference/can-protocol.md
  */
@@ -28,6 +28,7 @@
 #include "app_control.h"
 #include "can_update.h"
 #include "dfu_config.h"
+#include "serial_record.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -90,6 +91,7 @@ typedef enum {
     CAN_FLASH_HOST_STEP_APP_INFO = CAN_UPDATE_CMD_APP_INFO,
     CAN_FLASH_HOST_STEP_ENTER_UPDATER = CAN_UPDATE_CMD_ENTER_UPDATER,
     CAN_FLASH_HOST_STEP_EXIT_UPDATER = CAN_UPDATE_CMD_EXIT_UPDATER,
+    CAN_FLASH_HOST_STEP_SERIAL = CAN_UPDATE_CMD_SERIAL,
 } can_flash_host_step_t;
 
 typedef struct {
@@ -122,14 +124,23 @@ typedef struct {
     char name[DFU_CONFIG_STR_MAX + 1u]; /* raw ASCII bytes + NUL; use name_len */
 } can_flash_host_info_t;
 
+/* A parked updater's unit serial (SERIAL, 0x0B). known is false when the updater did not give
+ * the complete v1 reply: it predates SERIAL (unknown-command NAK), stayed silent, or the burst
+ * was short. known with serial_len 0 means "no serial provisioned". */
+typedef struct {
+    bool known;
+    uint8_t serial_len;
+    char serial[SERIAL_RECORD_STR_MAX + 1u]; /* raw ASCII bytes + NUL; use serial_len */
+} can_flash_host_serial_t;
+
 typedef enum {
     CAN_FLASH_HOST_NODE_UPDATER = 0, /* parked in its updater: answers INFO */
     CAN_FLASH_HOST_NODE_APP,         /* running its app: answers APP_INFO   */
 } can_flash_host_node_mode_t;
 
-/* One discovered node. UPDATER fills name_len/name (INFO); APP fills
- * project/version (APP_INFO, NUL-terminated, no embedded NULs). The fields of
- * the other mode are zeroed. */
+/* One discovered node. UPDATER fills name_len/name (INFO) and serial (SERIAL);
+ * APP fills project/version (APP_INFO, NUL-terminated, no embedded NULs). The
+ * fields of the other mode are zeroed (serial.known false). */
 typedef struct {
     can_flash_host_node_mode_t mode;
     uint16_t cmd_id;
@@ -139,6 +150,7 @@ typedef struct {
     char name[DFU_CONFIG_STR_MAX + 1u];
     char project[APP_CONTROL_STR_MAX + 1u];
     char version[APP_CONTROL_STR_MAX + 1u];
+    can_flash_host_serial_t serial;
 } can_flash_host_node_t;
 
 typedef struct {
@@ -160,6 +172,15 @@ typedef struct {
  * are used for retry and CRC). All output storage is caller-owned. */
 can_flash_host_status_t can_flash_host_info(can_flash_host_t *host, uint16_t cmd_id,
                                            uint16_t reply_id, can_flash_host_info_t *info);
+/* Unit serial of a parked updater (a running app never answers it). Up to
+ * CAN_FLASH_HOST_ATTEMPTS sends, CAN_FLASH_HOST_ACK_MS each; frames already queued are
+ * discarded first (no quiet-bus wait). OK covers every answer and the lack of one: check
+ * serial->known (see can_flash_host_serial_t). An updater's unknown-command NAK ends the query
+ * at once (result.nak / result.arg hold it); only silence and short bursts are retried. The
+ * 0x00 padding past serial_len is checked, so a shifted burst is not taken for a serial.
+ * TRANSPORT and INVALID_ARG as elsewhere. Never changes the node's update session. */
+can_flash_host_status_t can_flash_host_serial(can_flash_host_t *host, uint16_t cmd_id,
+                                             uint16_t reply_id, can_flash_host_serial_t *serial);
 /* Parked updaters only: a running app is silent to INFO (see _discover).
  * Probe sorted unique range + legacy 0x79E + known IDs 1/3/5/7/9, just as Python.
  * One 300 ms probe per ID; arbitrary reply pairing. count = stored hits.
@@ -170,9 +191,11 @@ can_flash_host_status_t can_flash_host_scan(can_flash_host_t *host, uint16_t fro
 /* Like can_flash_host_scan over the same candidate IDs, but finds running apps
  * too. Each ID is probed with APP_INFO first, listening on any standard reply
  * ID: an app's complete valid burst reports APP; the updater's unknown-command
- * NAK (0x05/0x00) triggers the INFO exchange and reports UPDATER; silence or
+ * NAK (0x05/0x00) triggers the INFO exchange and reports UPDATER, followed by
+ * one SERIAL query on its reply ID (answered at once by every updater: the
+ * serial, or a legacy updater's NAK = serial.known false); silence or
  * anything else is skipped. Silent IDs cost one CAN_FLASH_HOST_SCAN_MS window
- * (as scan); a parked updater costs up to two. Like app requests, stale frames
+ * (as scan); a parked updater costs up to three. Like app requests, stale frames
  * are flushed without a quiet-bus wait, so a busy bus does not stall it.
  * Results are sorted by cmd ID; count/CAPACITY as scan. */
 can_flash_host_status_t can_flash_host_discover(can_flash_host_t *host, uint16_t from,

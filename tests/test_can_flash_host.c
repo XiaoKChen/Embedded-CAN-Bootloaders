@@ -3,14 +3,17 @@
  * @brief   Host-side Unity tests for can_flash_host against the real node engine, a RAM slot and a
  *          fake clock.
  *
- * A node is either parked (the real can_update engine, plus INFO) or running its app (s_app_mode:
- * answers only APP_INFO / ENTER_UPDATER through the same app_control codec as examples/node_app;
- * ENTER "restarts" it into the updater).
+ * A node is either parked (the real can_update engine, plus INFO and, when s_serial_aware, SERIAL)
+ * or running its app (s_app_mode: answers only APP_INFO / ENTER_UPDATER through the same
+ * app_control codec as examples/node_app; ENTER "restarts" it into the updater). A parked node
+ * that is not serial-aware is an older updater: the real engine NAKs SERIAL as unknown.
  *
  * Covers:       Clean multi-window flashes; lost, dropped and duplicate frames and ACKs;
  *               sequence wrap and rewind; clock wrap; CRC, size and image rejection; flash
  *               failure retry; INFO, scan and discovery (mixed apps and updaters, capacity,
- *               foreign frames); APP_INFO and ENTER_UPDATER outcomes; transport errors.
+ *               foreign frames); APP_INFO and ENTER_UPDATER outcomes; the SERIAL query (present,
+ *               none, legacy NAK, silence, short and shifted bursts, in discovery); transport
+ *               errors.
  * Not covered:  Real TWAI timing and bus-off (can_link, the bench tests).
  *
  * @see     can_flash_host.h, can_update.h, app_control.h, rules/testing.md
@@ -45,6 +48,10 @@ static bool s_corrupt, s_reject, s_activated, s_fail_send, s_bad_dlc;
 static bool s_app_mode[NODES_MAX], s_app_ext_noise, s_app_noise, s_app_corrupt, s_drop_enter_ack, s_app_refuse;
 static uint32_t s_app_drop_frame, s_app_restarts, s_exit_restarts, s_exit_boot_delay, s_app_silent_until;
 static bool s_app_bootable, s_fail_exit_prepare, s_legacy_updater, s_ignore_exit;
+static bool s_serial_aware[NODES_MAX];
+static char s_serials[NODES_MAX][SERIAL_RECORD_STR_MAX + 1u];
+static uint8_t s_serial_len[NODES_MAX];
+static uint32_t s_serial_drop_frame;
 #define NOISE_ID 0x123u
 #define APP_VERSION "v2.4.1-node"
 #define APP_PROJECT "node_app"
@@ -150,6 +157,15 @@ static void dispatch(uint32_t node, const can_flash_host_frame_t *frame)
         }
         return;
     }
+    if (frame->data[0] == CAN_UPDATE_CMD_SERIAL && s_serial_aware[node]) {
+        const uint8_t header[8] = { CAN_UPDATE_REPLY_MARKER, CAN_UPDATE_CMD_SERIAL, s_serial_len[node],
+                                    CAN_UPDATE_PROTOCOL_VERSION, 0xFFu, 0xFFu, 0xFFu, 0xFFu };
+        for (uint32_t i = 0u; i <= SERIAL_RECORD_STR_MAX / CAN_FLASH_HOST_DLC; ++i) {
+            if (i == s_serial_drop_frame) { s_serial_drop_frame = NO_FAULT; continue; }
+            enqueue(s_reply[node], i == 0u ? header : (const uint8_t *)&s_serials[node][(i - 1u) * CAN_FLASH_HOST_DLC]);
+        }
+        return;
+    }
     if (frame->data[0] == CAN_UPDATE_CMD_INFO) {
         uint8_t header[8] = { CAN_UPDATE_REPLY_MARKER, CAN_UPDATE_CMD_INFO, 0u,
                              CAN_UPDATE_PROTOCOL_VERSION, 0xFFu, 0xFFu, 0xFFu, 0xFFu };
@@ -250,6 +266,10 @@ void setUp(void)
     memset(s_commands, 0, sizeof(s_commands));
     memset(s_names, 0, sizeof(s_names));
     memset(s_name_len, 0, sizeof(s_name_len));
+    memset(s_serial_aware, 0, sizeof(s_serial_aware));
+    memset(s_serials, 0, sizeof(s_serials));
+    memset(s_serial_len, 0, sizeof(s_serial_len));
+    s_serial_drop_frame = NO_FAULT;
     for (uint32_t i = 0u; i < SLOT_BYTES; ++i) { s_image[i] = (uint8_t)((i * 37u) ^ (i >> 8u)); }
     for (uint32_t i = 0u; i < NODES_MAX; ++i) { can_update_init(&s_nodes[i], &s_hal, s_cmd[i]); }
     s_host = (can_flash_host_t){ .send = bus_send, .receive = bus_receive,
@@ -784,6 +804,180 @@ static void test_discover_transport_error(void)
     uint32_t count;
     TEST_ASSERT_EQUAL(CAN_FLASH_HOST_STATUS_TRANSPORT, discover(found, 1u, &count));
 }
+static void provision_serial(uint32_t node, const char *serial)
+{
+    s_serial_aware[node] = true;
+    s_serial_len[node] = (uint8_t)strlen(serial);
+    memset(s_serials[node], 0, sizeof(s_serials[node]));
+    memcpy(s_serials[node], serial, s_serial_len[node]);
+}
+static can_flash_host_status_t query_serial(can_flash_host_serial_t *serial)
+{
+    memset(serial, 0xA5, sizeof(*serial));  /* the query must overwrite every field */
+    return can_flash_host_serial(&s_host, s_cmd[0], s_reply[0], serial);
+}
+static void test_serial_present(void)
+{
+    static const uint8_t request[8] = { 0x0B, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+    provision_serial(0u, "S3-001-IDU");
+    can_flash_host_serial_t serial;
+    s_trace = tmpfile();
+    TEST_ASSERT_NOT_NULL(s_trace);
+    TEST_ASSERT_EQUAL(CAN_FLASH_HOST_STATUS_OK, query_serial(&serial));
+    uint8_t sent[8];
+    rewind(s_trace);
+    TEST_ASSERT_EQUAL_UINT32(sizeof(sent), fread(sent, 1u, sizeof(sent), s_trace));
+    TEST_ASSERT_EQUAL_INT(0, fclose(s_trace));
+    s_trace = NULL;
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(request, sent, sizeof(request));
+    TEST_ASSERT_TRUE(serial.known);
+    TEST_ASSERT_EQUAL_UINT8(10u, serial.serial_len);
+    TEST_ASSERT_EQUAL_STRING("S3-001-IDU", serial.serial);
+    TEST_ASSERT_EQUAL(CAN_FLASH_HOST_STEP_SERIAL, s_host.result.step);
+    TEST_ASSERT_EQUAL_UINT32(1u, s_commands[CAN_UPDATE_CMD_SERIAL]);
+    TEST_ASSERT_EQUAL_UINT32(0u, s_now);
+    char text[96];
+    can_flash_host_result_text(&s_host.result, text, sizeof(text));
+    TEST_ASSERT_EQUAL_STRING("SERIAL: success (attempts 1)", text);
+}
+static void test_serial_every_length(void)
+{
+    char text[SERIAL_RECORD_STR_MAX + 1u];
+    for (uint8_t len = 1u; len <= SERIAL_RECORD_STR_MAX; ++len) {
+        memset(text, 'S', len);
+        text[len] = '\0';
+        provision_serial(0u, text);
+        can_flash_host_serial_t serial;
+        TEST_ASSERT_EQUAL(CAN_FLASH_HOST_STATUS_OK, query_serial(&serial));
+        TEST_ASSERT_TRUE(serial.known);
+        TEST_ASSERT_EQUAL_UINT8(len, serial.serial_len);
+        TEST_ASSERT_EQUAL_STRING(text, serial.serial);
+    }
+}
+static void test_serial_not_provisioned_is_known_and_empty(void)
+{
+    provision_serial(0u, "");
+    can_flash_host_serial_t serial;
+    TEST_ASSERT_EQUAL(CAN_FLASH_HOST_STATUS_OK, query_serial(&serial));
+    TEST_ASSERT_TRUE(serial.known);
+    TEST_ASSERT_EQUAL_UINT8(0u, serial.serial_len);
+    TEST_ASSERT_EQUAL_STRING("", serial.serial);
+    TEST_ASSERT_EQUAL_UINT32(1u, s_commands[CAN_UPDATE_CMD_SERIAL]);
+}
+/* An older updater: the real engine's unknown-command NAK. Unknown, at once, without a retry. */
+static void test_serial_legacy_updater_nak_is_unknown(void)
+{
+    can_flash_host_serial_t serial;
+    TEST_ASSERT_EQUAL(CAN_FLASH_HOST_STATUS_OK, query_serial(&serial));
+    TEST_ASSERT_FALSE(serial.known);
+    TEST_ASSERT_EQUAL_UINT8(0u, serial.serial_len);
+    TEST_ASSERT_EQUAL_STRING("", serial.serial);
+    TEST_ASSERT_EQUAL(CAN_UPDATE_ERR_STATE, s_host.result.nak);
+    TEST_ASSERT_EQUAL_UINT8(0x00u, s_host.result.arg);
+    TEST_ASSERT_EQUAL_UINT32(1u, s_commands[CAN_UPDATE_CMD_SERIAL]);
+    TEST_ASSERT_EQUAL_UINT32(0u, s_now);
+}
+static void test_serial_timeout_is_unknown_after_every_attempt(void)
+{
+    s_node_count = 0u;
+    can_flash_host_serial_t serial;
+    TEST_ASSERT_EQUAL(CAN_FLASH_HOST_STATUS_OK, query_serial(&serial));
+    TEST_ASSERT_FALSE(serial.known);
+    TEST_ASSERT_EQUAL_UINT32(CAN_FLASH_HOST_ATTEMPTS, s_commands[CAN_UPDATE_CMD_SERIAL]);
+    TEST_ASSERT_EQUAL_UINT32(CAN_FLASH_HOST_ATTEMPTS, s_host.result.attempts);
+    TEST_ASSERT_EQUAL_UINT32(CAN_FLASH_HOST_ATTEMPTS * CAN_FLASH_HOST_ACK_MS, s_now);
+}
+/* A running app parses 0x0B as no app-control opcode and stays silent. */
+static void test_serial_running_app_is_silent(void)
+{
+    provision_serial(0u, "S3-001-IDU");
+    s_app_mode[0] = true;
+    can_flash_host_serial_t serial;
+    TEST_ASSERT_EQUAL(CAN_FLASH_HOST_STATUS_OK, query_serial(&serial));
+    TEST_ASSERT_FALSE(serial.known);
+    TEST_ASSERT_EQUAL_UINT32(CAN_FLASH_HOST_ATTEMPTS, s_commands[CAN_UPDATE_CMD_SERIAL]);
+    TEST_ASSERT_EQUAL_UINT32(0u, s_app_restarts);
+}
+static void test_serial_partial_burst_is_retried(void)
+{
+    provision_serial(0u, "S3-001-IDU");
+    s_serial_drop_frame = 2u;
+    can_flash_host_serial_t serial;
+    TEST_ASSERT_EQUAL(CAN_FLASH_HOST_STATUS_OK, query_serial(&serial));
+    TEST_ASSERT_TRUE(serial.known);
+    TEST_ASSERT_EQUAL_STRING("S3-001-IDU", serial.serial);
+    TEST_ASSERT_EQUAL_UINT32(2u, s_commands[CAN_UPDATE_CMD_SERIAL]);
+}
+/* Bytes past serial_len must be 0x00, and serial_len at most 32: otherwise no serial is reported. */
+static void test_serial_shifted_or_oversized_burst_is_unknown(void)
+{
+    provision_serial(0u, "S3-001-IDU");
+    s_serial_len[0] = 4u;
+    can_flash_host_serial_t serial;
+    TEST_ASSERT_EQUAL(CAN_FLASH_HOST_STATUS_OK, query_serial(&serial));
+    TEST_ASSERT_FALSE(serial.known);
+    TEST_ASSERT_EQUAL_UINT32(CAN_FLASH_HOST_ATTEMPTS, s_commands[CAN_UPDATE_CMD_SERIAL]);
+    s_serial_len[0] = SERIAL_RECORD_STR_MAX + 1u;
+    TEST_ASSERT_EQUAL(CAN_FLASH_HOST_STATUS_OK, query_serial(&serial));
+    TEST_ASSERT_FALSE(serial.known);
+}
+static void test_serial_malformed_dlc_is_unknown(void)
+{
+    provision_serial(0u, "S3-001-IDU");
+    s_bad_dlc = true;
+    can_flash_host_serial_t serial;
+    TEST_ASSERT_EQUAL(CAN_FLASH_HOST_STATUS_OK, query_serial(&serial));
+    TEST_ASSERT_FALSE(serial.known);
+}
+static void test_serial_transport_error_and_invalid_args(void)
+{
+    can_flash_host_serial_t serial;
+    TEST_ASSERT_EQUAL(CAN_FLASH_HOST_STATUS_INVALID_ARG, can_flash_host_serial(NULL, 1u, 1u, &serial));
+    TEST_ASSERT_EQUAL(CAN_FLASH_HOST_STATUS_INVALID_ARG, can_flash_host_serial(&s_host, 0x800u, 1u, &serial));
+    TEST_ASSERT_EQUAL(CAN_FLASH_HOST_STATUS_INVALID_ARG, can_flash_host_serial(&s_host, 1u, 0x800u, &serial));
+    TEST_ASSERT_EQUAL(CAN_FLASH_HOST_STATUS_INVALID_ARG, can_flash_host_serial(&s_host, 1u, 1u, NULL));
+    TEST_ASSERT_EQUAL_UINT32(0u, s_commands[CAN_UPDATE_CMD_SERIAL]);
+    s_fail_send = true;
+    TEST_ASSERT_EQUAL(CAN_FLASH_HOST_STATUS_TRANSPORT, query_serial(&serial));
+    TEST_ASSERT_FALSE(serial.known);
+}
+/* The query is answered outside the engine: a flash right after it (and after a legacy NAK from
+ * the engine itself) still runs clean. */
+static void test_serial_query_leaves_the_update_session_alone(void)
+{
+    can_flash_host_serial_t serial;
+    TEST_ASSERT_EQUAL(CAN_FLASH_HOST_STATUS_OK, query_serial(&serial));  /* legacy NAK */
+    TEST_ASSERT_EQUAL(CAN_UPDATE_PHASE_IDLE, s_nodes[0].phase);
+    provision_serial(0u, "S3-001-IDU");
+    TEST_ASSERT_EQUAL(CAN_FLASH_HOST_STATUS_OK, query_serial(&serial));
+    TEST_ASSERT_TRUE(serial.known);
+    TEST_ASSERT_EQUAL(CAN_UPDATE_PHASE_IDLE, s_nodes[0].phase);
+    assert_clean(IMAGE_BYTES);
+}
+/* Discovery adds one SERIAL query per parked updater, answered at once by new and old updaters
+ * alike, so it costs no extra scan window. */
+static void test_discover_reports_updater_serials(void)
+{
+    mixed_bus();
+    provision_serial(2u, "S3-001-IDU");  /* 0x07: provisioned     */
+    provision_serial(4u, "");            /* 0x701: no serial      */
+    provision_serial(1u, "APP-HIDDEN");  /* 0x705: a running app  */
+    can_flash_host_node_t found[NODES_MAX];
+    uint32_t count;
+    TEST_ASSERT_EQUAL(CAN_FLASH_HOST_STATUS_OK, discover(found, NODES_MAX, &count));
+    TEST_ASSERT_EQUAL_UINT32(NODES_MAX, count);
+    assert_mixed_found(found);
+    TEST_ASSERT_FALSE(found[0].serial.known);            /* app                       */
+    TEST_ASSERT_TRUE(found[1].serial.known);
+    TEST_ASSERT_EQUAL_STRING("S3-001-IDU", found[1].serial.serial);
+    TEST_ASSERT_EQUAL_UINT8(10u, found[1].serial.serial_len);
+    TEST_ASSERT_TRUE(found[2].serial.known);
+    TEST_ASSERT_EQUAL_UINT8(0u, found[2].serial.serial_len);
+    TEST_ASSERT_FALSE(found[3].serial.known);            /* app: never asked          */
+    TEST_ASSERT_FALSE(found[4].serial.known);            /* legacy updater: NAK       */
+    TEST_ASSERT_EQUAL_UINT32(3u, s_commands[CAN_UPDATE_CMD_SERIAL]);
+    TEST_ASSERT_EQUAL_UINT32((38u - NODES_MAX) * CAN_FLASH_HOST_SCAN_MS, s_now);
+}
 static void test_scan_still_lists_updaters_only(void)
 {
     mixed_bus();
@@ -861,6 +1055,18 @@ int main(int argc, char **argv)
     RUN_TEST(test_discover_skips_corrupt_and_partial_app_bursts);
     RUN_TEST(test_discover_capacity_and_invalid_args);
     RUN_TEST(test_discover_transport_error);
+    RUN_TEST(test_serial_present);
+    RUN_TEST(test_serial_every_length);
+    RUN_TEST(test_serial_not_provisioned_is_known_and_empty);
+    RUN_TEST(test_serial_legacy_updater_nak_is_unknown);
+    RUN_TEST(test_serial_timeout_is_unknown_after_every_attempt);
+    RUN_TEST(test_serial_running_app_is_silent);
+    RUN_TEST(test_serial_partial_burst_is_retried);
+    RUN_TEST(test_serial_shifted_or_oversized_burst_is_unknown);
+    RUN_TEST(test_serial_malformed_dlc_is_unknown);
+    RUN_TEST(test_serial_transport_error_and_invalid_args);
+    RUN_TEST(test_serial_query_leaves_the_update_session_alone);
+    RUN_TEST(test_discover_reports_updater_serials);
     RUN_TEST(test_scan_still_lists_updaters_only);
     return UNITY_END();
 }

@@ -4,10 +4,10 @@
 //! by design, executing the protocol engine's effects against the flash-LP and CAN0 drivers.
 //! Session awaits carry NO timeout; the host owns every retry/timeout budget (SPEC §4.8). The
 //! only exits are the GO reset (R13) and an external reset. One clock does run: in parked mode
-//! a session that owns flash and sees no accepted frame for `FLASH_OWNER_IDLE_TIMEOUT` is
-//! dropped, so a host that walked away does not lock USB DFU out (the C++
-//! `flash_ownership_timeouts`). SERIAL queries are not such frames
-//! (`Engine::counts_as_activity`): a master polling serials cannot hold the session open.
+//! a session that owns flash and sees no activity for `FLASH_OWNER_IDLE_TIMEOUT` is dropped, so
+//! a host that walked away does not lock USB DFU out (the C++ `flash_ownership_timeouts`).
+//! Which frames are activity is the engine's decision (`Output::activity`): every protocol
+//! frame but SERIAL, so a master polling serials cannot hold the session open.
 //!
 //! Owns:        the CAN session loop: CAN0 bring-up (250 kbit/s, RX-filtered to the effective
 //!              cmd ID), RX polling cadence, ERASE chunking, and the terminal resets. Also
@@ -282,19 +282,18 @@ pub async fn run(mode: EntryMode, flash: &'static FlashMutex, provisioned: &'sta
         loop {
             match can.try_receive() {
                 Ok(Some(frame)) => {
-                    let (id, data) = (frame.id().as_raw(), frame.data());
-                    // App traffic on the command ID is not session activity,
-                    // and neither is a SERIAL query.
-                    let activity = session.engine.counts_as_activity(id, data);
                     let out = session.engine.handle(Event::Frame {
-                        id,
-                        data,
+                        id: frame.id().as_raw(),
+                        data: frame.data(),
                         flash_locked: FLASH_OWNER.held_by(FlashOwner::Dfu),
                     });
                     if session.handle_output(&mut can, out).await == SessionExit::Reset {
                         break 'serve;
                     }
-                    if activity {
+                    // App traffic on the command ID is not session activity,
+                    // and neither is a SERIAL query: the engine says which
+                    // frame is.
+                    if out.activity {
                         last_frame = Instant::now();
                     }
                     // An ERASE is queued: take no further frame until it has

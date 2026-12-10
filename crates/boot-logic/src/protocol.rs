@@ -13,7 +13,7 @@
 //! Invariants:  the machine can never wedge: a completion matching no outstanding effect is
 //!              ignored, and a frame arriving mid-effect is NAKed `ERR_STATE` rather than
 //!              corrupting the in-flight operation. Only protocol frames are answered
-//!              ([`Engine::accepts_frame`]); anything else on the command ID is app traffic
+//!              (`Engine::accepts_frame`); anything else on the command ID is app traffic
 //!              and draws no reply.
 //! Errors:      reported on the wire as NAK codes (`ERR_*`), never as `Result`; a frame that
 //!              is not a protocol frame gets no reply at all.
@@ -49,9 +49,9 @@
 //! `0x09` and `0x0A` are commands of the ESP32 bootloaders (APP_INFO, ENTER_UPDATER,
 //! EXIT_UPDATER) and are no protocol frames here. SERIAL differs from INFO in two ways:
 //!
-//! - **It is not session activity** ([`Engine::counts_as_activity`]), in any phase. A master
-//!   that polls the serials of a bus must not keep alive a session its host walked away from,
-//!   and with it the hold on flash. INFO counts, as it always did.
+//! - **It is not session activity** ([`Output::activity`]), in any phase. A master that polls
+//!   the serials of a bus must not keep alive a session its host walked away from, and with it
+//!   the hold on flash. INFO counts, as it always did.
 //! - **It draws no reply between the ERASE of a session and the ACK of its VERIFY**: while an
 //!   effect is outstanding, and in `Transfer` and `Transferred`, the phases in which DATA
 //!   frames are protocol frames. The task transmits the five reply frames without taking a
@@ -154,6 +154,11 @@ pub const DATA_BYTES_PER_FRAME: usize = DATA_BYTES_PER_FRAME_U32 as usize;
 const DATA_BYTES_PER_FRAME_U32: u32 = 6;
 /// Distinct DATA sequence numbers: the seq is one byte and wraps.
 const SEQ_COUNT: u32 = 256;
+/// How long a session that owns flash may go without activity
+/// ([`Output::activity`]) before the task drops it, in milliseconds (the C++
+/// `CAN_UPDATE_IDLE_TIMEOUT_MS`). The task's clock and the host tests of the
+/// idle rule both run on this value.
+pub const IDLE_TIMEOUT_MS: u64 = 20_000;
 /// Frames in the INFO reply, and in the SERIAL reply: 1 header + 4 text
 /// frames (SPEC §4.7).
 pub const INFO_REPLY_FRAMES: usize = 5;
@@ -246,7 +251,7 @@ pub enum Effect {
 #[derive(Debug, Clone, Copy)]
 pub enum Event<'a> {
     /// A received CAN frame: 11-bit `id` and its payload (`data.len()` =
-    /// DLC). Frames [`Engine::accepts_frame`] rejects are ignored.
+    /// DLC). Frames that are not protocol frames are ignored.
     Frame {
         /// Received 11-bit CAN ID.
         id: u16,
@@ -268,36 +273,47 @@ pub enum Event<'a> {
 }
 
 /// What one [`Engine::handle`] call asks of the task: transmit `reply` (if
-/// any) on the boot→host ID, then perform `effect` (if any).
+/// any) on the boot→host ID, then perform `effect` (if any), and restart the
+/// session's idle clock when `activity` is set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Output {
     /// Reply frame payload (always DLC 8) or `None` — mid-window DATA frames
     /// and frames that are not protocol frames produce no reply (SPEC §4.4,
-    /// [`Engine::accepts_frame`]).
+    /// `Engine::accepts_frame`).
     pub reply: Option<[u8; 8]>,
     /// Side effect to perform, or `None`.
     pub effect: Option<Effect>,
+    /// True when the event was a frame that is activity of the update
+    /// session: a protocol frame (`Engine::accepts_frame`) other than SERIAL,
+    /// whatever the answer. The task drops a session that owns flash once
+    /// [`IDLE_TIMEOUT_MS`] have passed since the last such frame, so app
+    /// traffic on the command ID does not hold a session open, and neither
+    /// does a stream of SERIAL queries, in any phase. INFO counts.
+    pub activity: bool,
 }
 
 impl Output {
+    // `activity` is false in all three: `Engine::on_frame` alone sets it.
+
     const fn none() -> Self {
         Self {
             reply: None,
             effect: None,
+            activity: false,
         }
     }
 
     const fn reply(frame: [u8; 8]) -> Self {
         Self {
             reply: Some(frame),
-            effect: None,
+            ..Self::none()
         }
     }
 
     const fn effect(effect: Effect) -> Self {
         Self {
-            reply: None,
             effect: Some(effect),
+            ..Self::none()
         }
     }
 }
@@ -389,7 +405,7 @@ impl Engine {
     ///
     /// [`Engine::handle`] ignores every other frame — answering it would
     /// only put noise on the reply ID.
-    pub fn accepts_frame(&self, id: u16, data: &[u8]) -> bool {
+    pub(crate) fn accepts_frame(&self, id: u16, data: &[u8]) -> bool {
         if id != self.cmd_id {
             return false;
         }
@@ -417,17 +433,8 @@ impl Engine {
             .all(|(i, &byte)| mask >> i & 1 == 0 || byte == FILL)
     }
 
-    /// True when a received frame is activity of the update session: a
-    /// protocol frame ([`Engine::accepts_frame`]) other than SERIAL. The
-    /// task's idle timeout counts from the last such frame, so app traffic
-    /// on the command ID does not hold a session open, and neither does a
-    /// stream of SERIAL queries, in any phase. INFO counts.
-    pub fn counts_as_activity(&self, id: u16, data: &[u8]) -> bool {
-        self.accepts_frame(id, data) && data.first() != Some(&CMD_SERIAL)
-    }
-
     /// Advance the machine by one event. Never panics on any input; frames
-    /// that are not protocol frames are ignored ([`Engine::accepts_frame`]),
+    /// that are not protocol frames are ignored (`Engine::accepts_frame`),
     /// ill-timed commands produce an `ERR_STATE` NAK.
     pub fn handle(&mut self, event: Event<'_>) -> Output {
         match event {
@@ -466,6 +473,17 @@ impl Engine {
         let Ok(frame) = <&[u8; 8]>::try_from(data) else {
             return Output::none();
         };
+        Output {
+            // Whatever the answer: a NAKed command and an INFO query count,
+            // a SERIAL query never does.
+            activity: frame[0] != CMD_SERIAL,
+            ..self.on_protocol_frame(frame, flash_locked)
+        }
+    }
+
+    /// A frame `accepts_frame` admitted. The output's `activity` is the
+    /// caller's to set.
+    fn on_protocol_frame(&mut self, frame: &[u8; 8], flash_locked: bool) -> Output {
         let cmd = frame[0];
         if cmd == CMD_INFO {
             return Output::effect(Effect::SendInfo);
@@ -521,8 +539,8 @@ impl Engine {
                 Output::reply(ack(CMD_VERIFY, 0))
             }
             (CMD_GO, Phase::Verified) => Output {
-                reply: Some(ack(CMD_GO, 0)),
                 effect: Some(Effect::Reset),
+                ..Output::reply(ack(CMD_GO, 0))
             },
             _ => Output::reply(nak(cmd, ERR_STATE, 0)),
         }
@@ -866,6 +884,14 @@ mod tests {
         Engine::new(CMD_ID)
     }
 
+    /// `out` as the engine gives it for a frame that is session activity.
+    fn active(out: Output) -> Output {
+        Output {
+            activity: true,
+            ..out
+        }
+    }
+
     fn hello_frame() -> [u8; 8] {
         [CMD_HELLO, PROTOCOL_VERSION, F, F, F, F, F, F]
     }
@@ -949,7 +975,11 @@ mod tests {
             if sent == target {
                 return out;
             }
-            assert_eq!(out, Output::none(), "mid-window frame must be silent");
+            assert_eq!(
+                out,
+                active(Output::none()),
+                "mid-window frame must be silent"
+            );
         }
     }
 
@@ -1232,10 +1262,10 @@ mod tests {
         fn size_needs_same_size() {
             let mut e = engine_in_phase(Phase::Sized);
             let out = e.handle_frame(CMD_ID, &size_frame(16));
-            assert_eq!(out, Output::reply(ack(CMD_SIZE, 0)));
+            assert_eq!(out, active(Output::reply(ack(CMD_SIZE, 0))));
             // A different size is a new command in the wrong phase.
             let out = e.handle_frame(CMD_ID, &size_frame(24));
-            assert_eq!(out, Output::reply(nak(CMD_SIZE, ERR_STATE, 0)));
+            assert_eq!(out, active(Output::reply(nak(CMD_SIZE, ERR_STATE, 0))));
             assert_eq!(e.phase(), Phase::Sized);
             // The session goes on with the size first declared.
             e.handle_frame(CMD_ID, &erase_frame());
@@ -1252,7 +1282,7 @@ mod tests {
             let out = e.handle_frame(CMD_ID, &erase_frame());
             assert_eq!(
                 out,
-                Output::reply(ack(CMD_ERASE, 0)),
+                active(Output::reply(ack(CMD_ERASE, 0))),
                 "nothing erased again"
             );
             assert_eq!(e.phase(), Phase::Transfer);
@@ -1260,15 +1290,15 @@ mod tests {
             let img = make_image(16);
             assert_eq!(
                 e.handle_frame(CMD_ID, &data_frame(0, &img[..6])),
-                Output::none()
+                active(Output::none())
             );
             let out = e.handle_frame(CMD_ID, &erase_frame());
-            assert_eq!(out, Output::reply(nak(CMD_ERASE, ERR_STATE, 0)));
+            assert_eq!(out, active(Output::reply(nak(CMD_ERASE, ERR_STATE, 0))));
             // A rewind empties the window again: back to "no data yet".
             let out = e.handle_frame(CMD_ID, &data_frame(7, &img[..6]));
-            assert_eq!(out, Output::reply(nak(CMD_DATA, ERR_SEQ, 0)));
+            assert_eq!(out, active(Output::reply(nak(CMD_DATA, ERR_SEQ, 0))));
             let out = e.handle_frame(CMD_ID, &erase_frame());
-            assert_eq!(out, Output::reply(ack(CMD_ERASE, 0)));
+            assert_eq!(out, active(Output::reply(ack(CMD_ERASE, 0))));
         }
 
         /// Once a block is programmed, a repeated ERASE is out of order.
@@ -1280,7 +1310,7 @@ mod tests {
             send_window(&mut e, &img, 0, 0);
             e.handle(Event::ProgramDone(true));
             let out = e.handle_frame(CMD_ID, &erase_frame());
-            assert_eq!(out, Output::reply(nak(CMD_ERASE, ERR_STATE, 0)));
+            assert_eq!(out, active(Output::reply(nak(CMD_ERASE, ERR_STATE, 0))));
         }
 
         /// A repeated VERIFY is re-ACKed, without a second commit, only with the
@@ -1289,9 +1319,13 @@ mod tests {
         fn verify_needs_committed_crc() {
             let mut e = engine_in_phase(Phase::Verified); // committed 0x1234_5678
             let out = e.handle_frame(CMD_ID, &verify_frame(0x1234_5678));
-            assert_eq!(out, Output::reply(ack(CMD_VERIFY, 0)), "no second commit");
+            assert_eq!(
+                out,
+                active(Output::reply(ack(CMD_VERIFY, 0))),
+                "no second commit"
+            );
             let out = e.handle_frame(CMD_ID, &verify_frame(0x1234_5679));
-            assert_eq!(out, Output::reply(nak(CMD_VERIFY, ERR_STATE, 0)));
+            assert_eq!(out, active(Output::reply(nak(CMD_VERIFY, ERR_STATE, 0))));
             assert_eq!(e.phase(), Phase::Verified);
             let out = e.handle_frame(CMD_ID, &go_frame());
             assert_eq!(out.effect, Some(Effect::Reset));
@@ -1314,10 +1348,10 @@ mod tests {
             for seq in [86u8, 87] {
                 let frame = data_frame(seq, &[0; 6]);
                 assert!(e.accepts_frame(CMD_ID, &frame));
-                assert_eq!(e.handle_frame(CMD_ID, &frame), Output::none());
+                assert_eq!(e.handle_frame(CMD_ID, &frame), active(Output::none()));
             }
             let out = e.handle_frame(CMD_ID, &data_frame(88, &[0; 6]));
-            assert_eq!(out, Output::reply(ack(CMD_DATA, 88)));
+            assert_eq!(out, active(Output::reply(ack(CMD_DATA, 88))));
             assert_eq!(e.phase(), Phase::Transferred);
             // Seqs outside that window are app traffic.
             for seq in [85u8, 89, 0] {
@@ -1348,7 +1382,7 @@ mod tests {
             assert!(!e.accepts_frame(CMD_ID, &data_frame(171, &[0; 6])));
             assert!(!e.accepts_frame(CMD_ID, &data_frame(16, &[0; 6])));
             let out = e.handle_frame(CMD_ID, &data_frame(15, &[0; 6]));
-            assert_eq!(out, Output::reply(ack(CMD_DATA, 15)));
+            assert_eq!(out, active(Output::reply(ack(CMD_DATA, 15))));
             assert_eq!(resend(&mut e, 172, 0..100), [(99, ack(CMD_DATA, 15))]);
         }
 
@@ -1607,7 +1641,7 @@ mod tests {
         for chunk in img[..2046].chunks(6) {
             assert_eq!(
                 e.handle_frame(CMD_ID, &data_frame(seq, chunk)),
-                Output::none()
+                active(Output::none())
             );
             seq = seq.wrapping_add(1);
         }
@@ -1633,7 +1667,7 @@ mod tests {
         // Final window: 10 bytes → frames seq 86 (6 B) and 87 (4 B).
         assert_eq!(
             e.handle_frame(CMD_ID, &data_frame(86, &img[2048..2054])),
-            Output::none()
+            active(Output::none())
         );
         let out = e.handle_frame(CMD_ID, &data_frame(87, &img[2054..2058]));
         assert_eq!(out.effect, Some(Effect::Program { offset: 2048 }));
@@ -1658,7 +1692,7 @@ mod tests {
         enter_transfer(&mut e, 10);
         assert_eq!(
             e.handle_frame(CMD_ID, &data_frame(0, &img[..6])),
-            Output::none()
+            active(Output::none())
         );
         let out = e.handle_frame(CMD_ID, &data_frame(1, &img[6..]));
         assert_eq!(out.effect, Some(Effect::Program { offset: 8 }));
@@ -1701,7 +1735,7 @@ mod tests {
             enter_transfer(&mut e, 8);
             assert_eq!(
                 e.handle_frame(CMD_ID, &data_frame(0, &img[..6])),
-                Output::none()
+                active(Output::none())
             );
             let out = e.handle_frame(CMD_ID, &data_frame(1, &img[6..]));
             assert_eq!(out.effect, None);
@@ -1732,11 +1766,11 @@ mod tests {
             // Window 1 starts at seq 86. Send two good frames, then skip one.
             assert_eq!(
                 e.handle_frame(CMD_ID, &data_frame(86, &img[2048..2054])),
-                Output::none()
+                active(Output::none())
             );
             assert_eq!(
                 e.handle_frame(CMD_ID, &data_frame(87, &img[2054..2060])),
-                Output::none()
+                active(Output::none())
             );
             // Frame seq 88 lost; 89 arrives.
             let out = e.handle_frame(CMD_ID, &data_frame(89, &img[2066..2072]));
@@ -2006,7 +2040,7 @@ mod tests {
             assert!(!e.owns_flash());
             // The host's next command is out of order; HELLO starts over.
             let out = e.handle_frame(CMD_ID, &erase_frame());
-            assert_eq!(out, Output::reply(nak(CMD_ERASE, ERR_STATE, 0)));
+            assert_eq!(out, active(Output::reply(nak(CMD_ERASE, ERR_STATE, 0))));
             assert_eq!(hello(&mut e).reply, Some(hello_ack_bytes()));
         }
 
@@ -2031,7 +2065,7 @@ mod tests {
             for (phase, frame) in cases {
                 let mut e = engine_in_phase(phase);
                 let out = locked(&mut e, &frame);
-                assert_eq!(out, Output::reply(nak(frame[0], ERR_STATE, 0)));
+                assert_eq!(out, active(Output::reply(nak(frame[0], ERR_STATE, 0))));
                 assert_eq!(e.phase(), phase);
                 // Unlocked, the same frame is acted on.
                 let out = e.handle_frame(CMD_ID, &frame);
@@ -2140,7 +2174,7 @@ mod tests {
         enter_transfer(&mut e, img.len() as u32);
         assert_eq!(
             e.handle_frame(CMD_ID, &data_frame(0, &img[..6])),
-            Output::none()
+            active(Output::none())
         );
         // INFO mid-window: served, state untouched.
         let out = e.handle_frame(CMD_ID, &[CMD_INFO, F, F, F, F, F, F, F]);
@@ -2149,7 +2183,7 @@ mod tests {
         // The window continues seamlessly at seq 1.
         assert_eq!(
             e.handle_frame(CMD_ID, &data_frame(1, &img[6..12])),
-            Output::none()
+            active(Output::none())
         );
     }
 
@@ -2200,10 +2234,7 @@ mod tests {
             for phase in ALL_PHASES {
                 let expected = match phase {
                     Phase::Transfer | Phase::Transferred => Output::none(),
-                    _ => Output {
-                        reply: None,
-                        effect: Some(Effect::SendSerial),
-                    },
+                    _ => Output::effect(Effect::SendSerial),
                 };
                 for flash_locked in [false, true] {
                     let mut e = engine_in_phase(phase);
@@ -2230,7 +2261,7 @@ mod tests {
             enter_transfer(&mut e, img.len() as u32);
             assert_eq!(
                 e.handle_frame(CMD_ID, &data_frame(0, &img[..6])),
-                Output::none()
+                active(Output::none())
             );
             assert_eq!(e.handle_frame(CMD_ID, &serial_frame()), Output::none());
             let info = e.handle_frame(CMD_ID, &[CMD_INFO, F, F, F, F, F, F, F]);
@@ -2238,7 +2269,7 @@ mod tests {
             // The window continues seamlessly at seq 1.
             assert_eq!(
                 e.handle_frame(CMD_ID, &data_frame(1, &img[6..12])),
-                Output::none()
+                active(Output::none())
             );
         }
 
@@ -2264,7 +2295,7 @@ mod tests {
                     assert_eq!(out.reply, Some(ack_bytes(CMD_DATA, seq)));
                     acks += 1;
                 } else {
-                    assert_eq!(out, Output::none());
+                    assert_eq!(out, active(Output::none()));
                 }
                 seq = seq.wrapping_add(1);
             }
@@ -2282,42 +2313,65 @@ mod tests {
 
         /// SERIAL is never session activity, in any phase and whether it is
         /// answered or not; INFO is, as it always was, and so is every other
-        /// protocol frame. App traffic on the command ID is not.
+        /// protocol frame, a NAKed one included. App traffic on the command
+        /// ID is not.
         #[test]
         fn never_counts_as_activity() {
+            let activity = |phase, id, data: &[u8]| {
+                let mut e = engine_in_phase(phase);
+                e.handle_frame(id, data).activity
+            };
+            let info = [CMD_INFO, F, F, F, F, F, F, F];
             for phase in ALL_PHASES {
-                let e = engine_in_phase(phase);
-                assert!(!e.counts_as_activity(CMD_ID, &serial_frame()), "{phase:?}");
-                assert!(
-                    e.counts_as_activity(CMD_ID, &[CMD_INFO, F, F, F, F, F, F, F]),
-                    "{phase:?}"
-                );
-                assert!(e.counts_as_activity(CMD_ID, &hello_frame()), "{phase:?}");
-                assert!(!e.counts_as_activity(CMD_ID, &[0x08, F, F, F, F, F, F, F]));
-                assert!(!e.counts_as_activity(0x79F, &hello_frame()));
-                assert!(!e.counts_as_activity(CMD_ID, &[]));
+                assert!(!activity(phase, CMD_ID, &serial_frame()), "{phase:?}");
+                assert!(activity(phase, CMD_ID, &info), "{phase:?}");
+                assert!(activity(phase, CMD_ID, &hello_frame()), "{phase:?}");
+                // ACKed in `Verified`, NAKed `ERR_STATE` everywhere else.
+                assert!(activity(phase, CMD_ID, &go_frame()), "{phase:?}");
+                assert!(!activity(phase, CMD_ID, &[0x08, F, F, F, F, F, F, F]));
+                assert!(!activity(phase, 0x79F, &hello_frame()));
+                assert!(!activity(phase, 0x79F, &serial_frame()));
+                assert!(!activity(phase, CMD_ID, &[]));
             }
-            let e = engine_in_phase(Phase::Transfer);
-            assert!(e.counts_as_activity(CMD_ID, &data_frame(0, &[1, 2, 3, 4, 5, 6])));
+            let data = data_frame(0, &[1, 2, 3, 4, 5, 6]);
+            assert!(activity(Phase::Transfer, CMD_ID, &data));
+            // App traffic outside a transfer.
+            assert!(!activity(Phase::Idle, CMD_ID, &data));
+
+            // With an effect outstanding: SERIAL draws nothing and still
+            // does not count; INFO and a NAKed command do.
+            let mut e = engine_in_phase(Phase::Sized);
+            e.handle_frame(CMD_ID, &erase_frame());
+            assert!(!e.handle_frame(CMD_ID, &serial_frame()).activity);
+            assert!(e.handle_frame(CMD_ID, &info).activity);
+            assert!(e.handle_frame(CMD_ID, &erase_frame()).activity);
         }
 
-        /// The idle rule of `bootloader/src/tasks/can_update.rs`, on a clock
-        /// in seconds: a session that owns flash is dropped once
-        /// `IDLE_TIMEOUT_S` have passed since the last frame that counts as
-        /// activity. One `frame` arrives per second for `seconds` seconds;
-        /// returns the second at which the session was dropped.
-        fn poll_until_dropped(e: &mut Engine, frame: &[u8; 8], seconds: u32) -> Option<u32> {
-            const IDLE_TIMEOUT_S: u32 = 20;
-            let mut last_activity = 0;
-            for now in 1..=seconds {
-                let activity = e.counts_as_activity(CMD_ID, frame);
-                e.handle_frame(CMD_ID, frame);
-                if activity {
-                    last_activity = now;
+        /// The completion of an effect is no frame, so no activity of its own.
+        #[test]
+        fn completions_are_no_activity() {
+            let mut e = engine_in_phase(Phase::Sized);
+            e.handle_frame(CMD_ID, &erase_frame());
+            let out = e.handle(Event::EraseDone(true));
+            assert_eq!(out, Output::reply(ack(CMD_ERASE, 0)));
+            assert!(!out.activity);
+        }
+
+        /// The task's idle clock (`bootloader/src/tasks/can_update.rs`), in
+        /// milliseconds: it restarts at every output with `activity` set,
+        /// and a session that owns flash is dropped once [`IDLE_TIMEOUT_MS`]
+        /// have passed on it. One `frame` arrives per second for `seconds`
+        /// seconds; returns the second at which the session was dropped.
+        fn poll_until_dropped(e: &mut Engine, frame: &[u8; 8], seconds: u64) -> Option<u64> {
+            let mut last_activity_ms = 0;
+            for second in 1..=seconds {
+                let now_ms = second * 1000;
+                if e.handle_frame(CMD_ID, frame).activity {
+                    last_activity_ms = now_ms;
                 }
-                if e.owns_flash() && now - last_activity >= IDLE_TIMEOUT_S {
+                if e.owns_flash() && now_ms - last_activity_ms >= IDLE_TIMEOUT_MS {
                     e.end_session();
-                    return Some(now);
+                    return Some(second);
                 }
             }
             None
@@ -2339,7 +2393,7 @@ mod tests {
                 assert!(e.owns_flash());
                 assert_eq!(
                     poll_until_dropped(&mut e, &serial_frame(), 60),
-                    Some(20),
+                    Some(IDLE_TIMEOUT_MS / 1000),
                     "{phase:?}"
                 );
                 assert_eq!(e.phase(), Phase::Idle);

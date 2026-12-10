@@ -72,6 +72,7 @@ pub use boot_logic::flash_owner::FlashOwner;
 use boot_logic::flash_owner::FlashOwnerLatch;
 use boot_logic::image_meta;
 use boot_logic::memory_map::{APP_BASE, SERIAL_RECORD_ADDR};
+use boot_logic::protocol::IDLE_TIMEOUT_MS;
 use boot_logic::serial_record::{self, UnitSerial};
 use cortex_m::peripheral::scb::SystemHandler;
 use cortex_m::peripheral::syst::SystClkSource;
@@ -167,15 +168,16 @@ static FLASH: StaticCell<FlashMutex> = StaticCell::new();
 ///   ownership timeout.
 ///
 /// A transport that goes silent must not lock the other out until a reset:
-/// each releases after [`FLASH_OWNER_IDLE_TIMEOUT`] without an accepted
-/// frame (CAN) or block (DFU). Nothing is erased then; the
-/// update-in-progress marker keeps the board parked until an update
-/// completes.
+/// each releases after [`FLASH_OWNER_IDLE_TIMEOUT`] without a frame that
+/// counts as session activity (CAN: any protocol frame except SERIAL) or an
+/// accepted block (DFU). Nothing is erased then; the update-in-progress
+/// marker keeps the board parked until an update completes.
 pub static FLASH_OWNER: FlashOwnerLatch = FlashOwnerLatch::new();
 
-/// How long a silent transport keeps [`FLASH_OWNER`] (the C++
-/// `CAN_UPDATE_IDLE_TIMEOUT_MS`).
-pub const FLASH_OWNER_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a silent transport keeps [`FLASH_OWNER`]: `boot_logic`'s
+/// [`IDLE_TIMEOUT_MS`] (the C++ `CAN_UPDATE_IDLE_TIMEOUT_MS`), the value its
+/// host tests run the CAN idle rule on.
+pub const FLASH_OWNER_IDLE_TIMEOUT: Duration = Duration::from_millis(IDLE_TIMEOUT_MS);
 
 /// What the board was provisioned with at flash time.
 pub struct Provisioned {

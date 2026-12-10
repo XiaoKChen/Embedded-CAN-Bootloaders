@@ -12,7 +12,8 @@
 //! Errors:      [`ParseError`], in check order magic, version, lens, CRC (plus `Truncated`);
 //!              callers fall back to compiled defaults.
 //! Depends on:  `crc32`.
-//! See also:    `protocol.rs` (CAN IDs and the INFO name field).
+//! See also:    `protocol.rs` (CAN IDs and the INFO name field); `serial_record.rs` (the unit
+//!              serial record, `0x100` above this block in the same data-flash block).
 //!
 //! Fallback ladder (R17/R40): unreadable/absent/corrupt block → compiled
 //! defaults for everything; valid **v1** block → names from the block, both

@@ -198,8 +198,20 @@ uv run can_flash.py --scan --interface slcan --channel COM5
 uv run can_flash.py --scan --scan-from 0x700 --scan-to 0x73F --interface slcan --channel COM5
 ```
 
-Output is a table of `NAME  CMD_ID → REPLY_ID  PROTO`. Then flash a specific
-board by passing its pair to a normal flash run:
+Output is a table of `NAME  CMD_ID → REPLY_ID  PROTO  SERIAL`. `SERIAL` is the
+board's unit serial: each board found is asked once with SERIAL (CMD `0x0B`) on
+its own pair. It shows `(none)` when no serial is provisioned and `(unknown)`
+for an updater that predates the command, which is otherwise listed exactly as
+before. Every updater answers at once (the serial, or the older updater's NAK),
+so the scan takes no longer; only an updater in the middle of a firmware
+transfer stays silent, which costs one probe timeout and also shows
+`(unknown)`. A reply is taken as a serial only when all five frames are DLC 8,
+the length is at most 32, every serial byte is printable ASCII and the padding
+is `0x00`; anything else is `(unknown)`, never an error. Device-supplied names
+and serials never reach the terminal raw: the table replaces characters outside
+printable ASCII with `?`, `--info` prints them quoted and escaped, and the TUI
+also escapes markup.
+Then flash a specific board by passing its pair to a normal flash run:
 
 ```sh
 uv run can_flash.py app.bin --id-tx 0x700 --id-rx 0x711 --interface slcan --channel COM5
@@ -253,7 +265,7 @@ Options:
 | `--enter-bootloader` | off | reboot a running app into the bootloader via the Airform `/enter_bootloader` RPC first; then flash (or, with no firmware, just reboot and exit) |
 | `--board-rx` | `0x07` | target board Airform RX CAN ID (host → board) for the `/enter_bootloader` RPC |
 | `--board-tx` | `0x08` | target board Airform TX CAN ID (board → host, Flow Control) |
-| `--info` | off | ask the parked bootloader (at `--id-tx`/`--id-rx`) for its product name and exit |
+| `--info` | off | ask the parked bootloader (at `--id-tx`/`--id-rx`) for its product name and unit serial and exit: the `INFO: ...` line as before, then `SERIAL: '<serial>'`, `SERIAL: not provisioned` or `SERIAL: unknown (the updater does not report one)` |
 | `--app-info` | off | ask a **running** node app (at `--id-tx`/`--id-rx`) for its project name and version (APP_INFO) and exit; run it alone |
 | `--enter-updater` | off | ask a **running** node app to restart into its CAN updater (ENTER_UPDATER) first; then flash (or, with no firmware, just park it and exit) |
 | `--exit-updater` | off | release a node **parked in its updater** (EXIT_UPDATER, `0x0A`, at `--id-tx`/`--id-rx`): it restarts into its `otadata`-selected app (2 s per attempt, then up to 5 s of APP_INFO re-probing); run it alone |
@@ -279,9 +291,12 @@ python can_flash.py --selftest
 Runs HELLO→SIZE→ERASE→DATA→VERIFY→GO against a fake bootloader thread on
 python-can's `virtual` interface, including a forced sequence-gap NAK to
 exercise the window-rewind path, and asserts the received image matches.
-It also brings up **two** fake bootloaders on distinct cmd/reply ID pairs and
-asserts `--scan`'s broad listen discovers both (correct name, cmd, and reply ID)
-while ignoring a decoy cmd ID no board answers. It also checks a golden vector:
+It also brings up **three** fake bootloaders on distinct cmd/reply ID pairs and
+asserts `--scan`'s broad listen discovers all of them (correct name, cmd, reply ID
+and unit serial: one provisioned, one without a serial, one updater that predates
+SERIAL) while ignoring a decoy cmd ID no board answers, and that an updater in the
+middle of a transfer, a serial with a control character and a badly framed SERIAL
+reply all read as "unknown". It also checks a golden vector:
 that the encoded `/enter_bootloader`
 `Uart_Packet` matches the exact bytes the device's `Uart_Communication`
 library would parse, the APP_INFO / ENTER_UPDATER / EXIT_UPDATER golden vectors shared with
@@ -310,6 +325,7 @@ Required order: HELLO → SIZE → ERASE → DATA windows → VERIFY → GO.
 | VERIFY | `0x05` | bytes2..5 = CRC32 of image (uint32 LE, IEEE/zlib) | |
 | GO | `0x06` | — | boot the application |
 | INFO | `0x07` | — | updater identifies itself (5-frame reply, `--info`/`--scan`) |
+| SERIAL | `0x0B` | — | parked **updater** reports its unit serial: header `{0x79, 0x0B, serial_len, 0x01, FF…}` + the 32-byte serial field (5 frames, `serial_len` 0 = none provisioned); an updater that predates it NAKs `{0x79, 0x0B, 0x05, 0x00, ...}` = serial unknown; a running app, and an updater in the middle of a transfer, are silent |
 | APP_INFO | `0x08` | byte1 = protocol version | answered by a **running app** only (9-frame reply, below) |
 | ENTER_UPDATER | `0x09` | byte1 = protocol version, bytes2..5 = key `0xB007CAFE` (uint32 LE) | running app ACKs, then restarts into its updater |
 | EXIT_UPDATER | `0x0A` | byte1 = protocol version, bytes2..5 = key `0xB007CAFE` (uint32 LE) | idle **updater** ACKs `{0x79, 0x0A, 0x00, 0x00}`, then restarts into its app (`--exit-updater`); NAKs carry arg `0x0A`: `0x05` bad request or GO already done, `0x07` nothing bootable, `0x02` counters not cleared; a legacy updater's NAK has arg `0x00` |

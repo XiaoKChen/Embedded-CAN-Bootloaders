@@ -6,14 +6,16 @@
 //! the `tud_dfu_*` callbacks of its `main.c`, and the parts of TinyUSB's device stack and DFU
 //! class those sit on.
 //!
-//! Owns:        the USB identity and descriptors (VID/PID, the serial-number format, the
+//! Owns:        the USB identity and descriptors (VID/PID, which text the serial-number string
+//!              carries — the provisioned unit serial, else the chip's unique ID — and the
 //!              memory-layout strings), the
 //!              standard-request subset below, the DFU class requests ([`DfuDevice`]), the DFU
 //!              state machine (`DfuMachine`), the storage seam it drives ([`DfuStorage`]) and
 //!              the control-IN packetisation rule ([`in_packets`]).
 //! Not here:    moving EP0 packets (`bootloader/src/drivers/usbfs.rs`); flash access, the LED
 //!              and the DETACH reset (`bootloader/src/tasks/usb_dfu.rs`); reading the config
-//!              block (`dfu_config`, `bootloader/src/main.rs`).
+//!              block and the unit serial record (`dfu_config`, `serial_record`,
+//!              `bootloader/src/main.rs`).
 //! Invariants:  downloads clamp at the 119-block app slot (SPEC §6.3 oversize guard). A download
 //!              never leaves a bootable half-written image: the update-in-progress marker is
 //!              in place before the first app-slot erase, and the image's vector unit and then
@@ -23,7 +25,7 @@
 //!              EP0; `DfuMachine` reports [`StorageError`] through DFU status codes.
 //!              The types derive plain `Debug` only, as the rest of this crate does; the
 //!              firmware logs their wire values.
-//! Depends on:  `crc32`, `dfu_config`, `image_meta`, `memory_map`.
+//! Depends on:  `crc32`, `dfu_config`, `image_meta`, `memory_map`, `serial_record`.
 //! See also:    `bootloader/src/tasks/usb_dfu.rs`; `image_meta.rs`; SPEC §6.
 //!
 //! # Standard requests served
@@ -112,6 +114,7 @@ use crate::memory_map::{
     APP_BASE, APP_BLOCK_COUNT, APP_SLOT_SIZE, BOOT_SIZE, CODE_FLASH_SIZE, FLASH_BLOCK_SIZE,
     FLASH_WRITE_UNIT,
 };
+use crate::serial_record::UnitSerial;
 
 // --- Identity & descriptors (SPEC §6.1, R36) -------------------------------
 
@@ -220,9 +223,9 @@ const _: () = assert!(
 /// bootloader's (`usbd.h`).
 const DFU_VERSION_BCD: u16 = 0x0101;
 
-/// Length of the serial-number string: the chip's four unique-ID words as
-/// eight hex digits each.
-const SERIAL_LEN: usize = 32;
+/// Length of the unique-ID serial-number string: the chip's four unique-ID
+/// words as eight hex digits each.
+const UNIQUE_ID_TEXT_LEN: usize = 32;
 
 /// Device descriptor: the C++ bootloader's USB identity (`usb_descriptors.c`
 /// `desc_device`) — bDeviceClass 0 (one function, no IAD), EP0 64 B, the
@@ -388,12 +391,13 @@ fn string_descriptor<'a>(buf: &'a mut [u8; TRANSFER_SIZE], text: &[u8]) -> Optio
     buf.get(..len)
 }
 
-/// The serial-number string of a chip with unique ID `unique_id`: each word,
-/// first to last, as eight upper-case hex digits, most significant first —
-/// the C++ bootloader's `idString` (`usb_descriptors.c` `utox8`), which
-/// `dfu-util -S` tells boards apart by.
-fn serial_number(unique_id: &[u32; 4]) -> [u8; SERIAL_LEN] {
-    let mut text = [0; SERIAL_LEN];
+/// The serial-number string of a board without a provisioned unit serial,
+/// from its chip's unique ID `unique_id`: each word, first to last, as eight
+/// upper-case hex digits, most significant first — the C++ bootloader's
+/// `idString` (`usb_descriptors.c` `utox8`), which `dfu-util -S` tells boards
+/// apart by.
+fn unique_id_text(unique_id: &[u32; 4]) -> [u8; UNIQUE_ID_TEXT_LEN] {
+    let mut text = [0; UNIQUE_ID_TEXT_LEN];
     for (digits, word) in text.as_chunks_mut::<8>().0.iter_mut().zip(unique_id) {
         for (digit, shift) in digits.iter_mut().zip((0..32).step_by(4).rev()) {
             // Masked to one hex digit, which is then the word's low byte.
@@ -490,7 +494,9 @@ pub struct DfuDevice<'a> {
     machine: DfuMachine,
     /// Manufacturer and product names (R37).
     config: &'a DfuConfig,
-    /// The chip's unique ID words: the serial-number string.
+    /// The provisioned unit serial: the serial-number string when not empty.
+    serial: &'a UnitSerial,
+    /// The chip's unique ID words: the serial-number string otherwise.
     unique_id: [u32; 4],
     /// SET_CONFIGURATION(1) seen since the last bus reset.
     configured: bool,
@@ -499,14 +505,16 @@ pub struct DfuDevice<'a> {
 }
 
 impl<'a> DfuDevice<'a> {
-    /// A device in `dfuIDLE`, unconfigured, taking its names from `config`
-    /// and its serial number from the chip's `unique_id` words (FSP
-    /// `bsp_unique_id_t::unique_id_words`).
+    /// A device in `dfuIDLE`, unconfigured, taking its names from `config`.
+    /// Its serial-number string is `serial` when the board has one, else the
+    /// chip's `unique_id` words (FSP `bsp_unique_id_t::unique_id_words`) as
+    /// 32 hex digits.
     #[must_use]
-    pub fn new(config: &'a DfuConfig, unique_id: [u32; 4]) -> Self {
+    pub fn new(config: &'a DfuConfig, serial: &'a UnitSerial, unique_id: [u32; 4]) -> Self {
         Self {
             machine: DfuMachine::new(),
             config,
+            serial,
             unique_id,
             configured: false,
             connected: false,
@@ -630,13 +638,16 @@ impl<'a> DfuDevice<'a> {
             DESC_CONFIGURATION => Some(&CONFIG_DESCRIPTOR),
             DESC_STRING => {
                 let config = self.config;
-                let serial;
+                let fallback_serial;
                 let text = match index {
                     0 => return Some(&LANG_ID_DESCRIPTOR),
-                    STRING_SERIAL => {
-                        serial = serial_number(&self.unique_id);
-                        &serial[..]
-                    }
+                    STRING_SERIAL => match self.serial.as_bytes() {
+                        [] => {
+                            fallback_serial = unique_id_text(&self.unique_id);
+                            &fallback_serial[..]
+                        }
+                        provisioned => provisioned,
+                    },
                     STRING_MANUFACTURER => name_or(
                         &config.manufacturer,
                         config.manufacturer_len,
@@ -2012,6 +2023,17 @@ mod tests {
         /// A unique ID with a leading zero digit, zero words and digits above 9.
         const UNIQUE_ID: [u32; 4] = [0x0123_ABCD, 0, 0xFFFF_FFFF, 0x89EF_4567];
 
+        /// A device without a provisioned unit serial.
+        fn new_device(config: &DfuConfig) -> DfuDevice<'_> {
+            DfuDevice::new(config, &UnitSerial::NONE, UNIQUE_ID)
+        }
+
+        /// The unit serial a board provisioned with `text` reports.
+        fn unit_serial(text: &[u8]) -> UnitSerial {
+            crate::serial_record::parse(&crate::serial_record::build_record(text))
+                .expect("valid record")
+        }
+
         fn setup_bytes(request_type: u8, request: u8, value: u16, index: u16, len: u16) -> [u8; 8] {
             let (v, i, l) = (value.to_le_bytes(), index.to_le_bytes(), len.to_le_bytes());
             [request_type, request, v[0], v[1], i[0], i[1], l[0], l[1]]
@@ -2089,7 +2111,7 @@ mod tests {
                 setup_bytes(0x21, DFU_DETACH, 1000, 0, 0),
             ];
             for raw in served {
-                let mut device = DfuDevice::new(&config, UNIQUE_ID);
+                let mut device = new_device(&config);
                 assert!(
                     request(&mut device, &mut FakeStorage::new(), raw).is_some(),
                     "{raw:02x?} stalled"
@@ -2131,7 +2153,7 @@ mod tests {
                 setup_bytes(0x21, DFU_DNLOAD, 0, 0, 0),
             ];
             for raw in stalled {
-                let mut device = DfuDevice::new(&config, UNIQUE_ID);
+                let mut device = new_device(&config);
                 assert!(
                     request(&mut device, &mut FakeStorage::new(), raw).is_none(),
                     "{raw:02x?} served"
@@ -2143,7 +2165,7 @@ mod tests {
         #[test]
         fn device_descriptor_matches_cpp() {
             let config = DfuConfig::default();
-            let mut device = DfuDevice::new(&config, UNIQUE_ID);
+            let mut device = new_device(&config);
             let raw = setup_bytes(IN, REQ_GET_DESCRIPTOR, 0x0100, 0, 64);
             let reply = request(&mut device, &mut FakeStorage::new(), raw).expect("served");
             assert_eq!(
@@ -2157,7 +2179,7 @@ mod tests {
         #[test]
         fn configuration_declares_two_alts() {
             let config = DfuConfig::default();
-            let mut device = DfuDevice::new(&config, UNIQUE_ID);
+            let mut device = new_device(&config);
             let raw = setup_bytes(IN, REQ_GET_DESCRIPTOR, 0x0200, 0, 255);
             let reply = request(&mut device, &mut FakeStorage::new(), raw).expect("served");
             assert_eq!(reply.len(), 36);
@@ -2177,7 +2199,7 @@ mod tests {
         #[test]
         fn strings_default_names_and_layouts() {
             let config = DfuConfig::default();
-            let mut device = DfuDevice::new(&config, UNIQUE_ID);
+            let mut device = new_device(&config);
             let raw = setup_bytes(IN, REQ_GET_DESCRIPTOR, 0x0300, 0, 255);
             let lang = request(&mut device, &mut FakeStorage::new(), raw).expect("served");
             assert_eq!(lang, [4, 3, 0x09, 0x04]);
@@ -2195,22 +2217,47 @@ mod tests {
             assert_eq!(string(&mut device, 0xEE), None);
         }
 
-        /// String 3 is the unique ID, word 0 first, eight upper-case hex
-        /// digits per word (the C++ `idString`): 66 bytes, so more than one
-        /// EP0 packet.
+        /// Without a provisioned serial, string 3 is the unique ID, word 0
+        /// first, eight upper-case hex digits per word (the C++ `idString`):
+        /// 66 bytes, so more than one EP0 packet.
         #[test]
         fn serial_is_unique_id_hex() {
             let config = DfuConfig::default();
-            let mut device = DfuDevice::new(&config, UNIQUE_ID);
+            let mut device = new_device(&config);
             assert_eq!(
                 string(&mut device, 3).as_deref(),
                 Some("0123ABCD00000000FFFFFFFF89EF4567")
             );
-            let mut other = DfuDevice::new(&config, [1, 2, 3, 4]);
+            let mut other = DfuDevice::new(&config, &UnitSerial::NONE, [1, 2, 3, 4]);
             assert_eq!(
                 string(&mut other, 3).as_deref(),
                 Some("00000001000000020000000300000004")
             );
+            // A valid record with serial length 0 is no serial either.
+            let empty = unit_serial(b"");
+            let mut device = DfuDevice::new(&config, &empty, UNIQUE_ID);
+            assert_eq!(
+                string(&mut device, 3).as_deref(),
+                Some("0123ABCD00000000FFFFFFFF89EF4567")
+            );
+        }
+
+        /// A provisioned unit serial is string 3, in place of the unique ID;
+        /// the device descriptor's iSerialNumber names that string.
+        #[test]
+        fn serial_is_provisioned_serial() {
+            let config = DfuConfig::default();
+            for text in ["A7-000-IDU", "A7-1000-IDU", "A7-999999-ODU"] {
+                let serial = unit_serial(text.as_bytes());
+                let mut device = DfuDevice::new(&config, &serial, UNIQUE_ID);
+                assert_eq!(string(&mut device, 3).as_deref(), Some(text));
+            }
+            // The longest serial: 32 characters, a 66-byte descriptor.
+            let longest = "S".repeat(32);
+            let serial = unit_serial(longest.as_bytes());
+            let mut device = DfuDevice::new(&config, &serial, UNIQUE_ID);
+            assert_eq!(string(&mut device, 3), Some(longest));
+            assert_eq!(DEVICE_DESCRIPTOR[16], STRING_SERIAL);
         }
 
         /// The config block's names replace the default ones.
@@ -2221,7 +2268,7 @@ mod tests {
             config.manufacturer_len = 4;
             config.product = [b'x'; dfu_config::NAME_LEN];
             config.product_len = 32;
-            let mut device = DfuDevice::new(&config, UNIQUE_ID);
+            let mut device = new_device(&config);
             assert_eq!(string(&mut device, 1).as_deref(), Some("Acme"));
             assert_eq!(string(&mut device, 2), Some("x".repeat(32)));
         }
@@ -2229,7 +2276,7 @@ mod tests {
         #[test]
         fn configuration_and_interface_read_back() {
             let config = DfuConfig::default();
-            let (mut device, mut st) = (DfuDevice::new(&config, UNIQUE_ID), FakeStorage::new());
+            let (mut device, mut st) = (new_device(&config), FakeStorage::new());
             let get_config = setup_bytes(IN, REQ_GET_CONFIGURATION, 0, 0, 1);
             let get_alt = setup_bytes(IN | 1, REQ_GET_INTERFACE, 0, 0, 1);
             assert_eq!(request(&mut device, &mut st, get_config), Some(vec![0]));
@@ -2257,7 +2304,7 @@ mod tests {
         #[test]
         fn download_and_status_through_requests() {
             let config = DfuConfig::default();
-            let (mut device, mut st) = (DfuDevice::new(&config, UNIQUE_ID), FakeStorage::new());
+            let (mut device, mut st) = (new_device(&config), FakeStorage::new());
             let req = device
                 .setup(&mut st, setup_bytes(0x21, DFU_DNLOAD, 0, 0, 16))
                 .expect("decoded");
@@ -2283,7 +2330,7 @@ mod tests {
         #[test]
         fn configuration_change_releases_flash() {
             let config = DfuConfig::default();
-            let (mut device, mut st) = (DfuDevice::new(&config, UNIQUE_ID), FakeStorage::new());
+            let (mut device, mut st) = (new_device(&config), FakeStorage::new());
             let set_configuration = |device: &mut DfuDevice, st: &mut FakeStorage, value| {
                 let req = device
                     .setup(st, setup_bytes(0, REQ_SET_CONFIGURATION, value, 0, 0))
@@ -2330,7 +2377,7 @@ mod tests {
         #[test]
         fn detach_reaches_the_caller() {
             let config = DfuConfig::default();
-            let (mut device, mut st) = (DfuDevice::new(&config, UNIQUE_ID), FakeStorage::new());
+            let (mut device, mut st) = (new_device(&config), FakeStorage::new());
             let req = device
                 .setup(&mut st, setup_bytes(0x21, DFU_DETACH, 1000, 0, 0))
                 .expect("decoded");
@@ -2345,7 +2392,7 @@ mod tests {
         #[test]
         fn oversized_download_stalls_into_error() {
             let config = DfuConfig::default();
-            let (mut device, mut st) = (DfuDevice::new(&config, UNIQUE_ID), FakeStorage::new());
+            let (mut device, mut st) = (new_device(&config), FakeStorage::new());
             let get_status = setup_bytes(IN | 0x21, DFU_GETSTATUS, 0, 0, 6);
             assert!(device
                 .setup(&mut st, setup_bytes(0x21, DFU_DNLOAD, 0, 0, 2048))
@@ -2391,7 +2438,7 @@ mod tests {
             let block = [0xA5; TRANSFER_SIZE];
 
             // A short packet in block 0's data stage: nothing is written.
-            let (mut device, mut st) = (DfuDevice::new(&config, UNIQUE_ID), FakeStorage::new());
+            let (mut device, mut st) = (new_device(&config), FakeStorage::new());
             let req = device.setup(&mut st, dnload(0, 2048)).expect("decoded");
             assert_eq!(device.control_out(&mut st, &req, &block[..100]), None);
             assert!(st.erase_log.is_empty() && !st.marker_present());
@@ -2401,7 +2448,7 @@ mod tests {
             );
 
             // A zero-length packet mid-download: not the manifest.
-            let (mut device, mut st) = (DfuDevice::new(&config, UNIQUE_ID), FakeStorage::new());
+            let (mut device, mut st) = (new_device(&config), FakeStorage::new());
             let req = device.setup(&mut st, dnload(0, 2048)).expect("decoded");
             assert_eq!(
                 device.control_out(&mut st, &req, &block),
@@ -2420,7 +2467,7 @@ mod tests {
         #[test]
         fn zero_wlength_reaches_manifest() {
             let config = DfuConfig::default();
-            let (mut device, mut st) = (DfuDevice::new(&config, UNIQUE_ID), FakeStorage::new());
+            let (mut device, mut st) = (new_device(&config), FakeStorage::new());
             let image = super::valid_image(64);
             let get_status = setup_bytes(IN | 0x21, DFU_GETSTATUS, 0, 0, 6);
             let get_state = setup_bytes(IN | 0x21, DFU_GETSTATE, 0, 0, 1);
@@ -2450,7 +2497,7 @@ mod tests {
         #[test]
         fn other_short_data_stage_stalls() {
             let config = DfuConfig::default();
-            let (mut device, mut st) = (DfuDevice::new(&config, UNIQUE_ID), FakeStorage::new());
+            let (mut device, mut st) = (new_device(&config), FakeStorage::new());
             let req = device
                 .setup(&mut st, setup_bytes(0x21, DFU_ABORT, 0, 0, 8))
                 .expect("decoded");
@@ -2471,7 +2518,7 @@ mod tests {
         #[test]
         fn other_oversized_data_stage_stalls() {
             let config = DfuConfig::default();
-            let (mut device, mut st) = (DfuDevice::new(&config, UNIQUE_ID), FakeStorage::new());
+            let (mut device, mut st) = (new_device(&config), FakeStorage::new());
             assert!(device
                 .setup(&mut st, setup_bytes(0x21, DFU_ABORT, 0, 0, 2049))
                 .is_none());

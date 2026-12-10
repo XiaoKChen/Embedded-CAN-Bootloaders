@@ -11,11 +11,13 @@
 //!              latch (`crate::FLASH_OWNER`) with its idle timeout, the LED interval changes
 //!              and the DETACH → drain → reset flow (SPEC §6.1).
 //! Not here:    descriptors, request decoding and the DFU state machine (`boot_logic::dfu`);
-//!              the USBFS register layer (`drivers/usbfs.rs`); the read of the chip's unique
-//!              ID behind the serial-number string (`board.rs`); flash sequencing
+//!              the USBFS register layer (`drivers/usbfs.rs`); what the serial-number string
+//!              is made of — the load of the unit serial record (`main.rs`) and the read of the
+//!              chip's unique ID (`board.rs`); flash sequencing
 //!              (`drivers/flash_lp.rs`); the CAN session (`tasks/can_update.rs`); spawning
 //!              (`main.rs`).
-//! Invariants:  the DFU config block is never re-read here (R37 — `main` loads it once). A
+//! Invariants:  the DFU config block and the unit serial record are never read here (R37 —
+//!              `main` loads each once), so the strings do not change while enumerated. A
 //!              download goes through the flash sequences the CAN path uses
 //!              (`can_update::mark_update_pending`, `can_update::commit_image`), so a reset at
 //!              any instant leaves the old image intact or the board parked.
@@ -52,7 +54,6 @@ use boot_logic::dfu::{
     self, Accepted, BeginError, DfuDevice, DfuStorage, StorageError, TRANSFER_SIZE, USB_PID,
     USB_VID,
 };
-use boot_logic::dfu_config::DfuConfig;
 use boot_logic::image_meta::{ImageRead, ReadError, VECTOR_UNIT_LEN};
 use boot_logic::memory_map::{APP_BASE, FLASH_BLOCK_SIZE};
 use embassy_time::{with_deadline, Duration, Instant};
@@ -62,7 +63,7 @@ use crate::drivers::usbfs::{Event, Usbfs, EP0_MAX_PACKET_SIZE};
 use crate::flash_read::CodeFlashReader;
 use crate::tasks::can_update::{commit_image, mark_update_pending};
 use crate::tasks::led;
-use crate::{FlashOwner, FLASH_OWNER, FLASH_OWNER_IDLE_TIMEOUT};
+use crate::{FlashOwner, Provisioned, FLASH_OWNER, FLASH_OWNER_IDLE_TIMEOUT};
 
 const _: () = assert!(
     EP0_MAX_PACKET_SIZE == dfu::EP0_MAX_PACKET_SIZE,
@@ -268,12 +269,13 @@ impl DfuStorage for FlashDfuStorage {
 ///
 /// `usbfs` requires `usb_rail::power_up_transceiver_rail()` to have already
 /// run — `main::run_update_mode` does it pre-executor for both update tasks.
-/// `config` is the shared [`DfuConfig`]; the USB manufacturer/product strings
-/// come from it (R37), never re-read from data flash. The serial-number
-/// string is the chip's unique ID, as the C++ bootloader's: `id0`..`id3` are
-/// its four words (`board::unique_id`). They are four arguments because an
-/// array argument makes the spawn build this task's whole 4 KB future on the
-/// stack and copy it into the pool, where scalars are written in place.
+/// `provisioned` is the shared [`Provisioned`]; the USB manufacturer/product
+/// strings come from its config (R37), never re-read from data flash. The
+/// serial-number string is its unit serial when the board has one; otherwise
+/// the chip's unique ID, as the C++ bootloader's: `id0`..`id3` are its four
+/// words (`board::unique_id`). They are four arguments because an array
+/// argument makes the spawn build this task's whole 4 KB future on the stack
+/// and copy it into the pool, where scalars are written in place.
 ///
 /// The machine's 2 KB window and the 2 KB control buffer live in this task's
 /// future, a static pool slot — SRAM, as the flash driver's source-in-RAM
@@ -286,11 +288,15 @@ pub async fn run(
     id2: u32,
     id3: u32,
     flash: &'static crate::FlashMutex,
-    config: &'static DfuConfig,
+    provisioned: &'static Provisioned,
 ) {
     let mut usb = Usbfs::new(usbfs);
     let mut device = Device {
-        dfu: DfuDevice::new(config, [id0, id1, id2, id3]),
+        dfu: DfuDevice::new(
+            &provisioned.config,
+            &provisioned.serial,
+            [id0, id1, id2, id3],
+        ),
         storage: FlashDfuStorage::new(flash),
         last_block: Instant::MIN,
         reset_at: Instant::MAX,

@@ -3,13 +3,22 @@
 //! The map matches the C/C++ bootloader's `src/boot/memory_map.h` (issue #51), so one
 //! application image runs under either bootloader: a 16 KB bootloader, the app slot at
 //! `0x4000` (119 blocks) and the metadata record in the last block. It replaces the
-//! 32 KB / `0x8000` map of docs/plan.md §1.2.
+//! 32 KB / `0x8000` map of docs/plan.md §1.2. It also checks where the unit serial record
+//! lies in data flash: in the 1 KB block the DFU config block starts.
 //!
 //! Owns:        the partition constants; the linker scripts (`bootloader/memory.x`,
 //!              `demo-app/memory.x`, `crates/ra4m1-hal/memory.x`) must agree with these values.
+//! Not here:    the DFU config block's address (`dfu_config`), the unit serial record's offset
+//!              from it (`serial_record`) and the two layouts.
 //! Invariants:  the const-asserts at the bottom prove the partitions tile the flash exactly and
-//!              stay erase-block aligned — any inconsistent edit fails to compile.
-//! See also:    `bootloader/memory.x`, `demo-app/memory.x`, `crates/ra4m1-hal/memory.x`.
+//!              stay erase-block aligned, and that the serial record lies in the config block's
+//!              data-flash block, clear of the config block — any inconsistent edit fails to
+//!              compile.
+//! See also:    `bootloader/memory.x`, `demo-app/memory.x`, `crates/ra4m1-hal/memory.x`;
+//!              `serial_record.rs`.
+
+use crate::dfu_config::{DFU_CONFIG_ADDR, V2_BLOCK_LEN};
+use crate::serial_record::{SERIAL_RECORD_LEN, SERIAL_RECORD_OFFSET};
 
 /// Code flash is memory-mapped at address 0 (SPEC §1.1).
 pub const CODE_FLASH_BASE: u32 = 0x0000_0000;
@@ -58,6 +67,9 @@ pub const SRAM_SIZE: u32 = 0x0000_8000;
 /// full-descending initial-SP top (SPEC §1.3).
 pub const SRAM_END: u32 = SRAM_BASE + SRAM_SIZE;
 
+/// Data-flash erase-block size in bytes (SPEC §1.2: 8 × 1 KB).
+const DATA_FLASH_BLOCK_SIZE: u32 = 1024;
+
 // --- Compile-time partition consistency (plan §6 U0.4) ------------------
 
 const _: () = assert!(
@@ -96,6 +108,19 @@ const _: () = assert!(
     APP_BLOCK_COUNT == 119,
     "the app slot must match the C++ bootloader's 119 blocks (issue #51)"
 );
+const _: () = assert!(
+    DFU_CONFIG_ADDR.is_multiple_of(DATA_FLASH_BLOCK_SIZE),
+    "the config block must start a data-flash block"
+);
+// Lossless casts: u32 → usize on the 32-bit target and any ≥ 32-bit host.
+const _: () = assert!(
+    SERIAL_RECORD_OFFSET as usize >= V2_BLOCK_LEN,
+    "the serial record must not overlap the DFU config block"
+);
+const _: () = assert!(
+    SERIAL_RECORD_OFFSET as usize + SERIAL_RECORD_LEN <= DATA_FLASH_BLOCK_SIZE as usize,
+    "the serial record must fit the config block's 1 KB data-flash block"
+);
 
 #[cfg(test)]
 mod tests {
@@ -110,6 +135,12 @@ mod tests {
         assert_eq!(APP_BLOCK_COUNT, 119);
         assert_eq!(BOOT_SIZE, 16_384);
         assert_eq!(METADATA_ADDR, 0x0003_F800);
+    }
+
+    /// The unit serial record's address, as the contract and the README state it.
+    #[test]
+    fn serial_record_address() {
+        assert_eq!(DFU_CONFIG_ADDR + SERIAL_RECORD_OFFSET, 0x4010_1D00);
     }
 
     #[test]

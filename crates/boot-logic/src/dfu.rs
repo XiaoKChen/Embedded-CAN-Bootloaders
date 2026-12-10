@@ -225,7 +225,7 @@ const DFU_VERSION_BCD: u16 = 0x0101;
 
 /// Length of the unique-ID serial-number string: the chip's four unique-ID
 /// words as eight hex digits each.
-const SERIAL_LEN: usize = 32;
+const UNIQUE_ID_TEXT_LEN: usize = 32;
 
 /// Device descriptor: the C++ bootloader's USB identity (`usb_descriptors.c`
 /// `desc_device`) — bDeviceClass 0 (one function, no IAD), EP0 64 B, the
@@ -396,8 +396,8 @@ fn string_descriptor<'a>(buf: &'a mut [u8; TRANSFER_SIZE], text: &[u8]) -> Optio
 /// upper-case hex digits, most significant first — the C++ bootloader's
 /// `idString` (`usb_descriptors.c` `utox8`), which `dfu-util -S` tells boards
 /// apart by.
-fn serial_number(unique_id: &[u32; 4]) -> [u8; SERIAL_LEN] {
-    let mut text = [0; SERIAL_LEN];
+fn unique_id_text(unique_id: &[u32; 4]) -> [u8; UNIQUE_ID_TEXT_LEN] {
+    let mut text = [0; UNIQUE_ID_TEXT_LEN];
     for (digits, word) in text.as_chunks_mut::<8>().0.iter_mut().zip(unique_id) {
         for (digit, shift) in digits.iter_mut().zip((0..32).step_by(4).rev()) {
             // Masked to one hex digit, which is then the word's low byte.
@@ -638,13 +638,13 @@ impl<'a> DfuDevice<'a> {
             DESC_CONFIGURATION => Some(&CONFIG_DESCRIPTOR),
             DESC_STRING => {
                 let config = self.config;
-                let unique_id_text;
+                let fallback_serial;
                 let text = match index {
                     0 => return Some(&LANG_ID_DESCRIPTOR),
                     STRING_SERIAL => match self.serial.as_bytes() {
                         [] => {
-                            unique_id_text = serial_number(&self.unique_id);
-                            &unique_id_text[..]
+                            fallback_serial = unique_id_text(&self.unique_id);
+                            &fallback_serial[..]
                         }
                         provisioned => provisioned,
                     },

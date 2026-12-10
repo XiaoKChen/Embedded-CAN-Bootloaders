@@ -19,7 +19,8 @@
 //!              is not a protocol frame gets no reply at all.
 //! Depends on:  `dfu_config` (name field width), `image_meta` (the image size floor, the
 //!              vector unit and `check_vectors`, which VERIFY runs), `memory_map` (slot and
-//!              block sizes, the write unit), `serial_record` (serial field width).
+//!              block sizes, the write unit), `serial_record` (the unit serial and its field
+//!              width).
 //! See also:    `image_meta.rs`, `crc32.rs`, `serial_record.rs`.
 //!
 //! # Effect / completion contract
@@ -93,7 +94,7 @@
 
 use crate::dfu_config::NAME_LEN;
 use crate::image_meta::{check_vectors, MIN_IMAGE_SIZE, VECTOR_UNIT_LEN};
-use crate::serial_record::SERIAL_MAX_LEN;
+use crate::serial_record::{UnitSerial, SERIAL_MAX_LEN};
 
 /// Reply-frame marker, byte 0 of every ACK/NAK/INFO frame (SPEC §4.3).
 pub const REPLY_MARKER: u8 = 0x79;
@@ -159,12 +160,15 @@ const SEQ_COUNT: u32 = 256;
 /// `CAN_UPDATE_IDLE_TIMEOUT_MS`). The task's clock and the host tests of the
 /// idle rule both run on this value.
 pub const IDLE_TIMEOUT_MS: u64 = 20_000;
-/// Frames in the INFO reply, and in the SERIAL reply: 1 header + 4 text
-/// frames (SPEC §4.7).
-pub const INFO_REPLY_FRAMES: usize = 5;
+/// Frames in a text reply, the reply to INFO and to SERIAL: 1 header + 4
+/// text frames (SPEC §4.7).
+pub const TEXT_REPLY_FRAMES: usize = 5;
+/// Width of a text reply's text field in bytes: what its four text frames
+/// carry, 32.
+const TEXT_FIELD_LEN: usize = (TEXT_REPLY_FRAMES - 1) * 8;
 const _: () = assert!(
-    SERIAL_MAX_LEN == NAME_LEN,
-    "the SERIAL reply carries its text in the INFO reply's 32-byte field"
+    NAME_LEN == TEXT_FIELD_LEN && SERIAL_MAX_LEN == TEXT_FIELD_LEN,
+    "a config-block name and a unit serial both fit the text field exactly"
 );
 
 /// App-slot capacity in bytes: 119 × 2 KB, the C++ bootloader's slot (`memory_map`).
@@ -806,27 +810,28 @@ impl Engine {
 /// product-name field, 8 bytes per frame, ASCII, `0x00`-padded past the
 /// name. `name` longer than 32 bytes is truncated to 32. Pass an empty name
 /// when the config block is absent/invalid or data flash is unproven (R25).
-pub fn build_info_reply(name: &[u8]) -> [[u8; 8]; INFO_REPLY_FRAMES] {
+pub fn build_info_reply(name: &[u8]) -> [[u8; 8]; TEXT_REPLY_FRAMES] {
     build_text_reply(CMD_INFO, name)
 }
 
 /// Build the 5-frame SERIAL reply, the INFO reply's shape: the header frame
 /// `{0x79, 0x0B, serial_len, protocol version, FF, FF, FF, FF}`, then the
 /// 32-byte serial field, 8 bytes per frame, `0x00`-padded past the serial.
-/// `serial` longer than 32 bytes is truncated to 32. Pass an empty serial
-/// when the board has none: the reply is still sent, with length 0 and 32
-/// zero bytes, which tells a host "no serial" from a bootloader that does
-/// not know the command and stays silent.
-pub fn build_serial_reply(serial: &[u8]) -> [[u8; 8]; INFO_REPLY_FRAMES] {
-    build_text_reply(CMD_SERIAL, serial)
+/// Taking a [`UnitSerial`] is what keeps control characters out of the
+/// reply: it holds printable ASCII only. A board without a serial
+/// ([`UnitSerial::NONE`]) still gets the reply, with length 0 and 32 zero
+/// bytes, which tells a host "no serial" from a bootloader that does not
+/// know the command and stays silent.
+pub fn build_serial_reply(serial: &UnitSerial) -> [[u8; 8]; TEXT_REPLY_FRAMES] {
+    build_text_reply(CMD_SERIAL, serial.as_bytes())
 }
 
 /// The reply INFO and SERIAL share: a header frame echoing `cmd` with the
 /// text's length, then the 32-byte text field.
-fn build_text_reply(cmd: u8, text: &[u8]) -> [[u8; 8]; INFO_REPLY_FRAMES] {
-    let len = text.len().min(NAME_LEN);
-    let mut frames = [[0x00; 8]; INFO_REPLY_FRAMES];
-    // Lossless: len ≤ NAME_LEN (32).
+fn build_text_reply(cmd: u8, text: &[u8]) -> [[u8; 8]; TEXT_REPLY_FRAMES] {
+    let len = text.len().min(TEXT_FIELD_LEN);
+    let mut frames = [[0x00; 8]; TEXT_REPLY_FRAMES];
+    // Lossless: len ≤ TEXT_FIELD_LEN (32).
     frames[0] = [
         REPLY_MARKER,
         cmd,
@@ -2427,9 +2432,15 @@ mod tests {
             assert_ignored(&mut e, &[CMD_SERIAL]);
         }
 
+        /// The unit serial a board provisioned with `text` reports.
+        fn unit_serial(text: &[u8]) -> UnitSerial {
+            crate::serial_record::parse(&crate::serial_record::build_record(text))
+                .expect("valid record")
+        }
+
         #[test]
         fn reply_is_byte_exact() {
-            let frames = build_serial_reply(b"A7-000-IDU");
+            let frames = build_serial_reply(&unit_serial(b"A7-000-IDU"));
             assert_eq!(frames[0], [0x79, 0x0B, 10, 0x01, 0xFF, 0xFF, 0xFF, 0xFF]);
             assert_eq!(&frames[1], b"A7-000-I");
             assert_eq!(&frames[2], b"DU\0\0\0\0\0\0");
@@ -2440,7 +2451,7 @@ mod tests {
         /// No serial still gives a reply: length 0 and 32 zero bytes.
         #[test]
         fn reply_without_serial_is_zeroed() {
-            let frames = build_serial_reply(&[]);
+            let frames = build_serial_reply(&UnitSerial::NONE);
             assert_eq!(frames[0], [0x79, 0x0B, 0, 0x01, 0xFF, 0xFF, 0xFF, 0xFF]);
             for frame in &frames[1..] {
                 assert_eq!(frame, &[0x00; 8]);
@@ -2451,11 +2462,9 @@ mod tests {
         #[test]
         fn reply_carries_32_bytes() {
             let serial: Vec<u8> = (b'A'..b'A' + 32).collect();
-            let frames = build_serial_reply(&serial);
+            let frames = build_serial_reply(&unit_serial(&serial));
             assert_eq!(frames[0][2], 32);
             assert_eq!(frames[1..].concat(), serial);
-            // More than the field holds is clamped to it.
-            assert_eq!(build_serial_reply(&[b'x'; 40])[0][2], 32);
         }
     }
 

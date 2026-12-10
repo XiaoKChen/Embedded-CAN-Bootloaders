@@ -71,7 +71,7 @@ use boot_logic::dfu_config::{self, DfuConfig};
 pub use boot_logic::flash_owner::FlashOwner;
 use boot_logic::flash_owner::FlashOwnerLatch;
 use boot_logic::image_meta;
-use boot_logic::memory_map::{APP_BASE, SERIAL_RECORD_ADDR};
+use boot_logic::memory_map::APP_BASE;
 use boot_logic::protocol::IDLE_TIMEOUT_MS;
 use boot_logic::serial_record::{self, UnitSerial};
 use cortex_m::peripheral::scb::SystemHandler;
@@ -192,16 +192,16 @@ pub struct Provisioned {
 
 /// The one [`Provisioned`], loaded once behind the data-flash gate (R34) and
 /// shared by both update tasks so the DFU config block at `DFU_CONFIG_ADDR`
-/// and the unit serial record at `SERIAL_RECORD_ADDR` are read **exactly
-/// once** (R37 — never twice).
+/// and the unit serial record `SERIAL_RECORD_OFFSET` above it are read
+/// **exactly once** (R37 — never twice).
 static PROVISIONED: StaticCell<Provisioned> = StaticCell::new();
 
 /// Where the unit serial record starts in the bytes [`load_provisioned`] reads
-/// from the config base, and how many bytes that read takes: through the
-/// record's end.
+/// from the config base — the record's offset from that base — and how many
+/// bytes that read takes: through the record's end.
 // Lossless: an offset inside one 1 KB data-flash block (const-asserted in
 // `boot_logic::memory_map`).
-const SERIAL_RECORD_AT: usize = (SERIAL_RECORD_ADDR - dfu_config::DFU_CONFIG_ADDR) as usize;
+const SERIAL_RECORD_AT: usize = serial_record::SERIAL_RECORD_OFFSET as usize;
 const CONFIG_AREA_LEN: usize = SERIAL_RECORD_AT + serial_record::SERIAL_RECORD_LEN;
 
 #[entry]

@@ -3,15 +3,13 @@
 //! The map matches the C/C++ bootloader's `src/boot/memory_map.h` (issue #51), so one
 //! application image runs under either bootloader: a 16 KB bootloader, the app slot at
 //! `0x4000` (119 blocks) and the metadata record in the last block. It replaces the
-//! 32 KB / `0x8000` map of docs/plan.md §1.2. It also places the unit serial record in data
-//! flash, in the 1 KB block the DFU config block starts.
+//! 32 KB / `0x8000` map of docs/plan.md §1.2. It also checks where the unit serial record
+//! lies in data flash: in the 1 KB block the DFU config block starts.
 //!
 //! Owns:        the partition constants; the linker scripts (`bootloader/memory.x`,
 //!              `demo-app/memory.x`, `crates/ra4m1-hal/memory.x`) must agree with these values.
-//!              Also the data-flash address of the unit serial record
-//!              ([`SERIAL_RECORD_ADDR`]).
-//! Not here:    the DFU config block's address (`dfu_config`) and the two layouts
-//!              (`dfu_config`, `serial_record`).
+//! Not here:    the DFU config block's address (`dfu_config`), the unit serial record's offset
+//!              from it (`serial_record`) and the two layouts.
 //! Invariants:  the const-asserts at the bottom prove the partitions tile the flash exactly and
 //!              stay erase-block aligned, and that the serial record lies in the config block's
 //!              data-flash block, clear of the config block — any inconsistent edit fails to
@@ -70,12 +68,7 @@ pub const SRAM_SIZE: u32 = 0x0000_8000;
 pub const SRAM_END: u32 = SRAM_BASE + SRAM_SIZE;
 
 /// Data-flash erase-block size in bytes (SPEC §1.2: 8 × 1 KB).
-pub const DATA_FLASH_BLOCK_SIZE: u32 = 1024;
-
-/// Data-flash address of the unit serial record: `0x4010_1D00`, the config
-/// base plus the record's offset. Read it only when the data-flash gate
-/// proved readability (R34), as the config block.
-pub const SERIAL_RECORD_ADDR: u32 = DFU_CONFIG_ADDR + SERIAL_RECORD_OFFSET;
+const DATA_FLASH_BLOCK_SIZE: u32 = 1024;
 
 // --- Compile-time partition consistency (plan §6 U0.4) ------------------
 
@@ -147,7 +140,7 @@ mod tests {
     /// The unit serial record's address, as the contract and the README state it.
     #[test]
     fn serial_record_address() {
-        assert_eq!(SERIAL_RECORD_ADDR, 0x4010_1D00);
+        assert_eq!(DFU_CONFIG_ADDR + SERIAL_RECORD_OFFSET, 0x4010_1D00);
     }
 
     #[test]

@@ -61,7 +61,7 @@ use boot_logic::image_meta::{
 };
 use boot_logic::memory_map::{APP_BASE, APP_BLOCK_COUNT, FLASH_BLOCK_SIZE, METADATA_ADDR};
 use boot_logic::protocol::{
-    build_info_reply, build_serial_reply, Effect, Engine, Event, Output, INFO_REPLY_FRAMES,
+    build_info_reply, build_serial_reply, Effect, Engine, Event, Output, TEXT_REPLY_FRAMES,
 };
 use boot_logic::serial_record::UnitSerial;
 use embassy_time::{Duration, Instant, Ticker, Timer};
@@ -418,7 +418,7 @@ impl Session {
                     return SessionExit::Continue;
                 }
                 Effect::SendSerial => {
-                    self.send_burst(can, &build_serial_reply(self.serial.as_bytes()));
+                    self.send_burst(can, &build_serial_reply(self.serial));
                     return SessionExit::Continue;
                 }
                 Effect::Reset => return SessionExit::Reset,
@@ -546,7 +546,7 @@ impl Session {
     /// No frame is received meanwhile, and the hardware RX FIFO holds four:
     /// which is why the engine never asks for a SERIAL reply while DATA
     /// frames may be on the bus (`boot_logic::protocol`, "Identity queries").
-    fn send_burst(&self, can: &mut Can0, frames: &[[u8; 8]; INFO_REPLY_FRAMES]) {
+    fn send_burst(&self, can: &mut Can0, frames: &[[u8; 8]; TEXT_REPLY_FRAMES]) {
         for payload in frames {
             let Some(frame) = Frame::standard(self.reply_id, payload) else {
                 return;

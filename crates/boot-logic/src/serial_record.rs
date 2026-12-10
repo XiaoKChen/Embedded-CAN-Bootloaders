@@ -9,9 +9,9 @@
 //! Owns:        the record layout and its offset from the config base — a **frozen external
 //!              contract**, identical on every bootloader variant and shared with the
 //!              provisioning flasher and with applications, which read the same record.
-//! Not here:    the record's absolute address on this chip (`memory_map`); reading data flash
-//!              and the readability gate (the bootloader); writing the record — firmware only
-//!              ever reads it.
+//! Not here:    the config base on this chip (`dfu_config`) and the check that the record lies
+//!              in its data-flash block (`memory_map`); reading data flash and the readability
+//!              gate (the bootloader); writing the record — firmware only ever reads it.
 //! Invariants:  total over arbitrary input — every byte pattern yields a serial or a
 //!              [`ParseError`]. Every byte of a serial is printable ASCII (`0x20..=0x7E`), so
 //!              no control character reaches a CAN reply or a USB string; the naming pattern
@@ -20,8 +20,8 @@
 //! Errors:      [`ParseError`], in check order length of the input, magic, version, serial
 //!              length, CRC, serial characters; callers treat every one as "no serial".
 //! Depends on:  `crc32`.
-//! See also:    `dfu_config.rs` (the block at the config base); `memory_map.rs`
-//!              (`SERIAL_RECORD_ADDR`); `protocol.rs`; `dfu.rs`.
+//! See also:    `dfu_config.rs` (the block at the config base); `memory_map.rs` (the
+//!              placement checks); `protocol.rs`; `dfu.rs`.
 //!
 //! Layout, little-endian, 44 bytes at the config base + [`SERIAL_RECORD_OFFSET`]:
 //!

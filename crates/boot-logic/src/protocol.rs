@@ -46,9 +46,9 @@
 //!
 //! INFO and SERIAL are answered with one header frame and four text frames
 //! ([`build_info_reply`], [`build_serial_reply`]). Neither changes the phase, the window in
-//! progress or flash ownership. SERIAL is `0x0B`: `0x08`,
-//! `0x09` and `0x0A` are commands of the ESP32 bootloaders (APP_INFO, ENTER_UPDATER,
-//! EXIT_UPDATER) and are no protocol frames here. SERIAL differs from INFO in two ways:
+//! progress or flash ownership. SERIAL is `0x0B`: `0x08`, `0x09` and `0x0A` are commands of the
+//! ESP32 bootloaders (APP_INFO, ENTER_UPDATER, EXIT_UPDATER) and are no protocol frames here.
+//! SERIAL differs from INFO in two ways:
 //!
 //! - **It is not session activity** ([`Output::activity`]), in any phase. A master that polls
 //!   the serials of a bus must not keep alive a session its host walked away from, and with it
@@ -59,6 +59,17 @@
 //!   received frame in between, and its hardware RX FIFO holds four: answering there could drop
 //!   DATA frames of the window in flight. A host reads the silence as "serial unknown". INFO is
 //!   answered in every phase and while an effect is outstanding, as before.
+//!
+//! The four text frames carry no sequence number and no checksum, and nothing but their order
+//! ties them to the header frame. A serial read over CAN is therefore trustworthy only when
+//! exactly one board answers on the ID pair, which takes a v2 config block that gives each
+//! board its own IDs: two boards on the default `0x79E`/`0x79F` both answer, and their frames
+//! interleave and collide. A host must discard a reply in which a second `79 0B` header frame
+//! appears.
+//!
+//! The silence of a transfer has no time limit of the engine's own. In parked mode the task's
+//! idle timeout ends an abandoned session; in CAN-only mode it does not run, and a board left
+//! in `Transfer` or `Transferred` stays silent to SERIAL until a HELLO or a reset.
 //!
 //! # Retries (C++ `can_update_handle_frame`)
 //!
@@ -821,7 +832,8 @@ pub fn build_info_reply(name: &[u8]) -> [[u8; 8]; TEXT_REPLY_FRAMES] {
 /// reply: it holds printable ASCII only. A board without a serial
 /// ([`UnitSerial::NONE`]) still gets the reply, with length 0 and 32 zero
 /// bytes, which tells a host "no serial" from a bootloader that does not
-/// know the command and stays silent.
+/// know the command and stays silent. The text frames carry no sequence
+/// number or checksum: the module docs say when a host may trust a reply.
 pub fn build_serial_reply(serial: &UnitSerial) -> [[u8; 8]; TEXT_REPLY_FRAMES] {
     build_text_reply(CMD_SERIAL, serial.as_bytes())
 }

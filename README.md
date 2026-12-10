@@ -31,7 +31,7 @@ the other. Issue #53 moved to an `ra4m1-embassy` whose vector table ends at `0xC
 bootloader code in the 832 B between it and the option bytes (see [Memory map](#memory-map)).
 Issue #58 added the [unit serial](#unit-serial): the bootloader reads a per-board serial from
 data flash and reports it over CAN and as the USB serial-number string. The lean `bootloader.bin`
-is 15,056 B of the 16,384 B size gate, built with Rust 1.100 (14,668 B before issue #58).
+is 15,236 B of the 16,384 B size gate, built with Rust 1.100 (14,668 B before issue #58).
 
 The unit serial has not run on hardware. It is covered by the host tests (the record parser, the
 CAN query in every session phase, the USB string); the Renode suites have no case for it.
@@ -101,7 +101,8 @@ A suggested bench order, each step relying on the ones before it:
 7. **CAN.** The full flow with the unmodified `can_flash.py`.
 8. **Unit serial.** On a board with a serial record, and on one without: the SERIAL query's five
    reply frames, and its silence while a CAN transfer runs. A parked CAN session that owns flash
-   still times out after 20 s while SERIAL queries keep coming.
+   still times out after 20 s while SERIAL queries keep coming, and USB DFU and the LED keep
+   running under a stream of INFO or SERIAL queries.
 
 The milestone notes below are dated records of how the work got here. Their hardware results
 describe the firmware of their date (the `embassy-usb` DFU stack, the LED-fade task, the
@@ -342,12 +343,24 @@ the reply ID:
 
 - A board without a serial still replies, with serial_len 0 and 32 zero bytes. A bootloader
   from before issue #58 does not reply at all.
+- **One answering board per ID pair.** The four text frames carry no sequence number and no
+  checksum, and nothing but their order ties them to the header frame. A serial read over CAN
+  is therefore trustworthy only when exactly one board answers on that pair of command and
+  reply IDs, which takes a v2 config block that gives each board its own IDs. Two boards on the
+  default `0x79E`/`0x79F` both answer, and their frames interleave and collide. A host must
+  discard a reply in which a second `79 0B` header frame appears.
 - **No reply while a transfer is in flight.** Between the ERASE of an update session and the
   ACK of its VERIFY, a SERIAL query draws no reply; a host takes the silence for "serial
-  unknown" and asks again later. The bootloader sends the five reply frames without taking a
-  received frame in between, and its hardware receive FIFO holds four, so a reply there could
-  cost DATA frames of the window on the bus. Before ERASE and after the VERIFY ACK, a session
-  is answered like an idle board. INFO is answered throughout, as before.
+  unknown". The bootloader sends the five reply frames without taking a received frame in
+  between, and its hardware receive FIFO holds four, so a reply there could cost DATA frames of
+  the window on the bus. Before ERASE and after the VERIFY ACK, a session is answered like an
+  idle board. INFO is answered throughout, as before.
+- **How long the silence lasts.** It ends with the transfer: at the VERIFY ACK, at a HELLO
+  (which restarts the session) or at a reset. In parked mode it also ends when the 20 s idle
+  timeout drops a session whose host walked away, so a host there can ask again later. In
+  CAN-only mode (entered through the CAN-update magic) no timeout runs: a board whose host
+  abandoned a transfer, or whose VERIFY was NAKed `ERR_CRC`, answers INFO but stays silent to
+  SERIAL until a HELLO or a reset, however long the host waits.
 - SERIAL changes neither the session's phase nor which transport owns flash.
 - **SERIAL is not session activity.** Unlike INFO, it does not restart the 20 s after which a
   silent session loses flash. A master that polls serials therefore cannot keep alive a session
@@ -357,7 +370,10 @@ the reply ID:
 
 **Over USB.** When the board has a serial, it is the DFU device's serial-number string
 (`iSerialNumber`), so `dfu-util -S A7-000-IDU` selects the board. Without one the string is
-the chip's unique ID as 32 hex digits, as before.
+the chip's unique ID as 32 hex digits, as before. Windows ignores a USB serial number that
+contains a comma, so the provisioning tool (the ESP-Prog-2 flasher) rejects a serial with one.
+The record contract itself still accepts any printable ASCII, the comma included, and the
+bootloader passes such a serial on unchanged.
 
 **From an application.** The record is the application's to read as well:
 
@@ -387,8 +403,9 @@ bootable or the board parked in the bootloader, and never a partial image runnin
 4. **The commit** programs the 8 bytes at `0x4000`, then the record: the record is written last.
 
 One transport owns flash from its first step to its last. In parked mode, where both run, a
-flash-owner latch refuses the other one meanwhile, and an owner that accepts no frame (CAN) or
-block (DFU) for 20 s loses it without anything being erased.
+flash-owner latch refuses the other one meanwhile, and an owner that sees no session activity
+(CAN: any protocol frame except SERIAL) or accepts no block (DFU) for 20 s loses it without
+anything being erased.
 
 **Over CAN** (CAN Update Protocol v1, `can_flash.py`):
 
@@ -432,6 +449,11 @@ against the C++ bootloader can be.
 - **No CAN idle reset in CAN-only mode.** The C++ bootloader resets out of CAN update mode after
   20 s without an accepted protocol frame. This bootloader stays in CAN-only update mode until GO
   or a reset.
+- **SERIAL silence has no time limit in CAN-only mode.** A consequence of the item above. A
+  board that entered through the CAN-update magic and whose host abandoned a transfer after
+  ERASE, or whose VERIFY was NAKed `ERR_CRC`, answers INFO but not SERIAL until a HELLO or a
+  reset (see [Unit serial](#unit-serial)). The C++ bootloader's idle reset ends that state after
+  20 s. In parked mode this bootloader's 20 s idle timeout ends it too.
 - **One re-ACK for a resent final DATA window.** When the host resends a final window of more
   than 256 frames after a lost ACK, this bootloader acknowledges it once, at its end. The C++
   bootloader matches the sequence number modulo 256 and so acknowledges it twice. Windows of up
@@ -543,10 +565,11 @@ application nor completes an update:
 
 | Flavor | Command | `bootloader.bin` | Logging | Panic |
 |--------|---------|------------------|---------|-------|
-| **Lean** (shipped) | `cargo build --release -p bootloader` | **14,688 B** | none: defmt is absent from the graph | reset (`SCB::sys_reset`) |
-| **Debug** (bring-up only) | `cargo build --release -p bootloader --features defmt` | 22,372 B, larger than the 16 KB region | `defmt` over RTT | `panic-probe` (log, then reset) |
+| **Lean** (shipped) | `cargo build --release -p bootloader` | **15,236 B** | none: defmt is absent from the graph | reset (`SCB::sys_reset`) |
+| **Debug** (bring-up only) | `cargo build --release -p bootloader --features defmt` | 22,752 B, larger than the 16 KB region | `defmt` over RTT | `panic-probe` (log, then reset) |
 
-Both sizes are for Rust 1.97.1; Rust 1.100 gives 14,668 B and 22,280 B.
+Both sizes are for Rust 1.100.1. Rust 1.100.0 gives the same lean image and a 22,708 B debug
+image.
 
 Only the lean build fits the 16,384 B (`0x4000`) bootloader region, and only it is size-gated (CI
 and `scripts/build-out.*`). The debug image links into `0x0000`–`0x7FFF`, over the start of the

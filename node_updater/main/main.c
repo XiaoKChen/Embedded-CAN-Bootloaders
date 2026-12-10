@@ -524,7 +524,8 @@ static void serve_can_forever(void)
             serve_info();
             continue;
         }
-        if (id == s_cmd_id && data[0] == CAN_UPDATE_CMD_SERIAL) {
+        /* A SERIAL frame of any other DLC goes to the engine, which NAKs it as malformed. */
+        if (id == s_cmd_id && dlc == 8u && data[0] == CAN_UPDATE_CMD_SERIAL) {
             /* Silent while DATA windows are in flight: five more frames in the 8-deep TX queue
              * can fill it while the host's back-to-back DATA wins arbitration, and a full queue
              * blocks this loop (CAN_LINK_TX_WAIT_MS per frame) long enough to overflow the RX

@@ -706,6 +706,27 @@ static void test_transfer_in_flight_ends_with_a_session_restart(void)
     TEST_ASSERT_FALSE(can_update_transfer_in_flight(&s_state));
 }
 
+/* The integration layer answers SERIAL only at DLC 8 and hands a shorter 0x0B frame to the
+ * engine, which NAKs it as malformed like any other frame, session untouched. */
+static void test_short_serial_frame_naks_as_malformed(void)
+{
+    static const uint8_t expected[8] = { 0x79, 0x0B, 0x05, 0x00, 0xFF, 0xFF, 0xFF, 0xFF };
+    static can_update_state_t before;
+    uint8_t d[8];
+
+    memset(d, 0xFF, sizeof(d));
+    d[0] = CAN_UPDATE_CMD_SERIAL;
+    enter_transfer_phase();
+    for (uint8_t dlc = 0u; dlc < 8u; dlc++) {
+        memcpy(&before, &s_state, sizeof(before));
+        memset(s_reply, 0, sizeof(s_reply));
+        TEST_ASSERT_TRUE(can_update_handle_frame(&s_state, s_cmd_id, dlc, d, s_reply, &s_action));
+        TEST_ASSERT_EQUAL_HEX8_ARRAY(expected, s_reply, sizeof(expected));
+        TEST_ASSERT_EQUAL_MEMORY(&before, &s_state, sizeof(before));
+        TEST_ASSERT_EQUAL(CAN_UPDATE_ACTION_NONE, s_action);
+    }
+}
+
 /* -----------------------------------------------------------------------------
  * INFO / SERIAL reply encoding (can_update_encode_text_reply)
  * ----------------------------------------------------------------------------- */
@@ -1059,6 +1080,7 @@ int main(void)
     RUN_TEST(test_serial_query_does_not_disturb_a_session);
     RUN_TEST(test_transfer_is_in_flight_only_while_data_is_outstanding);
     RUN_TEST(test_transfer_in_flight_ends_with_a_session_restart);
+    RUN_TEST(test_short_serial_frame_naks_as_malformed);
     RUN_TEST(test_text_reply_geometry_is_five_frames);
     RUN_TEST(test_text_reply_golden_frames_length_0);
     RUN_TEST(test_text_reply_golden_frames_length_10);

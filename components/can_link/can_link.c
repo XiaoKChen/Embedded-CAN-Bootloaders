@@ -228,7 +228,11 @@ can_link_status_t can_link_get_health(can_link_health_t *health)
 void can_link_deinit(void)
 {
     /* Give the last reply (the GO ACK) time to leave before the reset;
-     * the host would otherwise retry GO against the freshly booted app. */
+     * the host would otherwise retry GO against the freshly booted app.
+     * CAN_LINK_DRAIN_WAIT_MS is sized for the usual bitrates: at very low
+     * ones (10 kbit/s, about 13 ms a frame) a 5-frame INFO or SERIAL reply
+     * queued ahead of a GO or EXIT ACK takes most of the budget, and other
+     * traffic on the bus can then use up the rest and cut the ACK off. */
     const TickType_t drain_ticks = pdMS_TO_TICKS(CAN_LINK_DRAIN_WAIT_MS);
     for (TickType_t waited = 0u; waited < drain_ticks; waited++) {
         twai_status_info_t info;

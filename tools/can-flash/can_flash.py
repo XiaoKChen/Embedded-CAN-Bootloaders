@@ -1012,7 +1012,7 @@ class FakeBootloader(threading.Thread):
             msg = self.bus.recv(0.1)
             if msg is None or msg.dlc != FRAME_DLC:
                 continue
-            self._handle(bytes(msg.data))
+            self._handle_frame(bytes(msg.data))
 
     # -- internals -----------------------------------------------------------
     def _reply(self, cmd, err, tail=b""):
@@ -1022,7 +1022,8 @@ class FakeBootloader(threading.Thread):
             data=_pad_frame(bytes([REPLY_MAGIC, cmd, err]) + tail),
         ))
 
-    def _handle(self, data):
+    # Not `_handle`: Python 3.13's threading.Thread keeps its OS thread handle in that attribute.
+    def _handle_frame(self, data):
         cmd = data[0]
         if cmd == CMD_HELLO:
             self._state = "hello"

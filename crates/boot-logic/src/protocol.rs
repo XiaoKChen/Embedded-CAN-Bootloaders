@@ -2233,7 +2233,7 @@ mod tests {
         /// they were. With no effect outstanding it is answered
         /// (`Effect::SendSerial`, no reply frame of the engine's own) in
         /// every phase but `Transfer` and `Transferred`, where it draws
-        /// nothing.
+        /// nothing. INFO is answered in all six, as before.
         #[test]
         fn served_outside_transfer() {
             for phase in ALL_PHASES {
@@ -2251,6 +2251,16 @@ mod tests {
                         flash_locked,
                     });
                     assert_eq!(out, expected, "{phase:?}");
+                    assert_eq!(e.phase(), phase);
+                    assert_eq!(e.owns_flash(), owned, "{phase:?}");
+
+                    let out = e.handle(Event::Frame {
+                        id: CMD_ID,
+                        data: &[CMD_INFO, F, F, F, F, F, F, F],
+                        flash_locked,
+                    });
+                    let info = active(Output::effect(Effect::SendInfo));
+                    assert_eq!(out, info, "{phase:?}");
                     assert_eq!(e.phase(), phase);
                     assert_eq!(e.owns_flash(), owned, "{phase:?}");
                 }
@@ -2279,7 +2289,8 @@ mod tests {
         }
 
         /// A transfer with a SERIAL query before every DATA frame runs as
-        /// one without: no reply but the window ACKs, and the same commit.
+        /// one without: no reply but the window ACKs, every window
+        /// programmed with the image's bytes, and the same commit.
         #[test]
         fn transfer_runs_through_queries() {
             let img = make_image(BLOCK_SIZE as usize + 100);
@@ -2287,6 +2298,8 @@ mod tests {
             enter_transfer(&mut e, img.len() as u32);
             let mut seq = 0u8;
             let mut acks = 0;
+            // Image bytes sent so far, and where the window in progress starts.
+            let (mut sent, mut window_start) = (0, 0);
             // A window's last frame is cut at the block boundary.
             let frames = img
                 .chunks(BLOCK_SIZE as usize)
@@ -2294,8 +2307,25 @@ mod tests {
             for chunk in frames {
                 assert_eq!(e.handle_frame(CMD_ID, &serial_frame()), Output::none());
                 let mut out = e.handle_frame(CMD_ID, &data_frame(seq, chunk));
+                sent += chunk.len();
                 if out.effect.is_some() {
-                    assert!(matches!(out.effect, Some(Effect::Program { .. })));
+                    // Block 0 goes without its vector unit; the tail of a
+                    // short window is `0xFF` up to the write unit.
+                    let skip = if window_start == 0 {
+                        VECTOR_UNIT_LEN
+                    } else {
+                        0
+                    };
+                    let from = window_start + skip;
+                    let program = Effect::Program {
+                        offset: from as u32,
+                    };
+                    assert_eq!(out.effect, Some(program));
+                    let (image, padding) = e.window().split_at(sent - from);
+                    assert_eq!(image, &img[from..sent]);
+                    assert_eq!(padding.len(), sent.next_multiple_of(WRITE_UNIT) - sent);
+                    assert!(padding.iter().all(|&byte| byte == FILL));
+                    window_start = sent;
                     out = e.handle(Event::ProgramDone(true));
                     assert_eq!(out.reply, Some(ack_bytes(CMD_DATA, seq)));
                     acks += 1;
@@ -2305,7 +2335,9 @@ mod tests {
                 seq = seq.wrapping_add(1);
             }
             assert_eq!(acks, 2);
+            assert_eq!(sent, img.len());
             assert_eq!(e.phase(), Phase::Transferred);
+            assert_eq!(e.vector_unit(), &img[..VECTOR_UNIT_LEN]);
             assert_eq!(e.handle_frame(CMD_ID, &serial_frame()), Output::none());
             let out = e.handle_frame(CMD_ID, &verify_frame(0xDEAD_BEEF));
             assert_eq!(
@@ -2314,6 +2346,12 @@ mod tests {
                     len: img.len() as u32
                 })
             );
+            assert_eq!(e.handle_frame(CMD_ID, &serial_frame()), Output::none());
+            let commit = Effect::Commit {
+                image_size: img.len() as u32,
+                image_crc: 0xDEAD_BEEF,
+            };
+            assert_eq!(e.handle(Event::CrcResult(0xDEAD_BEEF)).effect, Some(commit));
         }
 
         /// SERIAL is never session activity, in any phase and whether it is

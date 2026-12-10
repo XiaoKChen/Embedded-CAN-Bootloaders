@@ -10,9 +10,10 @@
  *
  * Owns:         The protocol constants (below), the session phases and window buffer
  *               (can_update_state_t) and the slot HAL contract (can_update_hal_t).
- * Not here:     INFO, answered by the integration layer (node_updater/main/main.c); the
- *               app-control codec (app_control.h); the CAN driver and the reset after GO or
- *               EXIT_UPDATER (the caller).
+ * Not here:     INFO and SERIAL, answered by the integration layer (node_updater/main/main.c);
+ *               the unit serial record (serial_record.h); the app-control codec
+ *               (app_control.h); the CAN driver and the reset after GO or EXIT_UPDATER (the
+ *               caller).
  * Invariants:   Per-device IDs: the host -> boot command ID the engine matches on is a runtime
  *               value supplied to can_update_init (default CAN_ID_HOST_TO_BOOT); the caller
  *               transmits every reply on the paired boot -> host ID (default CAN_ID_BOOT_TO_HOST).
@@ -96,6 +97,16 @@
  *   A running app never answers 0x0A (app_control.h parses it as no app-control opcode), so a
  *   host sends it only after discovery said "updater".
  *
+ * Unit serial query (answered by the PARKED updater's integration layer like INFO, never by this
+ * engine; a running app ignores it and reads the record itself, serial_record.h):
+ *     0x0B SERIAL         request {0x0B, 0xFF x7}
+ *     Reply = 5 frames: header {0x79, 0x0B, serial_len, 0x01 (protocol version), 0xFF x4}, then
+ *     the 32-byte serial field (4 frames), 0x00-padded past serial_len. No serial provisioned:
+ *     the same reply with serial_len 0 and 32 zero bytes. Never changes the session phase.
+ *     An updater without SERIAL answers the unknown command {0x79, 0x0B, 0x05, 0x00, 0xFF x4},
+ *     so a host treats anything but the full 5-frame reply with header byte3 == 0x01 as
+ *     "serial unknown".
+ *
  * Session restart: HELLO is additionally accepted in ANY phase and resets the
  * session (documented deviation for host-retry robustness; every other
  * command is strictly ordered and NAKs err 0x05 out of order).
@@ -145,7 +156,11 @@ extern "C" {
 #define CAN_UPDATE_CMD_ENTER_UPDATER 0x09u
 /* Release extension: answered by the parked updater (this engine), ignored by apps. */
 #define CAN_UPDATE_CMD_EXIT_UPDATER  0x0Au
-#define CAN_UPDATE_APP_MARKER        0xA5u  /* byte3 of every app reply; the
+/* Unit serial query: like INFO, answered by the integration layer with a 5-frame
+ * reply. If a frame with this command ever reaches the engine it is NAKed as an
+ * unknown command, session untouched. */
+#define CAN_UPDATE_CMD_SERIAL        0x0Bu
+#define CAN_UPDATE_APP_MARKER       0xA5u  /* byte3 of every app reply; the
                                                engine's NAK arg is 0x00 here */
 #define CAN_UPDATE_ENTER_KEY         CAN_UPDATE_MAGIC  /* ENTER_UPDATER and
                                                EXIT_UPDATER bytes2..5: the same

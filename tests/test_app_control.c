@@ -75,6 +75,20 @@ static void test_exit_updater_request_vector_and_app_silence(void)
     TEST_ASSERT_EQUAL(APP_CONTROL_REQ_NONE, app_control_parse_request(7u, k_exit_request));
 }
 
+/* SERIAL (0x0B) is the parked updater's: a running app parses it as no app-control opcode at
+ * any DLC and with any payload, so it stays silent (it reads the record itself). */
+static void test_serial_request_is_not_app_control(void)
+{
+    static const uint8_t k_serial_request[8] = { 0x0B, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+    uint8_t keyed[8];
+    memcpy(keyed, k_enter_request, sizeof(keyed));  /* valid version + key */
+    keyed[0] = CAN_UPDATE_CMD_SERIAL;
+
+    TEST_ASSERT_EQUAL(APP_CONTROL_REQ_NONE, app_control_parse_request(8u, k_serial_request));
+    TEST_ASSERT_EQUAL(APP_CONTROL_REQ_NONE, app_control_parse_request(7u, k_serial_request));
+    TEST_ASSERT_EQUAL(APP_CONTROL_REQ_NONE, app_control_parse_request(8u, keyed));
+}
+
 static void test_exit_updater_reply_classification(void)
 {
     static const uint8_t ack[8]        = { 0x79, 0x0A, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF };
@@ -239,6 +253,7 @@ int main(void)
     UNITY_BEGIN();
     RUN_TEST(test_request_golden_vectors);
     RUN_TEST(test_exit_updater_request_vector_and_app_silence);
+    RUN_TEST(test_serial_request_is_not_app_control);
     RUN_TEST(test_exit_updater_reply_classification);
     RUN_TEST(test_info_golden_vector_round_trip);
     RUN_TEST(test_info_every_length_and_truncation);

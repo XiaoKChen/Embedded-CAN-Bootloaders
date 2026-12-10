@@ -8,7 +8,8 @@
  * Covers:       The happy path end-to-end (transfer -> read-back CRC -> commit -> activate on GO),
  *               every NAK path, window rewind after a seq gap, flash/read/commit/activate failure
  *               injection, the final short window, and per-device command-ID matching.
- * Not covered:  The ESP-IDF slot HAL (node_updater/main/main.c) and INFO.
+ * Not covered:  The ESP-IDF slot HAL (node_updater/main/main.c) and the INFO and SERIAL replies
+ *               it sends (only that the engine itself NAKs both, session untouched).
  *
  * @see     can_update.h, rules/testing.md
  */
@@ -624,6 +625,76 @@ static void test_app_control_opcodes_naked_in_every_phase(void)
     TEST_ASSERT_EQUAL_HEX8_ARRAY(s_image, s_slot, TEST_IMAGE_SIZE);
 }
 
+/* SERIAL (0x0B) and INFO (0x07) are answered by the integration layer. Should one reach the
+ * engine it is an unknown command in every phase: the byte-exact NAK a legacy updater sends, no
+ * phase change, no action and no HAL call (in particular not EXIT_UPDATER's hooks). */
+static void assert_integration_layer_queries_naked(void)
+{
+    const uint8_t cmds[] = { CAN_UPDATE_CMD_SERIAL, CAN_UPDATE_CMD_INFO };
+    for (uint32_t i = 0u; i < sizeof(cmds); i++) {
+        const uint8_t expected[8] = { 0x79, cmds[i], 0x05, 0x00, 0xFF, 0xFF, 0xFF, 0xFF };
+        const can_update_phase_t phase = s_state.phase;
+        const uint32_t bytes_received  = s_state.bytes_received;
+        TEST_ASSERT_TRUE(send_cmd(cmds[i], 0xFFu, false, 0u));
+        TEST_ASSERT_EQUAL_HEX8_ARRAY(expected, s_reply, sizeof(expected));
+        TEST_ASSERT_EQUAL(phase, s_state.phase);
+        TEST_ASSERT_EQUAL_UINT32(bytes_received, s_state.bytes_received);
+        TEST_ASSERT_EQUAL(CAN_UPDATE_ACTION_NONE, s_action);
+    }
+    TEST_ASSERT_EQUAL_UINT32(0u, s_bootable_calls);
+    TEST_ASSERT_EQUAL_UINT32(0u, s_exit_prepare_calls);
+    TEST_ASSERT_EQUAL_UINT32(0u, s_abort_calls);
+}
+
+static void test_serial_query_does_not_disturb_a_session(void)
+{
+    TEST_ASSERT_EQUAL_HEX8(0x0Bu, CAN_UPDATE_CMD_SERIAL);  /* frozen opcode */
+
+    assert_integration_layer_queries_naked();                    /* IDLE        */
+    enter_transfer_phase();
+    assert_integration_layer_queries_naked();                    /* TRANSFER    */
+    stream_block(0u);
+    assert_integration_layer_queries_naked();                    /* mid-image   */
+    stream_block(CAN_UPDATE_WINDOW_SIZE);
+    stream_block(2u * CAN_UPDATE_WINDOW_SIZE);
+    assert_integration_layer_queries_naked();                    /* TRANSFERRED */
+    verify_good_crc();
+    assert_reply(CAN_UPDATE_CMD_VERIFY, CAN_UPDATE_OK, 0u);
+    assert_integration_layer_queries_naked();                    /* VERIFIED    */
+    TEST_ASSERT_TRUE(send_cmd(CAN_UPDATE_CMD_GO, 0xFFu, false, 0u));
+    assert_reply(CAN_UPDATE_CMD_GO, CAN_UPDATE_OK, 0u);
+    TEST_ASSERT_EQUAL(CAN_UPDATE_ACTION_RESET, s_action);
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(s_image, s_slot, TEST_IMAGE_SIZE);
+}
+
+/* Adding 0x0B left its neighbours alone: 0x08/0x09 keep their byte-exact unknown-command NAK
+ * and 0x0A still releases the node, also right after a SERIAL query. */
+static void test_serial_opcode_leaves_app_control_and_exit_unchanged(void)
+{
+    static const uint8_t app_info_nak[8] = { 0x79, 0x08, 0x05, 0x00, 0xFF, 0xFF, 0xFF, 0xFF };
+    static const uint8_t enter_nak[8]    = { 0x79, 0x09, 0x05, 0x00, 0xFF, 0xFF, 0xFF, 0xFF };
+    static const uint8_t exit_ack[8]     = { 0x79, 0x0A, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF };
+
+    TEST_ASSERT_EQUAL_HEX8(0x08u, CAN_UPDATE_CMD_APP_INFO);
+    TEST_ASSERT_EQUAL_HEX8(0x09u, CAN_UPDATE_CMD_ENTER_UPDATER);
+    TEST_ASSERT_EQUAL_HEX8(0x0Au, CAN_UPDATE_CMD_EXIT_UPDATER);
+
+    assert_integration_layer_queries_naked();
+    TEST_ASSERT_TRUE(send_cmd(CAN_UPDATE_CMD_APP_INFO, CAN_UPDATE_PROTOCOL_VERSION, false, 0u));
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(app_info_nak, s_reply, sizeof(app_info_nak));
+    TEST_ASSERT_TRUE(send_cmd(CAN_UPDATE_CMD_ENTER_UPDATER, CAN_UPDATE_PROTOCOL_VERSION, true,
+                              CAN_UPDATE_ENTER_KEY));
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(enter_nak, s_reply, sizeof(enter_nak));
+    TEST_ASSERT_EQUAL(CAN_UPDATE_ACTION_NONE, s_action);
+
+    assert_integration_layer_queries_naked();
+    TEST_ASSERT_TRUE(send_cmd(CAN_UPDATE_CMD_EXIT_UPDATER, CAN_UPDATE_PROTOCOL_VERSION, true,
+                              CAN_UPDATE_ENTER_KEY));
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(exit_ack, s_reply, sizeof(exit_ack));
+    TEST_ASSERT_EQUAL(CAN_UPDATE_ACTION_EXIT, s_action);
+    TEST_ASSERT_EQUAL_UINT32(1u, s_exit_prepare_calls);
+}
+
 /* EXIT_UPDATER (0x0A): accepted in any phase until GO has activated a slot, and only with a
  * bootable app (can_update.h). Every NAK carries arg 0x0A (v1.4.0+). */
 static bool send_exit(void)
@@ -818,6 +889,8 @@ int main(void)
     RUN_TEST(test_malformed_dlc_naks_state);
     RUN_TEST(test_custom_cmd_id_is_matched_and_default_ignored);
     RUN_TEST(test_app_control_opcodes_naked_in_every_phase);
+    RUN_TEST(test_serial_query_does_not_disturb_a_session);
+    RUN_TEST(test_serial_opcode_leaves_app_control_and_exit_unchanged);
     RUN_TEST(test_exit_updater_acks_clears_counters_and_requests_exit);
     RUN_TEST(test_exit_updater_without_bootable_app_naks_no_app_and_stays_parked);
     RUN_TEST(test_exit_updater_counter_clear_failure_naks_flash_and_stays_parked);

@@ -1,9 +1,10 @@
 # ESP32-S3 CAN updater partition table — fits 4 MB flash (ESP32-S3FH4R2);
 # boards with more flash (WROOM-1U-N16R8) use the first 4 MB.
 # Bootloader at 0x0, this table at 0x8000 (CONFIG_PARTITION_TABLE_OFFSET).
-# cancfg: 80-byte per-device CAN-ID/name block (src/boot/dfu_config.h), 0xFF
-#         when unprovisioned. Subtype 0x40 = first custom data subtype; the
-#         label and subtype are mirrored in main/main.c.
+# cancfg: per-board provisioning records (CAN IDs and names, board profile,
+#         unit serial), 0xFF when unprovisioned: see cancfg.h and
+#         docs/concepts/flash-layout.md. Subtype 0x40 = first custom data
+#         subtype; cancfg.h mirrors the label and subtype.
 # Name,     Type, SubType, Offset,   Size
 nvs,        data, nvs,     0x9000,   0x5000
 otadata,    data, ota,     0xe000,   0x2000

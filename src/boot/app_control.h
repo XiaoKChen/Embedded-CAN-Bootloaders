@@ -51,7 +51,8 @@ extern "C" {
  * ----------------------------------------------------------------------------- */
 typedef enum {
     APP_CONTROL_REQ_NONE = 0,       /* not an app-control opcode: an app ignores
-                                       it (HELLO, INFO, DATA, ... are updater-only) */
+                                       it (HELLO, INFO, SERIAL, DATA, ... are
+                                       updater-only)                          */
     APP_CONTROL_REQ_APP_INFO,
     APP_CONTROL_REQ_ENTER_UPDATER,
     APP_CONTROL_REQ_MALFORMED,      /* app-control opcode, bad DLC/version/key:

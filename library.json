@@ -17,6 +17,7 @@
       "+<src/boot/app_control.c>",
       "+<src/boot/crc32.c>",
       "+<src/boot/dfu_config.c>",
+      "+<src/boot/serial_record.c>",
       "+<src/boot/update_pkg.c>",
       "+<src/boot/boot_counter.c>",
       "+<src/boot/board_profile.c>",

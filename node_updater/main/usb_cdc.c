@@ -3,7 +3,8 @@
  * @brief   Provisioned USB CDC and ROM-download touch (see usb_cdc.h).
  *
  * Implementation notes: USB
- * strings are copied out of the length-delimited v2 block into static buffers.
+ * strings are copied out of the length-delimited v2 block and the unit serial
+ * record into static buffers.
  * UART0 remains the console: CDC never blocks CAN service or log producers.
  * The 1200-baud touch hands the USB PHY back to USB-Serial-JTAG and waits for
  * the host's bus reset before forcing ROM download, so the ROM port enumerates.
@@ -16,6 +17,7 @@
 #include <string.h>
 #include "driver/gpio.h"
 #include "esp_intr_alloc.h"
+#include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
@@ -33,7 +35,6 @@
 #define USB_VID                 0x303Au
 #define USB_PID                 0x1001u
 #define USB_TOUCH_BAUD          1200u
-#define USB_SERIAL_LENGTH       12u
 #define USB_CONFIG_LENGTH       (TUD_CONFIG_DESC_LEN + TUD_CDC_DESC_LEN)
 #define USB_CDC_NOTIFICATION_EP 0x81u
 #define USB_CDC_OUT_EP          0x02u
@@ -41,9 +42,13 @@
 #define USB_PACKET_SIZE         64u
 #define USB_NOTIFICATION_SIZE   8u
 #define USB_MAX_POWER_MA         100u
+#define USB_STRING_MAX_CHARS     31u  /* esp_tinyusb 1.7.6 descriptors_control.c:
+                                       * MAX_DESC_BUF_SIZE 32, one UTF-16 unit of it the header */
 #define USB_JTAG_BUS_RESET_WAIT_MS 1000u  /* Arduino-ESP32 waits the same */
 #define USB_TOUCH_TASK_STACK_BYTES 3072u
 #define USB_TOUCH_TASK_PRIORITY    (configMAX_PRIORITIES - 2)  /* run promptly, below IDF's top tasks */
+
+static const char *TAG = "usb_cdc";
 
 static StaticTask_t s_touch_task_tcb;
 static StackType_t  s_touch_task_stack[USB_TOUCH_TASK_STACK_BYTES / sizeof(StackType_t)];
@@ -51,7 +56,7 @@ static TaskHandle_t s_touch_task;
 
 static char s_manufacturer[DFU_CONFIG_STR_MAX + 1u] = "Normal Corporation";
 static char s_product[DFU_CONFIG_STR_MAX + 1u] = "CAN Updater";
-static char s_serial[USB_SERIAL_LENGTH + 1u];
+static char s_serial[SERIAL_RECORD_STR_MAX + 1u];  /* unit serial, else 12 hex MAC digits */
 static const char *s_strings[] = {
     "\x09\x04", s_manufacturer, s_product, s_serial, "CAN Updater CDC",
 };
@@ -168,7 +173,8 @@ static void line_coding_changed(int itf, cdcacm_event_t *event)
     }
 }
 
-esp_err_t updater_usb_cdc_init(const uint8_t config[DFU_CONFIG_SIZE])
+esp_err_t updater_usb_cdc_init(const uint8_t config[DFU_CONFIG_SIZE],
+                               const uint8_t serial_record[SERIAL_RECORD_SIZE])
 {
     const char *manufacturer;
     const char *product;
@@ -181,13 +187,26 @@ esp_err_t updater_usb_cdc_init(const uint8_t config[DFU_CONFIG_SIZE])
         memcpy(s_product, product, product_len);
         s_product[product_len] = '\0';
     }
-    uint8_t mac[6];
-    esp_err_t err = esp_efuse_mac_get_default(mac);
-    if (err != ESP_OK) {
-        return err;
+    const char *unit_serial;
+    const uint8_t unit_serial_len = serial_record_parse(serial_record, &unit_serial);
+    esp_err_t err;
+    if (unit_serial_len != 0u) {
+        memcpy(s_serial, unit_serial, unit_serial_len);
+        s_serial[unit_serial_len] = '\0';
+        if (unit_serial_len > USB_STRING_MAX_CHARS) {
+            /* Two boards whose serials differ only past this point look alike to a USB host. */
+            ESP_LOGW(TAG, "unit serial is %u characters; USB reports the first %u only",
+                     (unsigned)unit_serial_len, (unsigned)USB_STRING_MAX_CHARS);
+        }
+    } else {
+        uint8_t mac[6];
+        err = esp_efuse_mac_get_default(mac);
+        if (err != ESP_OK) {
+            return err;
+        }
+        (void)snprintf(s_serial, sizeof(s_serial), "%02X%02X%02X%02X%02X%02X",
+                       mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
     }
-    snprintf(s_serial, sizeof(s_serial), "%02X%02X%02X%02X%02X%02X",
-             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 
     const tinyusb_config_t usb = {
         .device_descriptor = &s_device,

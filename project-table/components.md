@@ -11,21 +11,21 @@
 ### boot_core/
 - **Responsibility:** Registers shared pure-logic boot/update sources as an ESP-IDF component.
 - **Key files:** `CMakeLists.txt`.
-- **Relationships:** Compiles `src/boot/can_update.c`, `crc32.c`, and `dfu_config.c` and exports `src/boot/` headers to firmware consumers.
-- **CMakeLists.txt** — Registers shared boot/update protocol, CRC, and configuration sources from `src/boot/`.
+- **Relationships:** Compiles `src/boot/can_update.c`, `crc32.c`, `dfu_config.c`, and `serial_record.c` and exports `src/boot/` headers to firmware consumers.
+- **CMakeLists.txt** — Registers shared boot/update protocol, CRC, configuration, and unit serial record sources from `src/boot/`.
 
 ### can_flash_host/
 - **Responsibility:** Implements the blocking host side of the CAN updater and application-control protocols over injected transport and image callbacks.
 - **Key files:** `can_flash_host.c`, `include/can_flash_host.h`, `CMakeLists.txt`.
 - **Relationships:** Uses shared update/app-control definitions and CRC code; callers supply frame I/O, clock, image-read, and optional progress callbacks.
 - **CMakeLists.txt** — Registers the host protocol implementation and its dependencies for the firmware build.
-- **can_flash_host.c** — Performs bounded CAN updater commands, discovers running apps and parked updaters, transfers and verifies images, and formats results.
-- **include/can_flash_host.h** — Declares host protocol types, the callback contract, statuses, configuration, and public operations.
+- **can_flash_host.c** — Performs bounded CAN updater commands, discovers running apps and parked updaters (with each updater's unit serial), queries the unit serial (SERIAL, accepting only a complete printable-ASCII, zero-padded reply and skipping foreign frames), releases a parked node (EXIT_UPDATER, with an APP_INFO re-probe for a lost ACK), transfers and verifies images, and formats results.
+- **include/can_flash_host.h** — Declares host protocol types (including `can_flash_host_serial_t`, the `UPDATER_OLD` status and the EXIT timeouts), the callback contract, statuses, configuration, and public operations (`can_flash_host_serial`, `can_flash_host_exit_updater`).
 
 ### can_link/
 - **Responsibility:** Wraps ESP-IDF TWAI as a configurable CAN link with filtering, frame I/O, health reporting, and bus-off recovery.
 - **Key files:** `can_link.c`, `include/can_link.h`, `CMakeLists.txt`.
-- **Relationships:** Used by the updater, firmware clients and the SLCAN bridge; encapsulates TWAI/FreeRTOS details behind a C interface.
+- **Relationships:** Used by the updater, firmware clients and the SLCAN bridge; encapsulates TWAI/FreeRTOS details behind a C interface. The teardown drain lets the last ACK (GO or EXIT_UPDATER) leave before a restart.
 - **CMakeLists.txt** — Registers the TWAI link driver and declares its component dependencies.
 - **can_link.c** — Configures TWAI, handles filtered receive/send, reports bus health, recovers the bus, and drains before teardown.
 - **include/can_link.h** — Defines link configuration, frame/status/health types, and the public CAN link API.
@@ -37,7 +37,7 @@
 - **CMakeLists.txt** — Registers the updater-entry and recovery sources with the shared boot-counter implementation and dependencies.
 - **can_updater_client.c** — Selects the factory partition as the boot target and restarts into the updater.
 - **recovery.c** — Tracks clean restarts, clears recovery counters after stable uptime or verified boot, and preserves latched recovery trips outside factory mode.
-- **include/can_updater_client.h** — Declares updater entry and recovery-health APIs and their app integration requirements.
+- **include/can_updater_client.h** — Declares updater entry and recovery-health APIs (the verified counter clear also runs before an EXIT_UPDATER restart) and their app integration requirements.
 
 ### node_reset/
 - **Responsibility:** Controls the brain-to-node reset GPIO and bounded recovery pulse trains.

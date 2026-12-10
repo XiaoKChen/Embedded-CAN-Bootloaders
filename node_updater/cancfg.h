@@ -5,6 +5,10 @@
  * Locates the provisioning data by table label/type rather than a fixed address,
  * so both supported layouts use the same readers. The CSVs own its location.
  *
+ * Not here:     What the partition holds: the DFU config block at 0x00 (dfu_config.h), the
+ *               board profile at 0x50 (board_profile.h) and the unit serial record at 0x100
+ *               (serial_record.h; read by the updater and apps, not by the bootloader).
+ *
  * @see     main/main.c, bootloader_components/main/boot.c, board_profile.h
  */
 #ifndef UPDATER_CANCFG_H

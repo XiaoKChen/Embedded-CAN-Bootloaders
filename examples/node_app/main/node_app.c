@@ -62,6 +62,13 @@ static void log_identity(void)
              desc->project_name, desc->version, desc->idf_ver,
              (running != NULL) ? running->label : "?",
              (has_state && state == ESP_OTA_IMG_PENDING_VERIFY) ? ", PENDING_VERIFY" : "");
+
+    char serial[SERIAL_RECORD_STR_MAX + 1u];
+    if (can_service_load_serial(serial) != 0u) {
+        ESP_LOGI(TAG, "unit serial %s", serial);
+    } else {
+        ESP_LOGI(TAG, "unit serial not provisioned");
+    }
 }
 
 /* Extend with your own checks (sensors answer, config valid, ...): anything

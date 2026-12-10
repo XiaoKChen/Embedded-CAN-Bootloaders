@@ -29,7 +29,9 @@ The factory updater is a TinyUSB CDC-ACM device (VID:PID `303A:1001`). Its
 manufacturer/product strings come from a valid v2 `cancfg` block; absent or
 invalid v2 uses `Normal Corporation` / `CAN Updater`. With SOLO provisioning,
 an IDU with no app shows `SOLO IDU Controller`, and an ODU shows
-`SOLO ODU Controller`; its serial is the MAC as 12 uppercase hex digits.
+`SOLO ODU Controller`; its serial is the provisioned
+[unit serial](../reference/board-profile.md#unit-serial-record), else the MAC
+as 12 uppercase hex digits.
 The updater logs to UART0 only. Selecting **1200 baud** on the updater's CDC
 port triggers a software strap and restarts into ROM download, whose USB
 identity is Espressif's, not the board's. The updater first hands USB back to

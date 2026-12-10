@@ -42,6 +42,14 @@
 #define RECOVERY_BOOT_MS    1000u
 #define APP_TEXT_BYTES      (APP_CONTROL_STR_MAX * JSON_ESCAPE_BYTES + 1u)
 #define APP_JSON_BYTES      (2u * APP_TEXT_BYTES + 128u)  /* both strings fully escaped */
+#define SERIAL_TEXT_BYTES   (SERIAL_RECORD_STR_MAX * JSON_ESCAPE_BYTES + 1u)
+#define SERIAL_FIELD_BYTES  (SERIAL_TEXT_BYTES + sizeof(",\"serial\":\"\""))
+
+#define UPDATER_JSON_FIXED_BYTES 96u  /* an updater scan entry without its name and serial */
+
+/* An updater scan entry shares the buffer sized for an app's. */
+_Static_assert(DFU_CONFIG_STR_MAX * JSON_ESCAPE_BYTES + SERIAL_FIELD_BYTES + UPDATER_JSON_FIXED_BYTES
+               <= APP_JSON_BYTES, "updater scan entry exceeds APP_JSON_BYTES");
 
 static const char *TAG = "node_flash";
 static const esp_partition_t *s_partition;
@@ -225,8 +233,17 @@ esp_err_t node_flash_scan(httpd_req_t *req)
                            i == 0u ? "" : ",", s_found[i].cmd_id, s_found[i].reply_id, s_found[i].protocol_version,
                            project, version);
         } else {
-            (void)snprintf(json, sizeof(json), "%s{\"cmd_id\":%u,\"reply_id\":%u,\"mode\":\"updater\",\"name\":\"%s\",\"protocol\":%u}",
-                           i == 0u ? "" : ",", s_found[i].cmd_id, s_found[i].reply_id, name, s_found[i].protocol_version);
+            /* "serial" is added only when the updater answered SERIAL ("" = none provisioned);
+             * an older updater's entry stays exactly as it was. */
+            char serial_field[SERIAL_FIELD_BYTES] = "";
+            if (s_found[i].serial.known) {
+                char serial[SERIAL_TEXT_BYTES];
+                json_escape(s_found[i].serial.serial, serial, sizeof(serial));
+                (void)snprintf(serial_field, sizeof(serial_field), ",\"serial\":\"%s\"", serial);
+            }
+            (void)snprintf(json, sizeof(json), "%s{\"cmd_id\":%u,\"reply_id\":%u,\"mode\":\"updater\",\"name\":\"%s\",\"protocol\":%u%s}",
+                           i == 0u ? "" : ",", s_found[i].cmd_id, s_found[i].reply_id, name, s_found[i].protocol_version,
+                           serial_field);
         }
         err = httpd_resp_sendstr_chunk(req, json);
     }

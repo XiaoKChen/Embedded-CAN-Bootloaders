@@ -10,7 +10,9 @@
  *
  * Owns:         The protocol constants (below), the session phases and window buffer
  *               (can_update_state_t) and the slot HAL contract (can_update_hal_t).
- * Not here:     INFO, answered by the integration layer (node_updater/main/main.c); the
+ * Not here:     Answering INFO and SERIAL: the integration layer (node_updater/main/main.c)
+ *               picks the text and decides whether to answer; this file only encodes the reply
+ *               (can_update_encode_text_reply). The unit serial record (serial_record.h); the
  *               app-control codec (app_control.h); the CAN driver and the reset after GO or
  *               EXIT_UPDATER (the caller).
  * Invariants:   Per-device IDs: the host -> boot command ID the engine matches on is a runtime
@@ -96,6 +98,34 @@
  *   A running app never answers 0x0A (app_control.h parses it as no app-control opcode), so a
  *   host sends it only after discovery said "updater".
  *
+ * Unit serial query (answered by the PARKED updater's integration layer like INFO, never by
+ * can_update_handle_frame; a running app ignores it and reads the record itself,
+ * serial_record.h):
+ *     0x0B SERIAL         request {0x0B, 0xFF x7}
+ *     Reply = 5 frames: header {0x79, 0x0B, serial_len, 0x01 (protocol version), 0xFF x4}, then
+ *     the 32-byte serial field (4 frames), 0x00-padded past serial_len. No serial provisioned:
+ *     the same reply with serial_len 0 and 32 zero bytes. Never changes the session phase.
+ *     INFO's reply has the same layout with cmd 0x07 and the product name;
+ *     can_update_encode_text_reply encodes both.
+ *     An updater without SERIAL answers the unknown command {0x79, 0x0B, 0x05, 0x00, 0xFF x4},
+ *     so a host treats anything but the full 5-frame reply with header byte3 == 0x01 as
+ *     "serial unknown".
+ *   SERIAL is never session activity: answering it must not refresh an idle timeout, a
+ *   last-frame timestamp or a stay-in-updater timer, or a master polling serials could hold a
+ *   stranded session open. (This engine keeps no clock; an integration layer that does must
+ *   leave it alone for 0x0B.)
+ *   A device may stay silent to SERIAL while a transfer is in flight, so the 5-frame reply can
+ *   neither delay nor crowd out a DATA window; the host reads the silence as "serial unknown"
+ *   and asks again later. The rule needs a clock, so it is the integration layer's: the
+ *   ESP32-S3 updater is silent for 2 s after each DATA frame and after the ERASE ACK, in
+ *   whatever phase, and answers at any other time. An abandoned transfer therefore silences
+ *   SERIAL for 2 s, not until the next HELLO.
+ *   That protection is SERIAL's only. INFO keeps answering in every phase, also between DATA
+ *   frames, on purpose: existing hosts depend on it. So do not scan or query a bus while
+ *   another master is flashing on it: a query on a command ID that master is streaming DATA on
+ *   collides with its frames (same ID, different data: bit errors), and an INFO reply can crowd
+ *   out DATA; both end in window rewinds.
+ *
  * Session restart: HELLO is additionally accepted in ANY phase and resets the
  * session (documented deviation for host-retry robustness; every other
  * command is strictly ordered and NAKs err 0x05 out of order).
@@ -145,6 +175,10 @@ extern "C" {
 #define CAN_UPDATE_CMD_ENTER_UPDATER 0x09u
 /* Release extension: answered by the parked updater (this engine), ignored by apps. */
 #define CAN_UPDATE_CMD_EXIT_UPDATER  0x0Au
+/* Unit serial query: like INFO, answered by the integration layer with a 5-frame
+ * reply. If a frame with this command ever reaches the engine it is NAKed as an
+ * unknown command, session untouched. */
+#define CAN_UPDATE_CMD_SERIAL        0x0Bu
 #define CAN_UPDATE_APP_MARKER        0xA5u  /* byte3 of every app reply; the
                                                engine's NAK arg is 0x00 here */
 #define CAN_UPDATE_ENTER_KEY         CAN_UPDATE_MAGIC  /* ENTER_UPDATER and
@@ -167,6 +201,13 @@ extern "C" {
 #define CAN_UPDATE_EXIT_NAK_ARG      0x0Au  /* arg of every EXIT_UPDATER NAK from a
                                                v1.4.0+ updater; a legacy updater's
                                                unknown-command NAK has arg 0x00 */
+
+/* INFO / SERIAL reply (can_update_encode_text_reply): one header frame, then
+ * the text field, 8 bytes per frame. */
+#define CAN_UPDATE_TEXT_FIELD_SIZE   32u
+#define CAN_UPDATE_TEXT_PAD_BYTE     0x00u  /* text field past text_len        */
+#define CAN_UPDATE_TEXT_REPLY_FRAMES (1u + CAN_UPDATE_TEXT_FIELD_SIZE / 8u)
+#define CAN_UPDATE_TEXT_REPLY_SIZE   (CAN_UPDATE_TEXT_REPLY_FRAMES * 8u)
 
 #define CAN_UPDATE_DATA_BYTES_PER_FRAME 6u
 #define CAN_UPDATE_FILL_BYTE            0xFFu
@@ -280,6 +321,30 @@ void can_update_init(can_update_state_t *st, const can_update_hal_t *hal,
 bool can_update_handle_frame(can_update_state_t *st, uint32_t id, uint8_t dlc,
                              const uint8_t data[8], uint8_t reply_data[8],
                              can_update_action_t *out_action);
+
+/**
+ * Encode the 5-frame reply to a text query (INFO or SERIAL). This is the
+ * wire layout every bootloader variant and every host shares:
+ *
+ *   reply[0..7]   header frame {CAN_UPDATE_REPLY_MARKER, cmd, text_len,
+ *                 CAN_UPDATE_PROTOCOL_VERSION, 0xFF, 0xFF, 0xFF, 0xFF}
+ *   reply[8..39]  the text field; frame n (1..4) is reply[8n .. 8n + 7]:
+ *                 text_len bytes of text, then CAN_UPDATE_TEXT_PAD_BYTE
+ *
+ * Pure: no session state, no hardware. The caller sends the
+ * CAN_UPDATE_TEXT_REPLY_FRAMES frames in order on the reply ID, and decides
+ * whether to answer at all.
+ *
+ * @param cmd       The query being answered, echoed in the header
+ *                  (CAN_UPDATE_CMD_INFO or CAN_UPDATE_CMD_SERIAL).
+ * @param text      text_len bytes; not read (may be NULL) when text_len is 0.
+ * @param text_len  0..CAN_UPDATE_TEXT_FIELD_SIZE. A larger value is encoded as
+ *                  0, "no text": fail closed, never a copy past the field.
+ * @param reply     Out: CAN_UPDATE_TEXT_REPLY_SIZE bytes, all of them written.
+ */
+void can_update_encode_text_reply(uint8_t cmd, const uint8_t *text,
+                                  uint8_t text_len,
+                                  uint8_t reply[CAN_UPDATE_TEXT_REPLY_SIZE]);
 
 #ifdef __cplusplus
 }

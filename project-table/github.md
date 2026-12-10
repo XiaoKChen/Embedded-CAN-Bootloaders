@@ -5,4 +5,4 @@
   - **Responsibility:** Define GitHub Actions automation for continuous integration and releases.
   - **Key files:** `esp32-build.yml`
   - **Relationships:** Invokes host CMake/CTest and firmware build scripts; stages build outputs as artifacts consumed by the release job.
-  - **esp32-build.yml** — Runs host tests, builds the updater, the brain and the examples, uploads separate artifacts, and on `c-cpp-esp32-v*` tags publishes the legacy node-updater and brain ZIPs, the common `esp32s3-can-updater-<tag>.zip` bundle and the firmware binaries.
+  - **esp32-build.yml** — Runs host tests, builds the updater, the brain and the examples, uploads separate artifacts, and on `c-cpp-esp32-v*` tags publishes a release titled `c-cpp/esp32 <version>` with the legacy node-updater and brain ZIPs, the common `esp32s3-can-updater-<tag>.zip` bundle and the firmware binaries.

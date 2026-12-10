@@ -5,8 +5,8 @@
  *
  * Implementation notes: every wait is bounded by a deadline measured with clock_ms(), modulo
  * 2^32. Updater requests first drain the bus until it has been quiet for
- * CAN_FLASH_HOST_QUIET_MS; app-control requests only flush the frames already queued, because
- * running apps keep the bus busy.
+ * CAN_FLASH_HOST_QUIET_MS; app-control requests, scans and the SERIAL query only flush the
+ * frames already queued, because running apps keep the bus busy.
  *
  * @see     can_flash_host.h, test_can_flash_host.c
  */
@@ -67,6 +67,8 @@ static can_flash_host_status_t send_frame(can_flash_host_t *h, uint16_t id, cons
 }
 
 static can_flash_host_status_t flush_queued(can_flash_host_t *h);
+static can_flash_host_status_t text_field(can_flash_host_t *h, uint16_t reply_id, uint32_t start,
+                                          uint32_t timeout, char field[CAN_UPDATE_TEXT_FIELD_SIZE]);
 
 static can_flash_host_status_t drain(can_flash_host_t *h, uint32_t quiet)
 {
@@ -149,14 +151,9 @@ static can_flash_host_status_t info_probe(can_flash_host_t *h, uint16_t cmd_id,
             .cmd_id = cmd_id, .reply_id = (uint16_t)f.id,
             .name_len = f.data[2], .protocol_version = f.data[3],
         };
-        uint32_t off;
-        for (off = 0u; off < DFU_CONFIG_STR_MAX; off += CAN_FLASH_HOST_DLC) {
-            const can_flash_host_io_t io = h->receive(h->user, &f, scan ? remaining(h, start, timeout) : timeout);
-            if (io == CAN_FLASH_HOST_IO_ERROR) { return outcome(h, CAN_FLASH_HOST_STATUS_TRANSPORT); }
-            if (io != CAN_FLASH_HOST_IO_OK || !data_frame(&f) || f.id != found.reply_id) { break; }
-            memcpy(&found.name[off], f.data, CAN_FLASH_HOST_DLC);
-        }
-        if (off != DFU_CONFIG_STR_MAX || found.name_len > DFU_CONFIG_STR_MAX) { continue; }
+        status = text_field(h, found.reply_id, start, timeout, found.name);
+        if (status == CAN_FLASH_HOST_STATUS_TRANSPORT) { return status; }
+        if (status != CAN_FLASH_HOST_STATUS_OK || found.name_len > DFU_CONFIG_STR_MAX) { continue; }
         found.name[found.name_len] = '\0';
         *info = found;
         return outcome(h, CAN_FLASH_HOST_STATUS_OK);
@@ -354,6 +351,26 @@ static can_flash_host_status_t app_frame(can_flash_host_t *h, uint16_t reply_id,
     }
 }
 
+_Static_assert(DFU_CONFIG_STR_MAX == CAN_UPDATE_TEXT_FIELD_SIZE &&
+               SERIAL_RECORD_STR_MAX == CAN_UPDATE_TEXT_FIELD_SIZE,
+               "an INFO name and a unit serial are each read through text_field");
+
+/* The four field frames of an INFO or SERIAL reply, after its header, into field. They carry
+ * no sequence numbers, so they are taken in order on reply_id until the attempt deadline;
+ * app_frame skips the frames of other traffic in between. Anything but OK leaves the field
+ * incomplete: TIMEOUT, PROTOCOL (a frame on reply_id that is not DLC 8) or TRANSPORT. */
+static can_flash_host_status_t text_field(can_flash_host_t *h, uint16_t reply_id, uint32_t start,
+                                          uint32_t timeout, char field[CAN_UPDATE_TEXT_FIELD_SIZE])
+{
+    for (uint32_t off = 0u; off < CAN_UPDATE_TEXT_FIELD_SIZE; off += CAN_FLASH_HOST_DLC) {
+        can_flash_host_frame_t f;
+        const can_flash_host_status_t status = app_frame(h, reply_id, start, timeout, &f);
+        if (status != CAN_FLASH_HOST_STATUS_OK) { return status; }
+        memcpy(&field[off], f.data, CAN_FLASH_HOST_DLC);
+    }
+    return CAN_FLASH_HOST_STATUS_OK;
+}
+
 /* The 8 APP_INFO body frames after an accepted header, then the codec's
  * complete-burst checks. */
 static can_flash_host_status_t app_info_body(can_flash_host_t *h, uint16_t reply_id, uint32_t start,
@@ -522,6 +539,67 @@ can_flash_host_status_t can_flash_host_exit_updater(can_flash_host_t *h, uint16_
     return status == CAN_FLASH_HOST_STATUS_TIMEOUT ? confirm_released(h, cmd_id, reply_id) : status;
 }
 
+/* SERIAL: a header plus four field frames on reply_id, like INFO. Anything but that complete
+ * reply with the protocol version in header byte3 leaves serial->known false and is still OK:
+ * the caller simply has no serial. */
+static can_flash_host_status_t serial_probe(can_flash_host_t *h, uint16_t cmd_id, uint16_t reply_id,
+                                            bool scan, can_flash_host_serial_t *serial)
+{
+    uint8_t p[CAN_FLASH_HOST_DLC];
+    payload(p, CAN_UPDATE_CMD_SERIAL, 0u);
+    h->result.step = CAN_FLASH_HOST_STEP_SERIAL;
+    h->result.nak = 0u;
+    h->result.arg = 0u;
+    const uint32_t timeout = scan ? CAN_FLASH_HOST_SCAN_MS : CAN_FLASH_HOST_ACK_MS;
+    const uint32_t tries = scan ? 1u : CAN_FLASH_HOST_ATTEMPTS;
+    for (uint32_t attempt = 1u; attempt <= tries; ++attempt) {
+        h->result.attempts = attempt;
+        if (flush_queued(h) != CAN_FLASH_HOST_STATUS_OK ||
+            send_frame(h, cmd_id, p) != CAN_FLASH_HOST_STATUS_OK) { return h->result.status; }
+        const uint32_t start = h->clock_ms(h->user);
+        can_flash_host_frame_t f;
+        const can_flash_host_status_t status = wait_reply(h, reply_id, false, CAN_UPDATE_CMD_SERIAL, timeout, false, &f);
+        if (status == CAN_FLASH_HOST_STATUS_TRANSPORT) { return status; }
+        if (status == CAN_FLASH_HOST_STATUS_TIMEOUT) { continue; }
+        if (status != CAN_FLASH_HOST_STATUS_OK) { break; }
+        if (f.data[3] != CAN_UPDATE_PROTOCOL_VERSION) {
+            /* An updater without SERIAL NAKs the unknown command (err 0x05, arg 0x00): it
+             * answered, so asking again cannot help. */
+            h->result.nak = f.data[2];
+            h->result.arg = f.data[3];
+            break;
+        }
+        can_flash_host_serial_t found = { .known = true, .serial_len = f.data[2] };
+        const can_flash_host_status_t body = text_field(h, reply_id, start, timeout, found.serial);
+        if (body == CAN_FLASH_HOST_STATUS_TRANSPORT) { return body; }
+        if (body != CAN_FLASH_HOST_STATUS_OK || found.serial_len > SERIAL_RECORD_STR_MAX) { continue; }
+        /* The frames carry no sequence numbers: a serial byte that is not printable ASCII (the
+         * record's own rule) or non-zero padding means a lost or foreign frame, and such text
+         * must never reach a caller's terminal or JSON. */
+        uint32_t good = 0u;
+        for (; good < SERIAL_RECORD_STR_MAX; ++good) {
+            const uint8_t c = (uint8_t)found.serial[good];
+            const bool ok = (good < found.serial_len)
+                                ? (c >= SERIAL_RECORD_CHAR_MIN && c <= SERIAL_RECORD_CHAR_MAX)
+                                : (c == 0u);
+            if (!ok) { break; }
+        }
+        if (good != SERIAL_RECORD_STR_MAX) { continue; }
+        *serial = found;
+        break;
+    }
+    return outcome(h, CAN_FLASH_HOST_STATUS_OK);
+}
+
+can_flash_host_status_t can_flash_host_serial(can_flash_host_t *h, uint16_t cmd_id,
+                                             uint16_t reply_id, can_flash_host_serial_t *serial)
+{
+    if (serial == NULL || !valid_ids(h, cmd_id, reply_id)) { return CAN_FLASH_HOST_STATUS_INVALID_ARG; }
+    memset(&h->result, 0, sizeof(h->result));
+    memset(serial, 0, sizeof(*serial));
+    return serial_probe(h, cmd_id, reply_id, false, serial);
+}
+
 /* One scan probe: APP_INFO on any reply ID within one SCAN_MS window. TIMEOUT
  * means nothing usable answered. */
 static can_flash_host_status_t discover_probe(can_flash_host_t *h, uint16_t cmd_id,
@@ -550,7 +628,7 @@ static can_flash_host_status_t discover_probe(can_flash_host_t *h, uint16_t cmd_
             node->protocol_version = updater.protocol_version;
             node->name_len = updater.name_len;
             memcpy(node->name, updater.name, sizeof(node->name));
-            return status;
+            return serial_probe(h, cmd_id, updater.reply_id, true, &node->serial);
         }
         if (kind != APP_CONTROL_REPLY_APP_ACK) { continue; }
         app_control_info_t app;
@@ -622,7 +700,7 @@ static bool exit_result_text(const can_flash_host_result_t *r, char *buf, size_t
 
 void can_flash_host_result_text(const can_flash_host_result_t *r, char *buf, size_t len)
 {
-    static const char *const steps[] = { "NONE", "HELLO", "ERASE", "DATA", "SIZE", "VERIFY", "GO", "INFO", "APP_INFO", "ENTER_UPDATER", "EXIT_UPDATER" };
+    static const char *const steps[] = { "NONE", "HELLO", "ERASE", "DATA", "SIZE", "VERIFY", "GO", "INFO", "APP_INFO", "ENTER_UPDATER", "EXIT_UPDATER", "SERIAL" };
     static const char *const errors[] = { "OK", "unexpected sequence", "flash failure", "CRC mismatch", "size out of bounds", "bad state", "image rejected", "no bootable app" };
     static const char *const statuses[] = { "success", "invalid argument", "transport failure", "timeout", "rejected", "invalid reply", "image read failed", "scan capacity exceeded", "node is in its updater", "updater too old" };
     if (r == NULL || buf == NULL || len == 0u) { return; }

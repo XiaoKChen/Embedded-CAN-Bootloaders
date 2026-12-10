@@ -46,7 +46,7 @@ the separate brain example. Start with [getting-started/build.md](getting-starte
 |---|---|
 | [host-tests.md](testing/host-tests.md) | Unity/CTest suites on the PC, what they cover |
 | [bench/README.md](testing/bench/README.md) | bench test index and common setup |
-| [bench/node-updater.md](testing/bench/node-updater.md) | existing CAN procedure; **not-yet-run** issue #20 profile/USB checklist |
+| [bench/node-updater.md](testing/bench/node-updater.md) | existing CAN procedure; **partly run** issue #20/#63 profile/USB/unit-serial checklist |
 | [bench/brain-ota.md](testing/bench/brain-ota.md) | brain self-update over Ethernet |
 | [bench/brain-can-flash.md](testing/bench/brain-can-flash.md) | brain flashes a parked node over CAN |
 | [bench/node-recovery.md](testing/bench/node-recovery.md) | crash-loop and brain-forced recovery |

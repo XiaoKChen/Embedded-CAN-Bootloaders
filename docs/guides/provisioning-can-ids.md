@@ -79,7 +79,7 @@ Compare `cancfg-readback.bin` byte-for-byte with `cancfg.bin` before use. If mig
 
 ## Unit serial
 
-`cancfg + 0x100` holds an optional 44-byte [unit serial record](../reference/board-profile.md#unit-serial-record): a per-board serial of up to 32 printable ASCII characters (`0x20..0x7E`) such as `S3-001-IDU`; a record with any other byte in the serial is ignored. The updater reports it over CAN ([SERIAL](../reference/can-protocol.md#serial-the-unit-serial)) and uses it as its USB serial-number string; a board without the record behaves exactly as before (SERIAL answers "none", USB serial = MAC).
+`cancfg + 0x100` holds an optional 44-byte [unit serial record](../reference/board-profile.md#unit-serial-record): a per-board serial of up to 32 printable ASCII characters (`0x20..0x7E`) such as `S3-001-IDU`; a record with any other byte in the serial is ignored. The updater (`c-cpp-esp32-v1.5.0` and later) reports it over CAN ([SERIAL](../reference/can-protocol.md#serial-the-unit-serial)) and uses it as its USB serial-number string; a board without the record behaves exactly as before (SERIAL answers "none", USB serial = MAC).
 
 Rules for choosing and handling serials:
 

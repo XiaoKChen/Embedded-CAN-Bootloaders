@@ -106,7 +106,8 @@ A provisioned board carries its per-board serial (for example `S3-001-IDU`) in
 the 44-byte [unit serial record](../reference/board-profile.md#unit-serial-record)
 at `cancfg + 0x100`. Only the parked updater answers the CAN `SERIAL` query; a
 running app reads the same record itself with `serial_record_parse()`
-(`src/boot/serial_record.h`, pure C, no heap). Add `components/boot_core` to
+(`src/boot/serial_record.h`, pure C, no heap; in the library from
+`c-cpp-esp32-v1.5.0`). Add `components/boot_core` to
 `EXTRA_COMPONENT_DIRS` and `REQUIRES boot_core`, as `examples/node_app` does:
 
 ```c

@@ -30,7 +30,7 @@ Arduino-ESP32 apps.
 │                              # node_flash, package_update, Kconfig.projbuild
 ├── build.ps1  build.sh        # one-command build (repo-local ESP-IDF in .tools/) + bundles
 ├── idf-version.txt            # pinned ESP-IDF tag (v5.3.6)
-├── library.json               # PlatformIO library manifest (can-update-esp32 1.4.0)
+├── library.json               # PlatformIO library manifest (can-update-esp32 1.5.0)
 ├── components/
 │   ├── arduino_node_app/      # opt-in C++ helper for stock Arduino-ESP32 node apps
 │   ├── boot_core/             # src/boot core compiled into firmware

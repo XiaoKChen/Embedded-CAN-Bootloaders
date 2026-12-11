@@ -3,24 +3,30 @@
 
 ### src/boot/
 - **Responsibility:** Defines portable bootloader and CAN-updater logic, data layouts, configuration parsers, and protocol codecs.
-- **Key files:** `can_update.{h,c}`, `board_profile.{h,c}`, `dfu_config.{h,c}`, `image_validate.{h,c}`, `update_pkg.{h,c}`.
+- **Key files:** `can_update.{h,c}`, `board_profile.{h,c}`, `serial_record.{h,c}`, `ota_select.{h,c}`, `i2c_bitbang.{h,c}`, `dfu_config.{h,c}`, `image_validate.{h,c}`, `update_pkg.{h,c}`.
 - **Relationships:** Called by target-specific bootloader, node-updater, and application components for protocol and configuration behavior; host tests exercise its pure logic; depends on `crc32.{h,c}` for checksums.
-- **app_control.c** — Encodes and decodes CAN app-control requests, replies, and APP_INFO records.
-- **app_control.h** — Declares the shared app-control CAN codec types, constants, and API.
-- **board_profile.c** — Parses, validates, encodes, and supplies defaults for the ESP32 board-profile record (TWAI pins, bitrate, hold-LOW GPIO mask).
-- **board_profile.h** — Defines the board-profile record contract at cancfg + 0x50, layout constants, validation results, defaults, and public API.
+- **app_control.c** — Encodes and decodes CAN app-control requests, replies, and APP_INFO records; also encodes EXIT_UPDATER and classifies the updater's EXIT replies (ACK, refusal with arg 0x0A, legacy unknown-command NAK).
+- **app_control.h** — Declares the shared app-control CAN codec types, constants, reply classes (including `UPDATER_ACK` / `UPDATER_REFUSED` for EXIT_UPDATER), and API.
+- **board_profile.c** — Parses (v1 or v2), validates, encodes (v2, and v1 for older bootloaders), and supplies defaults for the ESP32 board-profile record: TWAI pins, bitrate, hold-LOW and hold-HIGH GPIO masks, and up to eight I2C safe writes.
+- **board_profile.h** — Defines the board-profile record contract at cancfg + 0x50: the 24-byte v1 and 56-byte v2 layouts (hold-HIGH mask, I2C SDA/SCL/address and write list), layout constants, refused GPIOs, validation results, defaults, and public API. A v2 record is refused by bootloaders up to c-cpp-esp32-v1.2.1.
 - **boot_config.h** — Defines default CAN-update IDs and bitrate plus CAN-update and image-metadata magic values.
 - **boot_counter.c** — Implements RTC-retained and append-only flash recovery-counter logic, including reset accounting and log scanning.
 - **boot_counter.h** — Declares recovery-counter state, limits, reset classifications, flash record, and API.
-- **can_update.c** — Implements the CAN update protocol state machine for session setup, image transfer, verification, and activation through supplied callbacks.
-- **can_update.h** — Declares CAN-update protocol constants, state and HAL interfaces, and frame-handling API.
+- **can_update.c** — Implements the CAN update protocol state machine for session setup, image transfer, verification, and activation through supplied callbacks; handles EXIT_UPDATER (0x0A: accepted until GO activated a slot, via the `app_bootable` / `exit_prepare` / `slot_abort` hooks) and encodes the shared 5-frame INFO / SERIAL text reply (`can_update_encode_text_reply`).
+- **can_update.h** — Declares CAN-update protocol constants (including EXIT_UPDATER 0x0A, SERIAL 0x0B, `CAN_UPDATE_ERR_NO_APP`, the text-reply geometry), state and HAL interfaces, and the frame-handling and text-reply API; documents the SERIAL rules (never session activity, may stay silent during a transfer).
 - **crc32.c** — Implements incremental and one-shot IEEE CRC-32 calculation.
 - **crc32.h** — Declares the IEEE CRC-32 API.
 - **dfu_config.c** — Parses and validates v1/v2 DFU configuration blocks and extracts effective per-device CAN IDs with defaults.
 - **dfu_config.h** — Defines the frozen DFU config block layouts, offsets, validation results, and parsing APIs.
+- **i2c_bitbang.c** — Implements the UM10204 bus clear and single-register writes over five open-drain pin callbacks, with a shared clock-stretch budget and a stop at the first bus fault.
+- **i2c_bitbang.h** — Declares the pin HAL, status codes, timing bounds (`I2C_BB_WORST_CASE_US` = 4,475 us) and the bus-clear, write and apply-safe-writes API.
 - **image_header.h** — Defines the 16-byte application image metadata record and CRC coverage.
 - **image_validate.c** — Validates image metadata, bounds, stack pointer, entry point, and application payload CRC from a flash byte buffer.
 - **image_validate.h** — Declares image-validation result codes and the byte-buffer validation API.
 - **memory_map.h** — Centralizes RA4M1 code-flash, data-flash, and SRAM addresses and compile-time partition checks.
+- **ota_select.c** — Reproduces the ESP-IDF v5.3 bootloader's otadata slot choice (PENDING_VERIFY treated as ABORTED, erased/bad-CRC/INVALID/ABORTED entries discarded, larger sequence wins) and the otadata entry CRC.
+- **ota_select.h** — Defines the 32-byte otadata entry layout and states and declares `ota_select_crc` / `ota_select_boot_slot`, used by the updater's EXIT_UPDATER check.
+- **serial_record.c** — Parses and validates the unit serial record fail-closed (magic, version, length, CRC32, printable ASCII) and returns a pointer to the serial bytes.
+- **serial_record.h** — Defines the frozen 44-byte unit serial record v1 at config base + 0x100 (magic `0xDF5E71A1`, up to 32 printable ASCII characters, CRC32 over bytes 0x00..0x27) and `serial_record_parse`.
 - **update_pkg.c** — Parses and validates update-package manifest headers and entry tables, including layout and payload-bound checks.
 - **update_pkg.h** — Defines the v1 update-package manifest format, decoded structures, limits (package ≤ 0x780000), statuses, and parser API.

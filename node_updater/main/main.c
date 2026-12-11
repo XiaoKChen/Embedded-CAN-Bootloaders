@@ -6,25 +6,29 @@
  * board, after an app called can_updater_client (which points the boot partition here), or when
  * every OTA app failed validation / was rolled back. Recovery counters also select factory
  * without changing otadata. Provisioned GPIO holds and I2C safe writes precede services and the
- * writes repeat every second while parked; cancfg also selects TWAI wiring and USB CDC identity,
- * with a 1200-baud ROM-download exit.
+ * writes repeat every second while parked; cancfg also selects TWAI wiring and USB CDC identity
+ * (names and, when provisioned, the unit serial), with a 1200-baud ROM-download exit.
  *
  * Owns:         The slot HAL of the shared pure-logic engine (src/boot/can_update.c) over the
- *               ESP-IDF OTA API, the INFO reply, CAN IDs and board profile from `cancfg`, the
- *               updater's GPIO-driver HAL for i2c_bitbang and the 1 s safe-write cadence.
- * Not here:     The protocol itself (can_update.h); the recovery-counter decision
+ *               ESP-IDF OTA API, answering INFO and SERIAL (and SERIAL's quiet time after DATA),
+ *               CAN IDs, board profile and unit serial record from `cancfg`, the updater's
+ *               GPIO-driver HAL for i2c_bitbang and the 1 s safe-write cadence.
+ * Not here:     The protocol itself and the INFO / SERIAL reply layout (can_update.h); the
+ *               serial record layout
+ *               (serial_record.h); the recovery-counter decision
  *               (node_updater/bootloader_components/main/boot.c); the I2C sequence
  *               (i2c_bitbang.h).
  * Invariants:   In all those cases the user wants the updater, so it always parks serving CAN
- *               Update Protocol v1 — the only exits are a completed update (GO) or a re-flash over
- *               USB/UART. The factory partition (this app) is never written by anything here.
+ *               Update Protocol v1 — the only exits are a completed update (GO), EXIT_UPDATER
+ *               into an already bootable app, or a re-flash over USB/UART. The factory
+ *               partition (this app) is never written by anything here.
  *               Safety holds always win: default TWAI fallback is skipped if either default
  *               pin is held LOW; no failed-link recovery may reconfigure a held pin or drop the
  *               I2C safe writes. The writes repeat every SAFE_WRITE_PERIOD_MS (the CAN wait is
  *               cut to the next one), each run bounded by I2C_BB_WORST_CASE_US, well inside the
  *               TWAI RX queue's buffering; their failure never stops the updater.
- * Depends on:   can_link.h, can_update.h, dfu_config.h, board_profile.h, i2c_bitbang.h,
- *               cancfg.h, can_updater_client.h, usb_cdc.h.
+ * Depends on:   can_link.h, can_update.h, ota_select.h, dfu_config.h, serial_record.h,
+ *               board_profile.h, i2c_bitbang.h, cancfg.h, can_updater_client.h, usb_cdc.h.
  *
  * @see     can_update.h, docs/testing/bench/node-updater.md, docs/concepts/recovery.md
  */
@@ -36,6 +40,9 @@
  *   VERIFY -> engine CRC over esp_partition_read, then esp_ota_end
  *             (ESP image format, chip ID and SHA-256 validation)
  *   GO     -> verified recovery-counter clear, esp_ota_set_boot_partition, restart
+ *   EXIT   -> bootable-app check (ota_select_boot_slot over otadata, then esp_image_verify of
+ *             that slot), recovery-counter clear, abort of any open write session, ACK,
+ *             restart; otadata is never written
  *
  * Power-loss table (the otadata write in GO is the only boot-selection change
  * and ESP-IDF makes it atomic across its two sectors):
@@ -57,8 +64,11 @@
 #include <string.h>
 
 #include "esp_err.h"
+#include "esp_flash_partitions.h"
+#include "esp_image_format.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
+#include "spi_flash_mmap.h"
 #include "can_updater_client.h"
 #include "esp_partition.h"
 #include "esp_system.h"
@@ -69,7 +79,9 @@
 
 #include "can_link.h"
 #include "can_update.h"
+#include "ota_select.h"
 #include "dfu_config.h"
+#include "serial_record.h"
 #include "board_profile.h"
 #include "i2c_bitbang.h"
 #include "../cancfg.h"
@@ -84,8 +96,14 @@
 #define RX_POLL_TIMEOUT_MS         1000u  /* bounds the watchdog-feed period */
 #define RECOVERY_POLL_DELAY_MS     1000u  /* feed watchdog while USB-only   */
 #define LINK_START_ATTEMPTS        2u     /* profile, then at most defaults */
+#define EXIT_VERIFY_RETRY_MS       1000u  /* a repeated EXIT after a refusal is refused again
+                                           * without another image verify              */
 #define SAFE_WRITE_PERIOD_MS       1000u  /* re-arm a re-powered output chip well before
                                            * the EMC2305's 4 s power-up watchdog       */
+#define SERIAL_QUIET_AFTER_DATA_MS 2000u  /* no SERIAL reply this long after a DATA frame
+                                           * or the ERASE ACK: far longer than the pause
+                                           * between two windows of a live transfer, short
+                                           * enough that an abandoned one frees SERIAL  */
 
 static const char *TAG = "can_updater";
 
@@ -100,6 +118,7 @@ static uint32_t               s_ota_written;  /* bytes accepted by s_ota       *
 static uint8_t                s_readback[CAN_UPDATE_WINDOW_SIZE];
 
 static uint8_t            s_cfg_block[BOARD_PROFILE_CANCFG_OFFSET + BOARD_PROFILE_SIZE];
+static uint8_t            s_serial_record[SERIAL_RECORD_SIZE];
 static board_profile_t    s_profile;
 static bool               s_profile_from_record;
 static uint16_t           s_cmd_id;
@@ -108,21 +127,28 @@ static can_update_hal_t   s_hal;
 static can_update_state_t s_engine;
 static bool               s_i2c_ready;      /* I2C pins configured for safe writes */
 static TickType_t         s_last_safe_write;
+static bool               s_transfer_seen;  /* s_last_transfer_tick holds a real tick */
+static TickType_t         s_last_transfer_tick;  /* last DATA frame or ERASE ACK    */
 
 
 /* -----------------------------------------------------------------------------
  * Slot HAL over the ESP-IDF OTA API
  * ----------------------------------------------------------------------------- */
+static void slot_abort(void)
+{
+    if (s_ota_open) {
+        (void)esp_ota_abort(s_ota);
+        s_ota_open = false;
+    }
+    s_ota_written = 0u;
+}
+
 static bool slot_erase(void)
 {
     if (s_target == NULL) {
         return false;
     }
-    if (s_ota_open) {
-        (void)esp_ota_abort(s_ota);  /* abandon the earlier session */
-        s_ota_open = false;
-    }
-    s_ota_written = 0u;
+    slot_abort();  /* abandon the earlier session */
 
     /* Sequential mode erases each 4 KB sector as the write reaches it, so
      * ERASE answers at once instead of wiping ~1.8 MB up front (seconds; the
@@ -190,6 +216,76 @@ static bool slot_activate(void)
 }
 
 
+static uint32_t service_safe_writes(uint32_t idle_ms);
+
+/* EXIT_UPDATER: would the bootloader start an OTA app from otadata alone? The slot decision is
+ * ota_select_boot_slot (the bootloader's rule, host-tested); the selected slot's image must also
+ * pass the bootloader's own image check, else the restart would just land back here. The verify
+ * of a 1.75 MB slot takes a moment: the task watchdog and the I2C safe writes are serviced
+ * around it, and a repeat within EXIT_VERIFY_RETRY_MS of a refusal is refused without verifying
+ * again. Static storage keeps these large locals off the main task stack. */
+static bool selected_app_bootable(void)
+{
+    static ota_select_entry_t entries[OTA_SELECT_ENTRY_COUNT];
+    static esp_image_metadata_t meta;
+    static TickType_t refused_at;
+    static bool refused;
+
+    if (refused && (xTaskGetTickCount() - refused_at) < pdMS_TO_TICKS(EXIT_VERIFY_RETRY_MS)) {
+        return false;
+    }
+    refused    = true;
+    refused_at = xTaskGetTickCount();
+
+    const esp_partition_t *otadata = esp_partition_find_first(
+        ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_OTA, NULL);
+    const uint32_t app_count = esp_ota_get_app_partition_count();
+    if (otadata == NULL || app_count == 0u) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < OTA_SELECT_ENTRY_COUNT; ++i) {
+        if (esp_partition_read(otadata, i * SPI_FLASH_SEC_SIZE, &entries[i], sizeof(entries[i])) != ESP_OK) {
+            return false;
+        }
+    }
+    const int slot = ota_select_boot_slot(entries, app_count);
+    if (slot < 0) {
+        return false;
+    }
+    const esp_partition_t *app = esp_partition_find_first(
+        ESP_PARTITION_TYPE_APP, (esp_partition_subtype_t)(ESP_PARTITION_SUBTYPE_APP_OTA_MIN + slot), NULL);
+    if (app == NULL) {
+        return false;
+    }
+    const esp_partition_pos_t pos = { .offset = app->address, .size = app->size };
+
+    (void)service_safe_writes(0u);
+    (void)esp_task_wdt_reset();
+    const TickType_t started = xTaskGetTickCount();
+    const esp_err_t err = esp_image_verify(ESP_IMAGE_VERIFY_SILENT, &pos, &meta);
+    (void)esp_task_wdt_reset();
+    (void)service_safe_writes(0u);
+    ESP_LOGI(TAG, "EXIT check: slot %d %s in %lu ms (main stack high-water %u bytes free)", slot,
+             (err == ESP_OK) ? "verified" : "rejected",
+             (unsigned long)pdTICKS_TO_MS(xTaskGetTickCount() - started),
+             (unsigned)uxTaskGetStackHighWaterMark(NULL));
+    refused = (err != ESP_OK);
+    refused_at = xTaskGetTickCount();  /* after the verify, so a slow failed check still holds off a retry */
+    return err == ESP_OK;
+}
+
+static bool exit_prepare(void)
+{
+    /* Same verified, read-back clear as GO: the restart this causes must not count. */
+    const esp_err_t err = can_updater_client_prepare_verified_boot();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "recovery clear failed; EXIT_UPDATER refused: %s", esp_err_to_name(err));
+        return false;
+    }
+    return true;
+}
+
+
 /* -----------------------------------------------------------------------------
  * Per-device configuration
  * ----------------------------------------------------------------------------- */
@@ -208,6 +304,15 @@ static void load_config_block(void)
         esp_partition_read(cfg, 0u, s_cfg_block, sizeof(s_cfg_block)) != ESP_OK) {
         memset(s_cfg_block, 0xFF, sizeof(s_cfg_block));
         ESP_LOGW(TAG, "config partition unreadable; using default CAN IDs");
+    }
+
+    /* The unit serial record is read on its own so that it can never disturb the block above:
+     * a failed read, or a partition too small to hold it (esp_partition_read bounds-checks),
+     * leaves it erased, which parses as "no serial". */
+    memset(s_serial_record, 0xFF, sizeof(s_serial_record));
+    if (cfg != NULL && esp_partition_read(cfg, SERIAL_RECORD_CONFIG_OFFSET, s_serial_record,
+                                          sizeof(s_serial_record)) != ESP_OK) {
+        memset(s_serial_record, 0xFF, sizeof(s_serial_record));
     }
 
     s_profile_from_record = board_profile_parse(
@@ -324,37 +429,57 @@ static uint32_t service_safe_writes(uint32_t idle_ms)
  * CAN service
  * ----------------------------------------------------------------------------- */
 
-/* INFO (host CMD 0x07), byte-identical to the RA4M1 bootloader: header frame
- * {0x79, 0x07, name_len, protocol_version, 0xFF x4}, then the 32-byte product
- * name field in four frames, 0x00-padded past name_len. Name = the config
- * block's product string; absent/invalid block -> name_len 0, all zeros.
- * Answered here because the engine emits one reply per frame. */
+_Static_assert(DFU_CONFIG_STR_MAX == CAN_UPDATE_TEXT_FIELD_SIZE &&
+               SERIAL_RECORD_STR_MAX == CAN_UPDATE_TEXT_FIELD_SIZE,
+               "an INFO name and a unit serial each fill the reply's text field at most");
+
+/* The 5-frame reply INFO and SERIAL share (layout: can_update_encode_text_reply).
+ * Sent from here because the engine emits one reply per frame. */
+static void send_text_reply(uint8_t cmd, const char *text, uint8_t text_len)
+{
+    uint8_t reply[CAN_UPDATE_TEXT_REPLY_SIZE];
+    can_update_encode_text_reply(cmd, (const uint8_t *)text, text_len, reply);
+
+    for (uint32_t off = 0u; off < sizeof(reply); off += 8u) {
+        (void)can_link_send(s_reply_id, &reply[off]);  /* host retries the query on loss */
+    }
+}
+
+/* INFO (host CMD 0x07), byte-identical to the RA4M1 bootloader. Name = the
+ * config block's product string; absent/invalid block -> name_len 0. */
 static void serve_info(void)
 {
-    uint8_t name[DFU_CONFIG_STR_MAX];
+    const char *name = NULL;
     uint8_t name_len = 0u;
-    memset(name, 0x00, sizeof(name));
 
     const char *mfr;
     const char *prod;
     uint8_t mfr_len;
     uint8_t prod_len;
     if (dfu_config_parse(s_cfg_block, &mfr, &mfr_len, &prod, &prod_len) == DFU_CFG_OK) {
+        name     = prod;
         name_len = prod_len;  /* dfu_config_parse guarantees <= 32 */
-        memcpy(name, prod, prod_len);
     }
+    send_text_reply(CAN_UPDATE_CMD_INFO, name, name_len);
+}
 
-    uint8_t header[8];
-    header[0] = CAN_UPDATE_REPLY_MARKER;
-    header[1] = CAN_UPDATE_CMD_INFO;
-    header[2] = name_len;
-    header[3] = CAN_UPDATE_PROTOCOL_VERSION;
-    memset(&header[4], CAN_UPDATE_FILL_BYTE, 4u);
-    (void)can_link_send(s_reply_id, header);  /* host retries INFO on loss */
+/* SERIAL (host CMD 0x0B): the unit serial record's text. No valid record still
+ * answers, with serial_len 0, so a host can tell "no serial" from an updater
+ * that predates the command (which NAKs it). */
+static void serve_serial(void)
+{
+    const char *serial = NULL;
+    const uint8_t serial_len = serial_record_parse(s_serial_record, &serial);  /* 0 or <= 32 */
+    send_text_reply(CAN_UPDATE_CMD_SERIAL, serial, serial_len);
+}
 
-    for (uint32_t off = 0u; off < DFU_CONFIG_STR_MAX; off += 8u) {
-        (void)can_link_send(s_reply_id, &name[off]);
-    }
+/* True for SERIAL_QUIET_AFTER_DATA_MS after the last DATA frame or ERASE ACK. The flag keeps
+ * the first seconds after boot, when the tick count is still below that, from looking like a
+ * transfer. */
+static bool transfer_recently_active(void)
+{
+    return s_transfer_seen &&
+           (xTaskGetTickCount() - s_last_transfer_tick) < pdMS_TO_TICKS(SERIAL_QUIET_AFTER_DATA_MS);
 }
 
 static bool bring_up_link(void)
@@ -408,19 +533,47 @@ static void serve_can_forever(void)
             continue;
         }
 
-        /* INFO bypasses the engine and leaves the session state untouched. */
+        /* INFO and SERIAL bypass the engine and leave the session state untouched. No timer
+         * keeps a session alive here, so neither can hold a stranded one open. INFO answers
+         * in every phase, as existing hosts expect (can_update.h). */
         if (id == s_cmd_id && data[0] == CAN_UPDATE_CMD_INFO) {
             serve_info();
             continue;
         }
+        /* A SERIAL frame of any other DLC goes to the engine, which NAKs it as malformed. */
+        if (id == s_cmd_id && dlc == 8u && data[0] == CAN_UPDATE_CMD_SERIAL) {
+            /* Silent while DATA windows are in flight: five more frames in the 8-deep TX queue
+             * can fill it while the host's back-to-back DATA wins arbitration, and a full queue
+             * blocks this loop (CAN_LINK_TX_WAIT_MS per frame) long enough to overflow the RX
+             * queue. The host reads the silence as "serial unknown". Gated on how recently
+             * DATA arrived, not on the session phase: nothing here ends an abandoned transfer,
+             * and a host may still resend its last window after the final image byte. */
+            if (!transfer_recently_active()) {
+                serve_serial();
+            }
+            continue;  /* never refreshes s_last_transfer_tick: SERIAL is not session activity */
+        }
 
+        const bool was_in_transfer = (s_engine.phase == CAN_UPDATE_PHASE_TRANSFER);
         uint8_t reply[8];
         can_update_action_t action = CAN_UPDATE_ACTION_NONE;
         if (can_update_handle_frame(&s_engine, id, dlc, data, reply, &action)) {
             (void)can_link_send(s_reply_id, reply);  /* host retries on loss */
         }
-        if (action == CAN_UPDATE_ACTION_RESET) {
-            /* GO: the boot partition is already switched (slot_activate). */
+        /* Stamped after the engine returns, so a window's flash write does not use up the
+         * quiet time. ERASE acknowledged counts too: the first DATA frame follows at once. */
+        if (id == s_cmd_id &&
+            (data[0] == CAN_UPDATE_CMD_DATA ||
+             (!was_in_transfer && s_engine.phase == CAN_UPDATE_PHASE_TRANSFER))) {
+            s_transfer_seen      = true;
+            s_last_transfer_tick = xTaskGetTickCount();
+        }
+        if (action == CAN_UPDATE_ACTION_RESET || action == CAN_UPDATE_ACTION_EXIT) {
+            /* GO: the boot partition is already switched (slot_activate). EXIT_UPDATER:
+             * otadata is left alone, the bootloader boots what it already selects. In both
+             * cases can_link_deinit lets the ACK leave before the restart. A failed ACK send
+             * still restarts (the decision is made and the counters are cleared): the host
+             * re-probes APP_INFO and reports "released (ACK lost)". */
             can_link_deinit();
             esp_restart();
         }
@@ -436,7 +589,7 @@ void app_main(void)
     load_config_block();  /* Holds and safe writes come before health, USB or CAN services. */
     start_safe_writes();
     ESP_ERROR_CHECK(can_updater_client_start_health());
-    const esp_err_t usb_err = updater_usb_cdc_init(s_cfg_block);
+    const esp_err_t usb_err = updater_usb_cdc_init(s_cfg_block, s_serial_record);
     if (usb_err != ESP_OK) {
         ESP_LOGE(TAG, "USB CDC unavailable: %s; CAN remains available", esp_err_to_name(usb_err));
     }
@@ -453,11 +606,14 @@ void app_main(void)
         .slot_read     = slot_read,
         .slot_commit   = slot_commit,
         .slot_activate = slot_activate,
+        .app_bootable  = selected_app_bootable,
+        .exit_prepare  = exit_prepare,
+        .slot_abort    = slot_abort,
     };
     can_update_init(&s_engine, &s_hal, s_cmd_id);
 
     if (s_target == NULL) {
-        /* Still serve HELLO/INFO (slot size 0 NAKs every SIZE) so the board
+        /* Still serve HELLO/INFO/SERIAL (slot size 0 NAKs every SIZE) so the board
          * stays identifiable on the bus instead of reboot-looping. */
         ESP_LOGE(TAG, "no OTA partition in the partition table");
     }

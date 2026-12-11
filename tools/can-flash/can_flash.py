@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host-side CAN flashing tool for the Arduino UNO R4 Minima CAN bootloader.
+"""Host-side CAN flashing tool for the ESP32-S3 CAN updater (node_updater/).
 
 Streams a .bin application image to the bootloader over classic CAN 2.0B
 (11-bit IDs, DLC 8) using the CAN Update Protocol v1:
@@ -74,6 +74,13 @@ CMD_INFO = 0x07                # identify a parked bootloader (5-frame reply)
 # by a RUNNING app; the updater NAKs both as unknown commands (err 0x05, arg 0).
 CMD_APP_INFO = 0x08            # identify a running app (9-frame reply)
 CMD_ENTER_UPDATER = 0x09       # running app ACKs, then restarts into its updater
+# Release extension: answered only by the PARKED updater; an app stays silent. ACK arg 0x00;
+# every NAK of a v1.4.0+ updater carries arg 0x0A, a legacy updater's unknown-command NAK arg 0x00.
+CMD_EXIT_UPDATER = 0x0A        # updater ACKs, then restarts into its selected app
+EXIT_NAK_ARG = 0x0A
+EXIT_ATTEMPTS = 3
+EXIT_TIMEOUT_S = 2.0           # per attempt: the updater verifies a 1.75 MB slot first
+APP_BOOT_WAIT_S = 5.0          # after an unanswered EXIT: wait this long for the app to answer
 APP_MARKER = 0xA5              # byte3 (arg) of every app reply
 ENTER_KEY = 0xB007CAFE         # ENTER_UPDATER bytes2..5, uint32 LE
 APP_INFO_FIELD = 32            # esp_app_desc_t version / project_name
@@ -85,6 +92,14 @@ UPDATER_BOOT_WAIT_S = 1.5      # ENTER_UPDATER ACK -> updater answering INFO
 INFO_NAME_FIELD = 32
 INFO_NAME_FRAMES = INFO_NAME_FIELD // 8
 
+# Unit serial query: answered only by the PARKED updater, framed like INFO: header
+# {0x79, 0x0B, serial_len, 0x01, FF x4} + the 32-byte serial field (0x00-padded). An updater
+# that predates it NAKs the unknown command {0x79, 0x0B, 0x05, 0x00, ...}; anything but the
+# full reply with header byte3 == 0x01 means "serial unknown".
+CMD_SERIAL = 0x0B
+SERIAL_FIELD = 32
+SERIAL_FRAMES = SERIAL_FIELD // 8
+
 REPLY_MAGIC = 0x79             # byte0 of every bootloader reply
 ACK = 0x00                     # byte2 == 0x00 means ACK, anything else is a NAK err code
 
@@ -94,6 +109,7 @@ ERR_CRC_MISMATCH = 0x03
 ERR_SIZE_BOUNDS = 0x04
 ERR_BAD_STATE = 0x05
 ERR_IMAGE_REJECTED = 0x06      # CRC ok, target refused the image (ESP32: not a valid esp32s3 app)
+ERR_NO_APP = 0x07              # EXIT_UPDATER: nothing bootable (rolled-back/pending/erased); stays parked
 
 ERR_NAMES = {
     ERR_UNEXPECTED_SEQ: "unexpected sequence number",
@@ -102,6 +118,7 @@ ERR_NAMES = {
     ERR_SIZE_BOUNDS: "image size out of bounds",
     ERR_BAD_STATE: "command received in bad state",
     ERR_IMAGE_REJECTED: "image rejected by the target (not a valid app for this chip?)",
+    ERR_NO_APP: "no bootable app (otadata selects none; the node stays in its updater)",
 }
 
 FRAME_DLC = 8
@@ -170,10 +187,12 @@ SELFTEST_ERASE_DELAY_S = 0.2
 # default scan covers provisioned known boards without --scan-from/--scan-to.
 SELFTEST_SCAN_CHANNEL = "can_flash_scan_selftest"
 SELFTEST_SCAN_TIMEOUT_S = 0.2
+# Serial per board: a provisioned one, none provisioned (""), and an updater that
+# predates SERIAL (None: it NAKs the command, so the scan shows it as unknown).
 SELFTEST_SCAN_BOARDS = [
-    (0x700, 0x711, "IDU-Controller-A"),
-    (0x705, 0x7AB, "Sensor-Node-B"),
-    (0x07, 0x7CD, "Known-Device-C"),
+    (0x700, 0x711, "IDU-Controller-A", "S3-001-IDU"),
+    (0x705, 0x7AB, "Sensor-Node-B", ""),
+    (0x07, 0x7CD, "Known-Device-C", None),
 ]
 
 
@@ -259,8 +278,9 @@ def encode_uart_packet(path, body=b""):
 # App-control codec (byte-identical to src/boot/app_control.c)
 # ---------------------------------------------------------------------------
 def encode_app_request(cmd):
-    """APP_INFO {0x08, 0x01, FF...} or ENTER_UPDATER {0x09, 0x01, key LE, FF, FF}."""
-    tail = struct.pack("<I", ENTER_KEY) if cmd == CMD_ENTER_UPDATER else b""
+    """APP_INFO {0x08, 0x01, FF...}, ENTER_UPDATER {0x09, 0x01, key LE, FF, FF} or
+    EXIT_UPDATER {0x0A, 0x01, key LE, FF, FF}."""
+    tail = struct.pack("<I", ENTER_KEY) if cmd in (CMD_ENTER_UPDATER, CMD_EXIT_UPDATER) else b""
     return _pad_frame(bytes([cmd, PROTOCOL_VERSION]) + tail)
 
 
@@ -273,6 +293,44 @@ def classify_app_reply(cmd, data):
     if data[2] == ERR_BAD_STATE and data[3] == 0x00:
         return "updater_nak"
     return None
+
+
+def classify_exit_reply(data):
+    """Outcome of one frame answering EXIT_UPDATER, else None (not a reply to it):
+    'released' (ACK), 'no_app' (0x07), 'flash_error' (0x02), 'bad_state' (0x05), all with the
+    EXIT-aware arg 0x0A; 'updater_too_old' for a legacy updater's unknown-command NAK
+    (0x05, arg 0x00); 'unclear' for another err with arg 0x0A. An arg 0xA5 is never an updater's."""
+    if len(data) != FRAME_DLC or data[0] != REPLY_MAGIC or data[1] != CMD_EXIT_UPDATER:
+        return None
+    err, arg = data[2], data[3]
+    if arg == EXIT_NAK_ARG and err != ACK:
+        return {ERR_NO_APP: "no_app", ERR_FLASH_FAILURE: "flash_error",
+                ERR_BAD_STATE: "bad_state"}.get(err, "unclear")
+    if arg != 0x00:
+        return None
+    if err == ACK:
+        return "released"
+    return "updater_too_old" if err == ERR_BAD_STATE else None
+
+
+EXIT_MESSAGES = {
+    "released": "EXIT_UPDATER acknowledged; the node restarts into its app "
+                "(check with --app-info after %.1f s)" % APP_BOOT_WAIT_S,
+    "released_ack_lost": "EXIT_UPDATER: no ACK, but the node now answers as an app "
+                         "(released; the ACK was lost)",
+    "no_app": "EXIT_UPDATER refused: no bootable app (nothing valid is selected, or the new "
+              "image was never confirmed); the node stays in its updater - reflash it",
+    "flash_error": "EXIT_UPDATER refused: the recovery counters could not be cleared "
+                   "(flash failure); the node stays in its updater",
+    "bad_state": "EXIT_UPDATER refused: bad request, or an update was already activated",
+    "updater_too_old": "EXIT_UPDATER: the updater is too old to know the command "
+                       "(v1.3.0 or earlier): reinstall it over USB",
+    "not_acknowledged": "EXIT_UPDATER: no reply, and the node still answers as an updater "
+                        "(not released)",
+    "absent": "EXIT_UPDATER: no reply and no app answered within %.0f s (node absent, or not "
+              "parked in its updater: a running app never answers EXIT)" % APP_BOOT_WAIT_S,
+    "unclear": "EXIT_UPDATER: the updater sent an unrecognised NAK",
+}
 
 
 def _app_info_check(frames):
@@ -494,6 +552,12 @@ class CanFlasher:
             return name[:name_len].decode("ascii", "replace"), name_len, proto
         raise FlashError("no INFO reply after %d attempts" % (self.retries + 1))
 
+    def query_serial(self, timeout=ACK_TIMEOUT_S):
+        """Ask a parked updater for its unit serial (SERIAL, CMD 0x0B). Returns the
+        serial text, "" when none is provisioned, or None when it is unknown (an
+        updater without the command, or no usable reply). Never raises on silence."""
+        return probe_serial(self.bus, self.id_tx, self.id_rx, timeout, self.retries + 1)
+
     def query_app_info(self):
         """APP_INFO to a node that may be running its app. Returns
         ('app', (protocol, version, project)) or ('updater', None) when the
@@ -505,6 +569,46 @@ class CanFlasher:
         into its updater), ('updater', None) when the updater answered instead
         (already parked, or a retry after a lost ACK)."""
         return self._app_request(CMD_ENTER_UPDATER, "ENTER_UPDATER")
+
+    def exit_updater(self):
+        """EXIT_UPDATER to a node parked in its updater. Returns an outcome key of EXIT_MESSAGES:
+        'released', 'released_ack_lost', 'no_app', 'flash_error', 'bad_state', 'updater_too_old',
+        'not_acknowledged', 'absent' or 'unclear'. Up to EXIT_ATTEMPTS sends, EXIT_TIMEOUT_S
+        each (the updater verifies its app first); a reply left over from an earlier attempt is
+        classified, never flushed. With no reply at all the node is re-probed with APP_INFO
+        for APP_BOOT_WAIT_S: an app answering means the ACK was lost, an updater answering
+        means the node was not released."""
+        for _ in range(EXIT_ATTEMPTS):
+            while True:  # stale frames, but keep a late EXIT reply
+                msg = self.bus.recv(0.0)
+                if msg is None:
+                    break
+                outcome = self._exit_outcome(msg)
+                if outcome is not None:
+                    return outcome
+            self._send(encode_app_request(CMD_EXIT_UPDATER))
+            deadline = time.monotonic() + EXIT_TIMEOUT_S
+            while True:
+                msg = self._recv_reply_frame(deadline)
+                if msg is None:
+                    break
+                outcome = self._exit_outcome(msg)
+                if outcome is not None:
+                    return outcome
+        probe_end = time.monotonic() + APP_BOOT_WAIT_S
+        while time.monotonic() < probe_end:
+            try:
+                kind, _ = self.query_app_info()
+            except FlashError:
+                continue  # silent or still starting
+            return "released_ack_lost" if kind == "app" else "not_acknowledged"
+        return "absent"
+
+    def _exit_outcome(self, msg):
+        if (msg.arbitration_id != self.id_rx or msg.is_extended_id or msg.is_error_frame
+                or msg.is_remote_frame):
+            return None
+        return classify_exit_reply(bytes(msg.data))
 
     def _app_request(self, cmd, name):
         answered = False  # something spoke on id_rx, never validly
@@ -714,17 +818,86 @@ def probe_info(bus, cmd_id, timeout):
     return reply_id, name[:name_len].decode("ascii", "replace"), name_len, proto
 
 
+def printable_text(text):
+    """Device-supplied text made safe to print: every character outside printable
+    ASCII (control characters and escape sequences included) becomes '?'."""
+    return "".join(ch if " " <= ch <= "~" else "?" for ch in text)
+
+
+def decode_serial_reply(header, field):
+    """The serial text of a complete SERIAL reply ("" = none provisioned), or None
+    when the 8-byte header and 32-byte field are not a valid v1 reply: wrong
+    version, length above 32, a serial byte that is not printable ASCII
+    (0x20..0x7E), or padding past the length that is not 0x00."""
+    if (len(header) != FRAME_DLC or len(field) != SERIAL_FIELD
+            or header[0] != REPLY_MAGIC or header[1] != CMD_SERIAL
+            or header[3] != PROTOCOL_VERSION or header[2] > SERIAL_FIELD
+            or any(field[header[2]:])
+            or not all(0x20 <= byte <= 0x7E for byte in field[:header[2]])):
+        return None
+    return bytes(field[:header[2]]).decode("ascii")
+
+
+def probe_serial(bus, cmd_id, reply_id, timeout, attempts=1):
+    """Send SERIAL (CMD 0x0B) on cmd_id and collect the 5-frame reply on reply_id.
+
+    Returns the serial text, "" when the updater has none provisioned, or None
+    when the serial is unknown: an updater that predates SERIAL NAKs it (answered
+    at once, not retried), or nothing usable arrived within `attempts` (silence,
+    as from an updater that received DATA within the last 2 s, or a short or
+    malformed reply). Unknown is an answer, never an error."""
+    for _ in range(attempts):
+        while bus.recv(0.0) is not None:
+            pass  # flush stale traffic
+        bus.send(can.Message(arbitration_id=cmd_id, is_extended_id=False,
+                             data=_pad_frame(bytes([CMD_SERIAL]))))
+        deadline = time.monotonic() + timeout
+        frames = []
+        while len(frames) < 1 + SERIAL_FRAMES:
+            remaining = deadline - time.monotonic()
+            msg = bus.recv(remaining) if remaining > 0 else None
+            if msg is None:
+                break
+            if (msg.arbitration_id != reply_id or msg.is_extended_id
+                    or msg.is_error_frame or msg.is_remote_frame or msg.dlc != FRAME_DLC):
+                continue
+            data = bytes(msg.data)
+            if not frames:
+                if data[0] != REPLY_MAGIC or data[1] != CMD_SERIAL:
+                    continue  # stale reply to an earlier command
+                if data[3] != PROTOCOL_VERSION:
+                    return None  # unknown-command NAK: this updater has no SERIAL
+            frames.append(data)
+        if len(frames) == 1 + SERIAL_FRAMES:
+            serial = decode_serial_reply(frames[0], b"".join(frames[1:]))
+            if serial is not None:
+                return serial
+    return None
+
+
+def format_serial(serial):
+    """Display text for a query_serial()/probe_serial() result. None covers silence, a
+    malformed reply and an updater that predates SERIAL alike, so the text names none of them."""
+    if serial is None:
+        return "unknown (no valid SERIAL reply)"
+    return repr(serial) if serial else "not provisioned"
+
+
 def scan_boards(bus, cmd_ids, timeout=SCAN_PROBE_TIMEOUT_S):
     """INFO-probe every candidate cmd id, one at a time (so at most one board can
     answer each), and return the parked boards found, in cmd-id order:
-    [(cmd_id, reply_id, name, name_len, proto), ...]. The bus must be opened for
-    BROAD listening (no single reply-id filter)."""
+    [(cmd_id, reply_id, name, name_len, proto, serial), ...]; serial as
+    probe_serial(). Only a board that answered INFO is asked for its serial, and
+    every updater answers that at once (the serial, or an older one's NAK), so the
+    scan is not slowed. The bus must be opened for BROAD listening (no single
+    reply-id filter)."""
     boards = []
     for cmd_id in cmd_ids:
         hit = probe_info(bus, cmd_id, timeout)
         if hit is not None:
             reply_id, name, name_len, proto = hit
-            boards.append((cmd_id, reply_id, name, name_len, proto))
+            serial = probe_serial(bus, cmd_id, reply_id, timeout)
+            boards.append((cmd_id, reply_id, name, name_len, proto, serial))
     return boards
 
 
@@ -737,10 +910,14 @@ def print_scan_table(boards, scan_from, scan_to, total_ids):
               "boards are parked in the bootloader.")
         return
     print()
-    print("  %-3s %-32s %-8s %-9s %s" % ("#", "NAME", "CMD_ID", "REPLY_ID", "PROTO"))
-    for i, (cmd_id, reply_id, name, _, proto) in enumerate(boards, 1):
-        print("  %-3d %-32s 0x%03X    0x%03X     v%d"
-              % (i, name, cmd_id, reply_id, proto))
+    # SERIAL is the last column, so the columns before it are exactly as before.
+    print("  %-3s %-32s %-8s %-9s %-5s  %s"
+          % ("#", "NAME", "CMD_ID", "REPLY_ID", "PROTO", "SERIAL"))
+    for i, (cmd_id, reply_id, name, _, proto, serial) in enumerate(boards, 1):
+        shown = "(unknown)" if serial is None else (printable_text(serial) or "(none)")
+        # The name comes off the bus unchecked: keep control characters out of the terminal.
+        print("  %-3d %-32s 0x%03X    0x%03X     %-5s  %s"
+              % (i, printable_text(name), cmd_id, reply_id, "v%d" % proto, shown))
     print()
     prog = os.path.basename(sys.argv[0]) or "can_flash.py"
     print("Flash one with:  %s app.bin --id-tx 0x%03X --id-rx 0x%03X "
@@ -797,7 +974,7 @@ class FakeBootloader(threading.Thread):
 
     def __init__(self, channel, id_host, id_boot,
                  slot_size=EXPECTED_SLOT_SIZE, drop_frame=SELFTEST_DROP_FRAME,
-                 name="UNO R4 Minima"):
+                 name="ESP32-S3 CAN updater", serial=None):
         super().__init__(name="fake-bootloader", daemon=True)
         self.bus = can.Bus(interface="virtual", channel=channel)
         self.bus.set_filters([{"can_id": id_host, "can_mask": 0x7FF, "extended": False}])
@@ -805,12 +982,19 @@ class FakeBootloader(threading.Thread):
         self.slot_size = slot_size
         self.drop_frame = drop_frame
         self.product_name = name
+        self.serial = serial        # None: predates SERIAL (NAKs it); "" = none provisioned
         self.flash = bytearray([PAD_BYTE]) * slot_size
 
         self.image_size = None
         self.rewind_naks_sent = 0
         self.verify_ok = False
         self.go_received = False
+        self.bootable = True        # does otadata select a bootable app (EXIT_UPDATER)?
+        self.exit_received = False
+        self.legacy = False         # a v1.3.0 updater: EXIT is an unknown command (arg 0x00)
+        self.exit_delay_s = 0.0     # verify time before the EXIT reply
+        self.drop_exit_reply = False
+        self.exit_nak_err = None    # force an EXIT NAK err (arg 0x0A)
 
         self._state = "idle"
         self._expect_frame = 0      # next global DATA frame index expected
@@ -829,7 +1013,7 @@ class FakeBootloader(threading.Thread):
             msg = self.bus.recv(0.1)
             if msg is None or msg.dlc != FRAME_DLC:
                 continue
-            self._handle(bytes(msg.data))
+            self._handle_frame(bytes(msg.data))
 
     # -- internals -----------------------------------------------------------
     def _reply(self, cmd, err, tail=b""):
@@ -839,7 +1023,8 @@ class FakeBootloader(threading.Thread):
             data=_pad_frame(bytes([REPLY_MAGIC, cmd, err]) + tail),
         ))
 
-    def _handle(self, data):
+    # Not `_handle`: Python 3.13's threading.Thread keeps its OS thread handle in that attribute.
+    def _handle_frame(self, data):
         cmd = data[0]
         if cmd == CMD_HELLO:
             self._state = "hello"
@@ -890,18 +1075,39 @@ class FakeBootloader(threading.Thread):
             self.go_received = True
             self._reply(CMD_GO, ACK)
         elif cmd == CMD_INFO:
-            self._reply_info()
+            self._reply_text(CMD_INFO, self.product_name)
+        elif cmd == CMD_SERIAL and self.serial is not None:
+            # The updater is silent for 2 s after each DATA frame; this fake, with no clock, for
+            # as long as it awaits DATA.
+            if self._state != "data":
+                self._reply_text(CMD_SERIAL, self.serial)
+        elif cmd == CMD_EXIT_UPDATER and not self.legacy:
+            # Like the real engine: any phase until GO, the right key, a bootable app; every NAK
+            # carries arg 0x0A.
+            time.sleep(self.exit_delay_s)
+            if data[1] != PROTOCOL_VERSION or data[2:6] != struct.pack("<I", ENTER_KEY):
+                self._reply(CMD_EXIT_UPDATER, ERR_BAD_STATE, bytes([EXIT_NAK_ARG]))
+            elif self.exit_nak_err is not None:
+                self._reply(CMD_EXIT_UPDATER, self.exit_nak_err, bytes([EXIT_NAK_ARG]))
+            elif not self.bootable:
+                self._reply(CMD_EXIT_UPDATER, ERR_NO_APP, bytes([EXIT_NAK_ARG]))
+            else:
+                self.exit_received = True
+                self._state = "idle"
+                if not self.drop_exit_reply:
+                    self._reply(CMD_EXIT_UPDATER, ACK, bytes([0x00]))
         else:
-            # Like the real engine: unknown commands (APP_INFO, ENTER_UPDATER)
-            # are NAKed err 0x05 with arg 0x00 and change nothing.
+            # Like the real engine: unknown commands (APP_INFO, ENTER_UPDATER, and
+            # SERIAL on an updater that predates it) are NAKed err 0x05 with arg
+            # 0x00 and change nothing.
             self._reply(cmd, ERR_BAD_STATE, bytes([0x00]))
 
-    def _reply_info(self):
-        """INFO reply: header frame {0x79, 0x07, name_len, proto, FF...} then the
-        32-byte product-name field, 8 bytes/frame, 0x00-padded past the name."""
-        name = self.product_name.encode("ascii")[:INFO_NAME_FIELD]
+    def _reply_text(self, cmd, text):
+        """The 5-frame reply INFO and SERIAL share: header frame {0x79, cmd, len,
+        proto, FF...} then the 32-byte text field, 8 bytes/frame, 0x00-padded."""
+        name = text.encode("ascii")[:INFO_NAME_FIELD]
         field = name + bytes(INFO_NAME_FIELD - len(name))
-        self._reply(CMD_INFO, len(name), bytes([PROTOCOL_VERSION]))
+        self._reply(cmd, len(name), bytes([PROTOCOL_VERSION]))
         for i in range(INFO_NAME_FRAMES):
             self.bus.send(can.Message(
                 arbitration_id=self.id_boot, is_extended_id=False,
@@ -989,6 +1195,7 @@ def check_app_control_vector():
     checks = [
         (encode_app_request(CMD_ENTER_UPDATER), bytes.fromhex("0901feca07b0ffff")),
         (encode_app_request(CMD_APP_INFO), bytes.fromhex("0801ffffffffffff")),
+        (encode_app_request(CMD_EXIT_UPDATER), bytes.fromhex("0a01feca07b0ffff")),
         (encode_app_info("1.2.3", "node_app"), expected_info),
     ]
     for actual, expected in checks:
@@ -1004,7 +1211,26 @@ def check_app_control_vector():
     updater_nak = bytes([REPLY_MAGIC, CMD_ENTER_UPDATER, ERR_BAD_STATE, 0x00]) + b"\xff" * 4
     if classify_app_reply(CMD_ENTER_UPDATER, updater_nak) != "updater_nak":
         raise FlashError("selftest FAILED: updater NAK not recognised")
-    print("selftest: APP_INFO / ENTER_UPDATER golden vectors OK")
+    def exit_frame(err, arg):
+        return bytes([REPLY_MAGIC, CMD_EXIT_UPDATER, err, arg]) + b"\xff" * 4
+
+    exit_cases = [
+        (exit_frame(ACK, 0x00), "released"),
+        (exit_frame(ERR_NO_APP, EXIT_NAK_ARG), "no_app"),
+        (exit_frame(ERR_FLASH_FAILURE, EXIT_NAK_ARG), "flash_error"),
+        (exit_frame(ERR_BAD_STATE, EXIT_NAK_ARG), "bad_state"),
+        (exit_frame(ERR_CRC_MISMATCH, EXIT_NAK_ARG), "unclear"),
+        (exit_frame(ERR_BAD_STATE, 0x00), "updater_too_old"),   # the legacy unknown-command NAK
+        (exit_frame(ERR_NO_APP, 0x00), None),
+        (exit_frame(ACK, EXIT_NAK_ARG), None),
+        (exit_frame(ACK, APP_MARKER), None),
+        (bytes([REPLY_MAGIC, CMD_ENTER_UPDATER, ACK, 0x00]) + b"\xff" * 4, None),
+    ]
+    for frame, expected in exit_cases:
+        if classify_exit_reply(frame) != expected:
+            raise FlashError("selftest FAILED: EXIT_UPDATER reply %s classified %r, expected %r"
+                             % (frame.hex(), classify_exit_reply(frame), expected))
+    print("selftest: APP_INFO / ENTER_UPDATER / EXIT_UPDATER golden vectors OK")
 
 
 def run_app_control_selftest(retries):
@@ -1031,6 +1257,7 @@ def run_app_control_selftest(retries):
         except FlashError:
             pass
         check(app.ignored >= 1, "the fake app never saw INFO")
+        check(flasher.query_serial(timeout=0.2) is None, "a running app answered SERIAL")
         check(flasher.enter_updater() == ("app", None), "ENTER_UPDATER not ACKed by the app")
         check(app.entered, "the app did not restart")
     finally:
@@ -1045,11 +1272,70 @@ def run_app_control_selftest(retries):
         flasher = CanFlasher(bus, DEFAULT_ID_TX, DEFAULT_ID_RX, retries)
         check(flasher.query_app_info() == ("updater", None), "updater NAK to APP_INFO not detected")
         check(flasher.enter_updater() == ("updater", None), "updater NAK to ENTER_UPDATER not detected")
+        fake.bootable = False
+        check(flasher.exit_updater() == "no_app", "EXIT_UPDATER NAK 0x07 not reported")
+        check(not fake.exit_received, "the updater exited without a bootable app")
+        fake.bootable = True
+        fake.exit_nak_err = ERR_FLASH_FAILURE
+        check(flasher.exit_updater() == "flash_error", "EXIT_UPDATER NAK 0x02 not reported")
+        fake.exit_nak_err = None
+        check(flasher.exit_updater() == "released", "EXIT_UPDATER not ACKed by the updater")
+        check(fake.exit_received, "the updater did not exit")
+        # An open session does not block the release (any phase until GO).
+        fake.exit_received = False
+        fake._state = "hello"
+        check(flasher.exit_updater() == "released" and fake.exit_received,
+              "EXIT_UPDATER refused with a session open")
+        # A late reply (after its window) is classified, not discarded: shrink the window.
+        fake.exit_received = False
+        fake.exit_delay_s = 0.5
+        saved_timeout = globals()["EXIT_TIMEOUT_S"]
+        globals()["EXIT_TIMEOUT_S"] = 0.3
+        try:
+            check(flasher.exit_updater() == "released", "a late EXIT reply was lost")
+        finally:
+            globals()["EXIT_TIMEOUT_S"] = saved_timeout
+        fake.exit_delay_s = 0.0
+        time.sleep(1.0)  # let the fake answer the second EXIT, then drop that leftover reply
+        while bus.recv(0.0) is not None:
+            pass
+        # A legacy updater answers the unknown command with arg 0x00: "too old".
+        fake.legacy = True
+        check(flasher.exit_updater() == "updater_too_old", "legacy updater not recognised")
+        fake.legacy = False
+        # No reply at all but still an updater (APP_INFO is NAKed): not released.
+        fake.drop_exit_reply = True
+        fake.exit_delay_s = 0.0
+        saved = (globals()["EXIT_ATTEMPTS"], globals()["EXIT_TIMEOUT_S"], globals()["APP_BOOT_WAIT_S"])
+        globals()["EXIT_ATTEMPTS"], globals()["EXIT_TIMEOUT_S"], globals()["APP_BOOT_WAIT_S"] = 1, 0.2, 0.6
+        try:
+            check(flasher.exit_updater() == "not_acknowledged", "unanswered EXIT of an updater not reported")
+        finally:
+            globals()["EXIT_ATTEMPTS"], globals()["EXIT_TIMEOUT_S"], globals()["APP_BOOT_WAIT_S"] = saved
     finally:
         fake.stop()
         bus.shutdown()
-    print("selftest PASS: app answers APP_INFO/ENTER_UPDATER, ignores INFO; "
-          "the updater's NAK is told apart")
+
+    app = FakeApp(SELFTEST_CHANNEL, DEFAULT_ID_TX, DEFAULT_ID_RX, "v6.0.0-test", "node_app")
+    app.start()
+    bus = can.Bus(interface="virtual", channel=SELFTEST_CHANNEL)
+    bus.set_filters([{"can_id": DEFAULT_ID_RX, "can_mask": 0x7FF, "extended": False}])
+    try:
+        flasher = CanFlasher(bus, DEFAULT_ID_TX, DEFAULT_ID_RX, retries)
+        saved = (globals()["EXIT_ATTEMPTS"], globals()["EXIT_TIMEOUT_S"], globals()["APP_BOOT_WAIT_S"])
+        globals()["EXIT_ATTEMPTS"], globals()["EXIT_TIMEOUT_S"], globals()["APP_BOOT_WAIT_S"] = 1, 0.2, 1.0
+        try:
+            # A running app never answers EXIT; it does answer APP_INFO, so the silence reads as
+            # "released (ACK lost)" -- hosts send EXIT only after discovery said "updater".
+            check(flasher.exit_updater() == "released_ack_lost", "a silent app not re-probed")
+        finally:
+            globals()["EXIT_ATTEMPTS"], globals()["EXIT_TIMEOUT_S"], globals()["APP_BOOT_WAIT_S"] = saved
+        check(app.ignored >= 1 and not app.entered, "the fake app mishandled EXIT_UPDATER")
+    finally:
+        app.stop()
+        bus.shutdown()
+    print("selftest PASS: app answers APP_INFO/ENTER_UPDATER, ignores INFO and EXIT_UPDATER; "
+          "the updater's NAK is told apart; EXIT_UPDATER releases a bootable updater only")
 
 
 def check_enter_bootloader_vector():
@@ -1140,8 +1426,8 @@ def run_scan_selftest():
     reply) while ignoring a decoy cmd id that no board answers."""
     print("selftest: scan discovery with %d fake boards on distinct cmd/reply IDs"
           % len(SELFTEST_SCAN_BOARDS))
-    fakes = [FakeBootloader(SELFTEST_SCAN_CHANNEL, cmd, reply, name=name)
-             for cmd, reply, name in SELFTEST_SCAN_BOARDS]
+    fakes = [FakeBootloader(SELFTEST_SCAN_CHANNEL, cmd, reply, name=name, serial=serial)
+             for cmd, reply, name, serial in SELFTEST_SCAN_BOARDS]
     for fake in fakes:
         fake.start()
     bus = can.Bus(interface="virtual", channel=SELFTEST_SCAN_CHANNEL)
@@ -1155,6 +1441,15 @@ def run_scan_selftest():
         # false positives.
         probe_ids = build_scan_ids(DEFAULT_SCAN_FROM, DEFAULT_SCAN_TO)
         boards = scan_boards(bus, probe_ids, timeout=SELFTEST_SCAN_TIMEOUT_S)
+
+        # An updater in the middle of a transfer is silent to SERIAL, and a serial with a
+        # control character is never accepted: both read as "unknown", not as an error.
+        cmd, reply = SELFTEST_SCAN_BOARDS[0][:2]
+        fakes[0]._state = "data"
+        silent_mid_transfer = probe_serial(bus, cmd, reply, SELFTEST_SCAN_TIMEOUT_S)
+        fakes[0]._state = "idle"
+        fakes[0].serial = "S3\x1b[2J"
+        control_character = probe_serial(bus, cmd, reply, SELFTEST_SCAN_TIMEOUT_S)
     finally:
         for fake in fakes:
             fake.stop()
@@ -1164,10 +1459,11 @@ def run_scan_selftest():
         if not condition:
             raise FlashError("selftest FAILED: " + message)
 
-    found = {(cmd, reply, name) for cmd, reply, name, _, _ in boards}
-    for cmd, reply, name in SELFTEST_SCAN_BOARDS:
-        check((cmd, reply, name) in found,
-              "scan did not find %r on cmd 0x%X -> reply 0x%X" % (name, cmd, reply))
+    found = {(cmd, reply, name, serial) for cmd, reply, name, _, _, serial in boards}
+    for cmd, reply, name, serial in SELFTEST_SCAN_BOARDS:
+        check((cmd, reply, name, serial) in found,
+              "scan did not find %r (serial %r) on cmd 0x%X -> reply 0x%X"
+              % (name, serial, cmd, reply))
     check(len(boards) == len(SELFTEST_SCAN_BOARDS),
           "scan reported %d boards, expected %d (in-band false-positive?)"
           % (len(boards), len(SELFTEST_SCAN_BOARDS)))
@@ -1176,8 +1472,35 @@ def run_scan_selftest():
           "default scan set omits the legacy 0x%03X cmd id" % DEFAULT_ID_TX)
     check(set(KNOWN_DEVICE_CMD_IDS) <= default_ids,
           "default scan set omits the known-device cmd IDs")
+    check(silent_mid_transfer is None, "an updater mid-transfer answered SERIAL")
+    check(control_character is None, "a serial with a control character was accepted")
+
+    def decoded(serial_len, field, version=PROTOCOL_VERSION):
+        header = bytes([REPLY_MAGIC, CMD_SERIAL, serial_len, version]) + bytes([PAD_BYTE]) * 4
+        return decode_serial_reply(header, field.ljust(SERIAL_FIELD, b"\x00"))
+
+    check(decoded(4, b"AB C") == "AB C" and decoded(0, b"") == "", "valid SERIAL replies rejected")
+    for bad in (b"A\x1bBC", b"A\nBC", b"A\x00BC", b"A\x7fBC", b"A\x80BC"):
+        check(decoded(4, bad) is None, "SERIAL reply %r accepted" % bad)
+    check(decoded(3, b"ABCD") is None, "SERIAL reply with non-zero padding accepted")
+    check(decoded(SERIAL_FIELD + 1, b"A" * SERIAL_FIELD) is None, "SERIAL length 33 accepted")
+    check(decoded(4, b"ABCD", version=2) is None, "SERIAL reply of another version accepted")
+    check(decode_serial_reply(b"\x79\x0b\x04", b"ABCD".ljust(SERIAL_FIELD, b"\x00")) is None,
+          "short SERIAL header accepted")
+    check(printable_text("a\x1b[31m\x07b\n") == "a?[31m?b?", "control characters reach the terminal")
+    # --info prints the name through printable_text: a byte >= 0x80 (U+FFFD once decoded) must
+    # come out as text any console encoding can print.
+    high_bytes = printable_text(b"A\x80\xffB".decode("ascii", "replace"))
+    check(high_bytes == "A??B" and repr(high_bytes).encode("cp1252"),
+          "a name byte >= 0x80 reaches the terminal")
+    check(format_serial(None) == "unknown (no valid SERIAL reply)"
+          and format_serial("") == "not provisioned" and format_serial("S3") == "'S3'",
+          "SERIAL display text changed")
     print("selftest PASS: default scan found all boards with correct "
-          "name/cmd/reply, including the known-device cmd id, no false positives")
+          "name/cmd/reply/serial (provisioned, none, updater without SERIAL), "
+          "including the known-device cmd id, no false positives; SERIAL replies "
+          "with control characters or bad framing, and an updater mid-transfer, "
+          "read as unknown")
 
 
 def run_tui_smoke_test():
@@ -1220,6 +1543,7 @@ def run_tui_smoke_test():
 # ---------------------------------------------------------------------------
 from pathlib import Path
 
+from rich.text import Text
 from textual import work
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical
@@ -1321,10 +1645,10 @@ class BinPickerScreen(ModalScreen):
 
 
 class FlasherApp(App):
-    """Flash a .bin over CAN to the UNO R4 Minima bootloader (Protocol v1)."""
+    """Flash a .bin over CAN to the ESP32-S3 CAN updater (Protocol v1)."""
 
     TITLE = "CAN Flasher"
-    SUB_TITLE = "UNO R4 Minima CAN bootloader  -  Protocol v1"
+    SUB_TITLE = "ESP32-S3 CAN updater  -  Protocol v1"
 
     CSS = """
     Screen { background: $surface; }
@@ -1513,11 +1837,13 @@ class FlasherApp(App):
             try:
                 flasher = CanFlasher(bus, id_tx, id_rx, retries)
                 name, name_len, proto = flasher.query_info()
+                serial = flasher.query_serial()
             finally:
                 bus.shutdown()
             self.call_from_thread(
                 self._identify_done, True,
-                "protocol v%d, product name (%d chars): %r" % (proto, name_len, name))
+                "protocol v%d, product name (%d chars): %r, serial: %s"
+                % (proto, name_len, name, format_serial(serial)))
         except (FlashError, can.CanError) as exc:
             self.call_from_thread(self._identify_done, False, str(exc))
         except Exception as exc:  # noqa: BLE001
@@ -1564,16 +1890,18 @@ class FlasherApp(App):
     # ----- UI updates (main thread) -----------------------------------------
 
     def _identify_done(self, ok, message):
+        # The message quotes text a device sent: it is shown as plain Text, never parsed as
+        # markup, so no bracket sequence in a name or serial can style or break the display.
         self._busy(False)
         status = self.query_one("#device_status", Static)
         if ok:
             status.set_classes("ok")
-            status.update("Device: [b]%s[/b]" % message)
-            self._log("[green]INFO: %s[/green]" % message)
+            status.update(Text.assemble("Device: ", (message, "bold")))
+            self._log(Text("INFO: %s" % message, style="green"))
         else:
             status.set_classes("err")
             status.update("Device: [b]no reply[/b]")
-            self._log("[yellow]Identify: %s[/yellow]" % message)
+            self._log(Text("Identify: %s" % message, style="yellow"))
 
     def _flash_done(self, ok, message):
         self._busy(False)
@@ -1614,7 +1942,7 @@ def _int_any_base(text):
 def parse_args(argv):
     parser = argparse.ArgumentParser(
         description="Flash a .bin application image over CAN to the "
-                    "UNO R4 Minima CAN bootloader (protocol v1).",
+                    "ESP32-S3 CAN updater (protocol v1).",
         epilog="Examples:  %(prog)s app.bin --interface slcan --channel COM5 | "
                "%(prog)s app.bin --interface socketcan --channel can0 | "
                "%(prog)s --selftest")
@@ -1637,7 +1965,8 @@ def parse_args(argv):
                         help="flash and verify but do not send GO")
     parser.add_argument("--info", action="store_true",
                         help="ask the parked bootloader for its product name "
-                             "(INFO, CMD 0x07) and exit; no firmware needed")
+                             "(INFO, CMD 0x07) and unit serial (SERIAL, CMD 0x0B) "
+                             "and exit; no firmware needed")
     parser.add_argument("--scan", action="store_true",
                         help="discover ALL parked boards -- INFO-probe a band of "
                              "candidate cmd IDs while listening on ANY reply id "
@@ -1673,6 +2002,15 @@ def parse_args(argv):
                              "frames on --id-tx/--id-rx), wait %.1f s, then "
                              "flash; with no firmware, just park it and exit"
                              % UPDATER_BOOT_WAIT_S)
+    parser.add_argument("--exit-updater", action="store_true",
+                        help="release a node PARKED in its CAN updater (EXIT_UPDATER, "
+                             "CMD 0x0A, native frames on --id-tx/--id-rx): it restarts "
+                             "into the app its otadata selects (an unconfirmed new image "
+                             "rolls back to an older valid one; NAK 0x07 and parked when "
+                             "nothing is bootable). 2 s per attempt, then up to 5 s of "
+                             "APP_INFO re-probing to tell 'released (ACK lost)' from 'still "
+                             "parked'. Run it alone, only after --scan/--info says the node "
+                             "is in its updater")
     parser.add_argument("--selftest", action="store_true",
                         help="run the full flow against an in-process fake "
                              "bootloader on a virtual bus (no hardware)")
@@ -1682,10 +2020,14 @@ def parse_args(argv):
     args = parser.parse_args(argv)
     if (not args.selftest and not args.info and not args.scan
             and not args.enter_bootloader and not args.app_info
-            and not args.enter_updater and not args.tui and not args.firmware):
+            and not args.enter_updater and not args.exit_updater
+            and not args.tui and not args.firmware):
         parser.error("firmware image is required unless --selftest, --info, "
                      "--scan, --app-info, --enter-bootloader, --enter-updater, "
-                     "or --tui is given")
+                     "--exit-updater, or --tui is given")
+    if args.exit_updater and (args.info or args.scan or args.firmware or args.app_info
+                              or args.enter_bootloader or args.enter_updater):
+        parser.error("--exit-updater releases a parked node and exits; run it alone")
     if args.app_info and (args.info or args.scan or args.firmware
                           or args.enter_bootloader or args.enter_updater):
         parser.error("--app-info identifies a running app and exits; run it alone")
@@ -1764,6 +2106,16 @@ def main(argv=None):
                 print("Bootloader entry requested; no firmware to flash.")
                 return 0
 
+        if args.exit_updater:
+            bus = can.Bus(**bus_kwargs)
+            bus.set_filters([{"can_id": args.id_rx, "can_mask": 0x7FF, "extended": False}])
+            try:
+                outcome = CanFlasher(bus, args.id_tx, args.id_rx, args.retries).exit_updater()
+            finally:
+                bus.shutdown()
+            print(EXIT_MESSAGES[outcome])
+            return 0 if outcome in ("released", "released_ack_lost") else 1
+
         if args.app_info or args.enter_updater:
             bus = can.Bus(**bus_kwargs)
             bus.set_filters([{"can_id": args.id_rx, "can_mask": 0x7FF, "extended": False}])
@@ -1799,8 +2151,12 @@ def main(argv=None):
             if args.info:
                 flasher = CanFlasher(bus, args.id_tx, args.id_rx, args.retries)
                 name, name_len, proto = flasher.query_info()
+                # The name comes off the bus unchecked: a byte >= 0x80 decodes to U+FFFD, which
+                # a cp1252 console cannot encode, and the SERIAL line would never be printed.
                 print("INFO: protocol v%d, product name (%d chars): %r"
-                      % (proto, name_len, name))
+                      % (proto, name_len, printable_text(name)))
+                # Its own line: the INFO line stays exactly as older scripts expect.
+                print("SERIAL: %s" % format_serial(flasher.query_serial()))
                 return 0
             crc32, _ = flash_image(bus, image, args.id_tx, args.id_rx,
                                    args.retries, send_go=not args.no_go)

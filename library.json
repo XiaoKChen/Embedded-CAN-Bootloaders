@@ -1,6 +1,6 @@
 {
   "name": "can-update-esp32",
-  "version": "1.0.0",
+  "version": "1.5.0",
   "description": "Shared C/C++ code of the ESP32-S3 brain/node CAN updater for Arduino-ESP32 apps: CAN Update Protocol codecs, board profiles, recovery counters, node flashing host, brain self-OTA and opt-in node-app helpers. See docs/guides/platformio-arduino.md.",
   "keywords": ["can", "ota", "bootloader", "esp32", "twai"],
   "repository": {
@@ -17,6 +17,7 @@
       "+<src/boot/app_control.c>",
       "+<src/boot/crc32.c>",
       "+<src/boot/dfu_config.c>",
+      "+<src/boot/serial_record.c>",
       "+<src/boot/update_pkg.c>",
       "+<src/boot/boot_counter.c>",
       "+<src/boot/board_profile.c>",
@@ -44,6 +45,7 @@
       "brain/main/ota_update.h",
       "brain/partitions.csv",
       "node_updater/partitions.csv",
+      "node_updater/partitions_node_16MB.csv",
       "node_updater/partitions_idu_16MB.csv",
       "docs/guides/platformio-arduino.md"
     ]

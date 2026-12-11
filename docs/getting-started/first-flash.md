@@ -8,7 +8,7 @@ The IDU's GPIO3 controls the ODU's EN through an inverting stage (HIGH holds the
 
 ## Identifying the ports
 
-`COM8` (IDU) and `COM7` (ODU) are examples; use your own ports. USB VID:PID is `303A:1001` for the updater's TinyUSB CDC-ACM device. An IDU or ODU with no app flashed boots the updater and enumerates with product **SOLO IDU Controller** or **SOLO ODU Controller** and manufacturer **Normal Corporation**. Its serial is the chip MAC as 12 uppercase hex digits. ROM download mode instead shows **Espressif's** USB identity; it does not use the provisioned name. Unplug one board to distinguish ports if necessary. UART0 is the updater's console; the updater does **not** mirror logs onto its USB CDC port. Apps and the SLCAN bridge can use their own USB console.
+`COM8` (IDU) and `COM7` (ODU) are examples; use your own ports. USB VID:PID is `303A:1001` for the updater's TinyUSB CDC-ACM device. An IDU or ODU with no app flashed boots the updater and enumerates with product **SOLO IDU Controller** or **SOLO ODU Controller** and manufacturer **Normal Corporation**. Its serial is the provisioned [unit serial](../reference/board-profile.md#unit-serial-record), else the chip MAC as 12 uppercase hex digits. ROM download mode instead shows **Espressif's** USB identity; it does not use the provisioned name. Unplug one board to distinguish ports if necessary. UART0 is the updater's console; the updater does **not** mirror logs onto its USB CDC port. Apps and the SLCAN bridge can use their own USB console.
 
 ## Recommended: the universal bundle and tool
 

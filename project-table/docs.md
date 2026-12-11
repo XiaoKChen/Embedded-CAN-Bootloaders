@@ -11,8 +11,8 @@
 - **Responsibility:** Establish the build, first USB installation, and physical connections for the ESP32-S3 boards.
 - **Key files:** `build.md`, `first-flash.md`, `wiring.md`.
 - **Relationships:** Uses the board-profile and flash-layout references; hands off to provisioning, node-update, and bench guides.
-- **build.md** — Repo-local pinned ESP-IDF builds, project selection, the common and legacy bundle outputs, the managed TinyUSB component, variants, CI, and releases.
-- **first-flash.md** — IDU-first USB installation with the common bundle and the ESP-PROG-2-PY-CLI presets, port identification, ROM download entry, and the separate brain-example flash path.
+- **build.md** — Repo-local pinned ESP-IDF builds, project selection, the common bundle (three partition tables, including `node-16MB` from `c-cpp-esp32-v1.4.0`) and legacy bundle outputs, the managed TinyUSB component, variants, CI, and releases.
+- **first-flash.md** — IDU-first USB installation with the common bundle and the ESP-PROG-2-PY-CLI presets, port identification (USB serial = unit serial, else the MAC), ROM download entry, and the separate brain-example flash path.
 - **wiring.md** — CAN transceiver, termination, per-board GPIOs from the board profile, Ethernet, USB, and the IDU GPIO3-to-ODU EN line.
 
 ### docs/concepts/
@@ -20,43 +20,43 @@
 - **Key files:** `system-overview.md`, `flash-layout.md`, `recovery.md`.
 - **Relationships:** Connects the shared updater and bootloader, running apps, brain example, CAN/HTTP protocols, board profile, and bench procedures.
 - **system-overview.md** — Maps firmware, shared components and tools, then traces brain self-OTA, brain-to-node CAN flashing, packages, and direct PC flashing.
-- **flash-layout.md** — Compares the 4 MB ODU, 16 MB IDU, and separate 16 MB brain-example partition layouts and their package capacity.
-- **recovery.md** — CAN/app entry, crash and power-cycle counters, GPIO3 pulse recovery, the USB name and 1200-baud ROM entry, holds, stable clearing, and power-loss behavior.
+- **flash-layout.md** — Which board uses which layout, then the `node-4MB` (ODU), `node-16MB` (Interaction: `assets` + `coredump`), `idu-16MB` and separate brain-example partition layouts, the `cancfg` contents map (DFU block, board profile, unit serial record @ 0x100), and package capacity.
+- **recovery.md** — CAN/app entry, crash and power-cycle counters, GPIO3 pulse recovery, shared-reset siblings released with EXIT_UPDATER (what it accepts, rolls back or refuses), the USB name and serial and 1200-baud ROM entry, holds, stable clearing, and power-loss behavior.
 
 ### docs/reference/
 - **Responsibility:** Specify persisted records, update wire formats, runtime configuration, and brain HTTP behavior.
 - **Key files:** `board-profile.md`, `can-protocol.md`, `brain-http-api.md`, `package-format.md`, `configuration.md`.
 - **Relationships:** Supplies exact contracts for provisioning, updater and host implementations, brain services, app integration, and their tests.
-- **board-profile.md** — The 24-byte `cancfg` GPIO/bitrate/hold record, validation and fallback rules, and SOLO preset golden vectors.
-- **can-protocol.md** — CAN Update Protocol v1 frames, INFO and app-control discovery, transfer windows, and host retry limits.
-- **brain-http-api.md** — Brain HTTP routes, request rules, responses, status schemas, shared-worker conflicts, and error texts.
+- **board-profile.md** — The v1 (24-byte) and v2 (56-byte) `cancfg` record: GPIO/bitrate/hold-LOW/hold-HIGH fields, the I2C safe writes (EMC2305 on the SOLO ODU, PCAL6416A on the Interaction board), validation and fallback rules, version compatibility, SOLO preset golden vectors with the renumbered CAN pairs; and the 44-byte unit serial record (layout, validity, golden bytes, who reads it).
+- **can-protocol.md** — CAN Update Protocol v1 frames, INFO and discovery, SERIAL (the unit serial, its quiet time during a transfer), app control, EXIT_UPDATER (releasing a parked node), transfer windows, and host retry limits.
+- **brain-http-api.md** — Brain HTTP routes, request rules, responses (`/node/scan` updater entries with an optional `serial`), status schemas, shared-worker conflicts, and error texts.
 - **package-format.md** — `.ecbpkg` v1 header and entries, image and capacity checks (0x780000 cap), the brain-first relay record, and interruption outcomes.
-- **configuration.md** — Provisioned updater settings versus the remaining app, bridge, brain and bench Kconfig settings and build variants.
+- **configuration.md** — Provisioned updater settings versus the remaining app, bridge, brain and bench Kconfig settings and build variants (the bundle's three tables).
 
 ### docs/guides/
 - **Responsibility:** Operational workflows for provisioning, updating nodes, integrating applications, and using the USB-CAN bridge.
 - **Key files:** `provisioning-can-ids.md`, `updating-nodes.md`, `writing-a-node-app.md`, `platformio-arduino.md`, `slcan-bridge.md`.
 - **Relationships:** Applies the reference contracts to the provisioning CLI, ESP-IDF and PlatformIO apps, brain HTTP routes, host flasher, and SLCAN firmware.
-- **provisioning-can-ids.md** — SOLO presets via ESP-PROG-2-PY-CLI, v2 CAN identities plus profiles, re-provisioning, the manual 4 KB image recipe, and unique CAN IDs.
-- **updating-nodes.md** — Package relay, brain `/node/flash`, and direct PC CAN flashing, including how running apps enter the updater.
-- **writing-a-node-app.md** — Adapting the ESP-IDF reference app, keeping the board layout and recovery contract, and delivering OTA images safely; points stock-Arduino apps at the helper.
-- **platformio-arduino.md** — The shared PlatformIO library, the opt-in stock Arduino node helper, the optional custom-RTC client, rollback handling, build constraints, and brain integration.
+- **provisioning-can-ids.md** — SOLO presets (`odu`, `idu`, `interaction`) via ESP-PROG-2-PY-CLI, v2 CAN identities plus profiles, re-provisioning, the manual 4 KB image recipe, the unit serial (naming rules, `--serial` with ESP-PROG-2-PY-CLI v4.1.0+, read-patch-write by hand, first flash), and unique CAN IDs.
+- **updating-nodes.md** — Package relay, brain `/node/flash`, and direct PC CAN flashing, including how running apps enter the updater and `--exit-updater` releases a parked node.
+- **writing-a-node-app.md** — Adapting the ESP-IDF reference app, keeping the board layout (including `node-16MB`) and recovery contract, reading the unit serial with `serial_record_parse()`, and delivering OTA images safely; points stock-Arduino apps at the helper.
+- **platformio-arduino.md** — The shared PlatformIO library (always compiling `serial_record.c`, shipping all three CSVs), the opt-in stock Arduino node helper, the optional custom-RTC client, rollback handling, build constraints, and brain integration.
 - **slcan-bridge.md** — Flashing the brain's alternative USB-CAN firmware, checking its serial adapter, and its CAN/USB behavior and limits.
 
 ### docs/testing/
 - **Responsibility:** Separate host-based pure-logic verification from hardware bench validation.
 - **Key files:** `host-tests.md`, `bench/README.md`.
 - **Relationships:** Host tests cover shared parsers, codecs, protocol and counters; `bench/` covers timing, hardware interfaces, and end-to-end flows they cannot prove.
-- **host-tests.md** — Unity/CTest commands and coverage for protocol, board profile, app control, package, recovery, SLCAN, and simulated CAN-host integration.
+- **host-tests.md** — Unity/CTest commands and coverage for protocol (including the INFO / SERIAL text reply), unit serial record, board profile, app control (EXIT_UPDATER), otadata slot selection, package, recovery, SLCAN, and simulated CAN-host integration (SERIAL query, EXIT release).
 
 ### docs/testing/bench/
 - **Responsibility:** Board-level procedures for updater operation, brain OTA and CAN flashing, recovery, packages, and app-driven entry.
 - **Key files:** `README.md`, `node-updater.md`, `brain-ota.md`, `brain-can-flash.md`, `node-recovery.md`, `update-package.md`, `node-app.md`.
-- **Relationships:** Exercises real ODU/IDU wiring, CAN, USB, Ethernet, reset timing, and update outcomes; the issue #20 shared-updater profile/USB checklist has not been run yet.
-- **README.md** — Bench index, common hardware and network setup, provisioned-ID caveats, and the issue #20 validation status (bench-run on both SOLO boards 2026-10-19/20).
-- **node-updater.md** — PC-to-node CAN flashing, rollback and interrupted transfers, plus the dual-board profile, GPIO, USB identity and ROM-entry checklist (run 2026-10-19/20 except the IDU's own pair and a GPIO3 scope check).
+- **Relationships:** Exercises real ODU/IDU wiring, CAN, USB, Ethernet, reset timing, and update outcomes; the unit serial checks are not yet run and EXIT_UPDATER has no bench procedure.
+- **README.md** — Bench index, common hardware and network setup, provisioned-ID caveats, and an issue #20 section that still calls the shared-updater checklist not yet run (node-updater.md records its 2026-10-19/20 runs).
+- **node-updater.md** — PC-to-node CAN flashing, rollback and interrupted transfers, the `--info` / `--scan` SERIAL output, plus the dual-board profile, GPIO, USB identity and ROM-entry checklist (run 2026-10-19/20 except the IDU's own pair and a GPIO3 scope check) and unchecked unit serial items (CAN, USB 31/32 characters, SERIAL polled during a flash, after an abandoned transfer).
 - **brain-ota.md** — Ethernet self-update, confirmation, rollback, interrupted uploads, and GPIO3 effects during brain reboots.
-- **brain-can-flash.md** — Brain-side CAN discovery, image staging and flashing, status, concurrent-job isolation, and failure cases.
+- **brain-can-flash.md** — Brain-side CAN discovery (the `/node/scan` entry's `mode` and `serial`), image staging and flashing, status, concurrent-job isolation, and failure cases.
 - **node-recovery.md** — USB recovery installation, crash-loop and GPIO3 pulse entry, stable clearing, and interruption behavior.
 - **update-package.md** — Package staging, brain-first update and resume, node relay, validation rejection, rollback, and power-loss cases.
 - **node-app.md** — The reference app's APP_INFO and ENTER_UPDATER behavior, contrasting CAN entry with GPIO3 recovery and standalone flash.

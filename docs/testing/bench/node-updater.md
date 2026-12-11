@@ -86,18 +86,24 @@ uv run tools/can-flash/can_flash.py --info --interface slcan --channel COM8
 uv run tools/can-flash/can_flash.py --scan --interface slcan --channel COM8
 ```
 
-Expected (unprovisioned node, so the name is empty):
+Expected (unprovisioned node, so the name is empty and there is no unit serial):
 
 ```
 INFO: protocol v1, product name (0 chars): ''
+SERIAL: not provisioned
 ```
 
 ```
 Scanned N candidate cmd IDs (band 0x700..0x71F plus legacy 0x79E); found 1 parked board(s).
 
-  #   NAME                             CMD_ID   REPLY_ID  PROTO
-  1                                    0x79E    0x79F     v1
+  #   NAME                             CMD_ID   REPLY_ID  PROTO  SERIAL
+  1                                    0x79E    0x79F     v1     (none)
 ```
+
+A board with a [unit serial](../../guides/provisioning-can-ids.md#unit-serial)
+shows `SERIAL: 'S3-001-IDU'` and the serial in the table. An updater older than
+the SERIAL command shows `SERIAL: unknown (no valid SERIAL reply)` and
+`(unknown)`.
 
 `no INFO reply after 4 attempts` or `found 0 parked board(s)` means no CAN
 link: check wiring, termination, common ground, the bitrate (250 k), the
@@ -251,7 +257,8 @@ and [first flash](../../getting-started/first-flash.md).
       2nd-stage init (no wrong-level pulse) and check the app still owns
       GPIO8/9 after boot. With the EMC2305 absent, boot time grows by under
       5 ms and the log shows `0/5 ACKed`.
-- [x] Enumerate each updater's native USB: VID:PID `303A:1001`, manufacturer
+- [x] Enumerate each updater's native USB **on a board without a unit
+      serial**: VID:PID `303A:1001`, manufacturer
       `Normal Corporation`, product `SOLO ODU Controller` or
       `SOLO IDU Controller`, and a 12-uppercase-hex MAC serial. Confirm logs
       appear on UART0, not on the updater's CDC port.
@@ -259,6 +266,39 @@ and [first flash](../../getting-started/first-flash.md).
       "SOLO ODU Controller", serial `98C37761CE3C`.
       **2026-10-20, IDU:** Windows showed "SOLO IDU Controller" while parked
       in its factory updater.
+- [ ] **Unit serial over CAN:** provision a serial
+      ([guide](../../guides/provisioning-can-ids.md#unit-serial)), park the
+      node and run `can_flash.py --info`: `SERIAL: '<serial>'`, and the same
+      text in `--scan` and in the brain's `/node/scan` (`"serial"`). Erase the
+      record again: `SERIAL: not provisioned` and `"serial":""`.
+- [x] **Unit serial written, kept and shown over USB (short serial):**
+      `esp-prog2-flasher --flash-solo <preset> --serial <serial>` writes the
+      record; the updater's USB serial-number string is the serial; a second
+      `--flash-solo` without `--serial`, started on the updater's port, reaches
+      ROM download through the 1200-baud touch and keeps the serial.
+      **2026-12-10, Interaction (`node-16MB`), build `55e2d5a`, flasher v4.1.0:**
+      USB serial `SX-XXX-IDU`, product "SOLO IDU Interaction"; the keep run
+      logged `Keeping the unit serial already on the board: "SX-XXX-IDU"`;
+      `ota_0`, `ota_1` and NVS were unchanged.
+- [ ] **Unit serial over USB:** with a 31-character serial the USB
+      serial-number string is the whole serial (not the MAC), and Windows
+      assigns a COM port of its own to it. With a 32-character serial the USB
+      string is its first 31 characters, CAN still reports all 32, and UART0
+      logs `unit serial is 32 characters; USB reports the first 31 only`.
+- [ ] **SERIAL polled during a flash:** start a CAN flash of a full-size
+      image and, from a second adapter, send SERIAL
+      (`0B FF FF FF FF FF FF FF` on the node's command ID) about once a second
+      for the whole transfer. The node never answers it while DATA is
+      arriving and the flash completes with no more window retries than
+      without the polling. (This is a deliberate fault injection: in normal
+      use nothing queries a bus another master is flashing on.)
+- [ ] **SERIAL after an abandoned transfer:** start a CAN flash and kill the
+      host in the DATA phase. `can_flash.py --info` still prints the `INFO:`
+      line at once; a SERIAL query sent within 2 s of the last DATA frame is
+      not answered, and one sent later is: the C host
+      (`/node/scan` or `can_flash_host_serial`) reads the serial again from
+      about 2 s after the transfer stopped, without a HELLO or a reset. A new
+      flash then starts normally with HELLO.
 - [x] Open the updater CDC port at 1200 baud and close it. Check the board
       restarts into ROM download with **Espressif** USB identity, then esptool
       connects without holding BOOT. Reset normally back into the updater.

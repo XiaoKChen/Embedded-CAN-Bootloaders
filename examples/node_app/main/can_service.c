@@ -163,6 +163,26 @@ void can_service_load_ids(can_service_ids_t *ids)
     ids->custom = (ids->cmd_id != CAN_ID_HOST_TO_BOOT || ids->reply_id != CAN_ID_BOOT_TO_HOST);
 }
 
+uint8_t can_service_load_serial(char serial[SERIAL_RECORD_STR_MAX + 1u])
+{
+    /* Missing partition, failed read or a partition too small for the record
+     * (esp_partition_read bounds-checks) all mean the same: no serial. */
+    uint8_t record[SERIAL_RECORD_SIZE];
+    const char *text = NULL;
+    uint8_t len = 0u;
+    const esp_partition_t *cfg = esp_partition_find_first(
+        ESP_PARTITION_TYPE_DATA, CAN_CFG_PARTITION_SUBTYPE, CAN_CFG_PARTITION_LABEL);
+    if (cfg != NULL &&
+        esp_partition_read(cfg, SERIAL_RECORD_CONFIG_OFFSET, record, sizeof(record)) == ESP_OK) {
+        len = serial_record_parse(record, &text);
+    }
+    if (len != 0u) {
+        memcpy(serial, text, len);
+    }
+    serial[len] = '\0';
+    return len;
+}
+
 esp_err_t can_service_start(const can_service_ids_t *ids)
 {
     s_ids = *ids;

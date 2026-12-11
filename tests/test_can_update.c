@@ -7,8 +7,11 @@
  *
  * Covers:       The happy path end-to-end (transfer -> read-back CRC -> commit -> activate on GO),
  *               every NAK path, window rewind after a seq gap, flash/read/commit/activate failure
- *               injection, the final short window, and per-device command-ID matching.
- * Not covered:  The ESP-IDF slot HAL (node_updater/main/main.c) and INFO.
+ *               injection, the final short window, per-device command-ID matching, and the
+ *               INFO / SERIAL reply encoding (golden frames at lengths 0, 10 and 32).
+ * Not covered:  The ESP-IDF slot HAL (node_updater/main/main.c) and its decision whether to
+ *               answer INFO and SERIAL, including the 2 s quiet time after DATA (only that the
+ *               engine itself NAKs both, session untouched).
  *
  * @see     can_update.h, rules/testing.md
  */
@@ -32,6 +35,11 @@ static bool     s_fail_next_program;
 static bool     s_fail_read;
 static bool     s_fail_commit;
 static bool     s_fail_next_activate;
+static bool     s_app_bootable;
+static bool     s_fail_exit_prepare;
+static uint32_t s_bootable_calls;
+static uint32_t s_exit_prepare_calls;
+static uint32_t s_abort_calls;
 static uint32_t s_commit_calls;
 static uint32_t s_activate_calls;
 static uint32_t s_last_program_offset;
@@ -95,6 +103,24 @@ static bool fake_slot_activate(void)
     return true;
 }
 
+static bool fake_app_bootable(void)
+{
+    s_bootable_calls++;
+    return s_app_bootable;
+}
+
+static bool fake_exit_prepare(void)
+{
+    s_exit_prepare_calls++;
+    return !s_fail_exit_prepare;
+}
+
+static void fake_slot_abort(void)
+{
+    s_abort_calls++;
+    s_session_open = false;
+}
+
 static const can_update_hal_t s_hal = {
     .slot_size     = TEST_SLOT_SIZE,
     .slot_erase    = fake_slot_erase,
@@ -102,6 +128,9 @@ static const can_update_hal_t s_hal = {
     .slot_read     = fake_slot_read,
     .slot_commit   = fake_slot_commit,
     .slot_activate = fake_slot_activate,
+    .app_bootable  = fake_app_bootable,
+    .exit_prepare  = fake_exit_prepare,
+    .slot_abort    = fake_slot_abort,
 };
 
 /* -----------------------------------------------------------------------------
@@ -242,6 +271,11 @@ void setUp(void)
     s_fail_read           = false;
     s_fail_commit         = false;
     s_fail_next_activate  = false;
+    s_app_bootable        = true;
+    s_fail_exit_prepare   = false;
+    s_bootable_calls      = 0u;
+    s_exit_prepare_calls  = 0u;
+    s_abort_calls         = 0u;
     s_commit_calls        = 0u;
     s_activate_calls      = 0u;
     s_last_program_offset = 0u;
@@ -593,6 +627,399 @@ static void test_app_control_opcodes_naked_in_every_phase(void)
     TEST_ASSERT_EQUAL_HEX8_ARRAY(s_image, s_slot, TEST_IMAGE_SIZE);
 }
 
+/* SERIAL (0x0B) and INFO (0x07) are answered by the integration layer. Should one reach the
+ * engine it is an unknown command in every phase: the byte-exact NAK a legacy updater sends, no
+ * action and no HAL call (in particular not EXIT_UPDATER's hooks). SERIAL is never session
+ * activity: the engine keeps no clock, and not one byte of its state changes, so there is
+ * nothing a polling master could refresh. */
+static void assert_integration_layer_queries_naked(void)
+{
+    static can_update_state_t before;
+    const uint8_t cmds[] = { CAN_UPDATE_CMD_SERIAL, CAN_UPDATE_CMD_INFO };
+    for (uint32_t i = 0u; i < sizeof(cmds); i++) {
+        const uint8_t expected[8] = { 0x79, cmds[i], 0x05, 0x00, 0xFF, 0xFF, 0xFF, 0xFF };
+        memcpy(&before, &s_state, sizeof(before));
+        TEST_ASSERT_TRUE(send_cmd(cmds[i], 0xFFu, false, 0u));
+        TEST_ASSERT_EQUAL_HEX8_ARRAY(expected, s_reply, sizeof(expected));
+        TEST_ASSERT_EQUAL_MEMORY(&before, &s_state, sizeof(before));
+        TEST_ASSERT_EQUAL(CAN_UPDATE_ACTION_NONE, s_action);
+    }
+    TEST_ASSERT_EQUAL_UINT32(0u, s_bootable_calls);
+    TEST_ASSERT_EQUAL_UINT32(0u, s_exit_prepare_calls);
+    TEST_ASSERT_EQUAL_UINT32(0u, s_abort_calls);
+}
+
+static void test_serial_query_does_not_disturb_a_session(void)
+{
+    TEST_ASSERT_EQUAL_HEX8(0x0Bu, CAN_UPDATE_CMD_SERIAL);  /* frozen opcode */
+
+    assert_integration_layer_queries_naked();                    /* IDLE        */
+    enter_transfer_phase();
+    assert_integration_layer_queries_naked();                    /* TRANSFER    */
+    stream_block(0u);
+    assert_integration_layer_queries_naked();                    /* mid-image   */
+    stream_block(CAN_UPDATE_WINDOW_SIZE);
+    stream_block(2u * CAN_UPDATE_WINDOW_SIZE);
+    assert_integration_layer_queries_naked();                    /* TRANSFERRED */
+    verify_good_crc();
+    assert_reply(CAN_UPDATE_CMD_VERIFY, CAN_UPDATE_OK, 0u);
+    assert_integration_layer_queries_naked();                    /* VERIFIED    */
+    TEST_ASSERT_TRUE(send_cmd(CAN_UPDATE_CMD_GO, 0xFFu, false, 0u));
+    assert_reply(CAN_UPDATE_CMD_GO, CAN_UPDATE_OK, 0u);
+    TEST_ASSERT_EQUAL(CAN_UPDATE_ACTION_RESET, s_action);
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(s_image, s_slot, TEST_IMAGE_SIZE);
+}
+
+/* The integration layer answers SERIAL only at DLC 8 and hands a shorter 0x0B frame to the
+ * engine, which NAKs it as malformed like any other frame, session untouched. */
+static void test_short_serial_frame_naks_as_malformed(void)
+{
+    static const uint8_t expected[8] = { 0x79, 0x0B, 0x05, 0x00, 0xFF, 0xFF, 0xFF, 0xFF };
+    static can_update_state_t before;
+    uint8_t d[8];
+
+    memset(d, 0xFF, sizeof(d));
+    d[0] = CAN_UPDATE_CMD_SERIAL;
+    enter_transfer_phase();
+    for (uint8_t dlc = 0u; dlc < 8u; dlc++) {
+        memcpy(&before, &s_state, sizeof(before));
+        memset(s_reply, 0, sizeof(s_reply));
+        TEST_ASSERT_TRUE(can_update_handle_frame(&s_state, s_cmd_id, dlc, d, s_reply, &s_action));
+        TEST_ASSERT_EQUAL_HEX8_ARRAY(expected, s_reply, sizeof(expected));
+        TEST_ASSERT_EQUAL_MEMORY(&before, &s_state, sizeof(before));
+        TEST_ASSERT_EQUAL(CAN_UPDATE_ACTION_NONE, s_action);
+    }
+}
+
+/* -----------------------------------------------------------------------------
+ * INFO / SERIAL reply encoding (can_update_encode_text_reply)
+ * ----------------------------------------------------------------------------- */
+static const uint8_t TEXT_10[] = "A7-000-IDU";
+static const uint8_t TEXT_32[] = "A7-999999-ODU-0123456789-ABCDEFG";
+
+static void test_text_reply_geometry_is_five_frames(void)
+{
+    TEST_ASSERT_EQUAL_UINT32(32u, CAN_UPDATE_TEXT_FIELD_SIZE);
+    TEST_ASSERT_EQUAL_UINT32(5u, CAN_UPDATE_TEXT_REPLY_FRAMES);
+    TEST_ASSERT_EQUAL_UINT32(40u, CAN_UPDATE_TEXT_REPLY_SIZE);
+    TEST_ASSERT_EQUAL_UINT32(10u, sizeof(TEXT_10) - 1u);
+    TEST_ASSERT_EQUAL_UINT32(32u, sizeof(TEXT_32) - 1u);
+}
+
+/* Encode into a buffer pre-filled with a value no reply byte takes here, and compare all 40
+ * bytes with the frames as they go on the bus. */
+static void assert_golden_text_reply(uint8_t cmd, const uint8_t *text, uint8_t text_len,
+                                     const uint8_t golden[5][8])
+{
+    uint8_t reply[CAN_UPDATE_TEXT_REPLY_SIZE];
+
+    memset(reply, 0xA5, sizeof(reply));
+    can_update_encode_text_reply(cmd, text, text_len, reply);
+    for (uint32_t frame = 0u; frame < 5u; frame++) {
+        TEST_ASSERT_EQUAL_HEX8_ARRAY(golden[frame], &reply[frame * 8u], 8u);
+    }
+}
+
+/* No text: length 0 and 32 zero bytes, with the query's own command echoed. */
+static void test_text_reply_golden_frames_length_0(void)
+{
+    static const uint8_t info[5][8] = {
+        {0x79, 0x07, 0x00, 0x01, 0xFF, 0xFF, 0xFF, 0xFF},
+        {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+        {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+        {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+        {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+    };
+    static const uint8_t serial[5][8] = {
+        {0x79, 0x0B, 0x00, 0x01, 0xFF, 0xFF, 0xFF, 0xFF},
+        {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+        {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+        {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+        {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+    };
+    assert_golden_text_reply(CAN_UPDATE_CMD_INFO, NULL, 0u, info);
+    assert_golden_text_reply(CAN_UPDATE_CMD_SERIAL, NULL, 0u, serial);
+}
+
+static void test_text_reply_golden_frames_length_10(void)
+{
+    static const uint8_t info[5][8] = {
+        {0x79, 0x07, 0x0A, 0x01, 0xFF, 0xFF, 0xFF, 0xFF},
+        {'A',  '7',  '-',  '0',  '0',  '0',  '-',  'I'},
+        {'D',  'U',  0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+        {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+        {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+    };
+    static const uint8_t serial[5][8] = {
+        {0x79, 0x0B, 0x0A, 0x01, 0xFF, 0xFF, 0xFF, 0xFF},
+        {'A',  '7',  '-',  '0',  '0',  '0',  '-',  'I'},
+        {'D',  'U',  0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+        {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+        {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+    };
+    assert_golden_text_reply(CAN_UPDATE_CMD_INFO, TEXT_10, 10u, info);
+    assert_golden_text_reply(CAN_UPDATE_CMD_SERIAL, TEXT_10, 10u, serial);
+}
+
+/* A 32-character text fills the field exactly: no padding. */
+static void test_text_reply_golden_frames_length_32(void)
+{
+    static const uint8_t info[5][8] = {
+        {0x79, 0x07, 0x20, 0x01, 0xFF, 0xFF, 0xFF, 0xFF},
+        {'A',  '7',  '-',  '9',  '9',  '9',  '9',  '9'},
+        {'9',  '-',  'O',  'D',  'U',  '-',  '0',  '1'},
+        {'2',  '3',  '4',  '5',  '6',  '7',  '8',  '9'},
+        {'-',  'A',  'B',  'C',  'D',  'E',  'F',  'G'},
+    };
+    static const uint8_t serial[5][8] = {
+        {0x79, 0x0B, 0x20, 0x01, 0xFF, 0xFF, 0xFF, 0xFF},
+        {'A',  '7',  '-',  '9',  '9',  '9',  '9',  '9'},
+        {'9',  '-',  'O',  'D',  'U',  '-',  '0',  '1'},
+        {'2',  '3',  '4',  '5',  '6',  '7',  '8',  '9'},
+        {'-',  'A',  'B',  'C',  'D',  'E',  'F',  'G'},
+    };
+    assert_golden_text_reply(CAN_UPDATE_CMD_INFO, TEXT_32, 32u, info);
+    assert_golden_text_reply(CAN_UPDATE_CMD_SERIAL, TEXT_32, 32u, serial);
+}
+
+/* Nothing is written past the 40 reply bytes, whatever the length. */
+static void test_text_reply_stays_inside_the_reply(void)
+{
+    static const uint8_t lengths[] = { 0u, 10u, 32u };
+    uint8_t guarded[CAN_UPDATE_TEXT_REPLY_SIZE + 8u];
+
+    for (uint32_t i = 0u; i < sizeof(lengths); i++) {
+        memset(guarded, 0xA5, sizeof(guarded));
+        can_update_encode_text_reply(CAN_UPDATE_CMD_SERIAL, TEXT_32, lengths[i], guarded);
+        for (uint32_t b = CAN_UPDATE_TEXT_REPLY_SIZE; b < sizeof(guarded); b++) {
+            TEST_ASSERT_EQUAL_HEX8(0xA5u, guarded[b]);
+        }
+    }
+}
+
+/* A length the field cannot hold is "no text", never a copy past the field. */
+static void test_text_reply_length_over_the_field_encodes_no_text(void)
+{
+    static const uint8_t no_text_header[8] = {0x79, 0x0B, 0x00, 0x01, 0xFF, 0xFF, 0xFF, 0xFF};
+    static const uint8_t too_long[] = { 33u, 64u, 255u };
+    uint8_t oversized[255];
+    uint8_t guarded[CAN_UPDATE_TEXT_REPLY_SIZE + 8u];
+
+    memset(oversized, 'X', sizeof(oversized));
+    for (uint32_t i = 0u; i < sizeof(too_long); i++) {
+        memset(guarded, 0xA5, sizeof(guarded));
+        can_update_encode_text_reply(CAN_UPDATE_CMD_SERIAL, oversized, too_long[i], guarded);
+        TEST_ASSERT_EQUAL_HEX8_ARRAY(no_text_header, guarded, 8u);
+        for (uint32_t b = 8u; b < CAN_UPDATE_TEXT_REPLY_SIZE; b++) {
+            TEST_ASSERT_EQUAL_HEX8(0x00u, guarded[b]);
+        }
+        for (uint32_t b = CAN_UPDATE_TEXT_REPLY_SIZE; b < sizeof(guarded); b++) {
+            TEST_ASSERT_EQUAL_HEX8(0xA5u, guarded[b]);
+        }
+    }
+}
+
+/* Adding 0x0B left its neighbours alone: 0x08/0x09 keep their byte-exact unknown-command NAK
+ * and 0x0A still releases the node, also right after a SERIAL query. */
+static void test_serial_opcode_leaves_app_control_and_exit_unchanged(void)
+{
+    static const uint8_t app_info_nak[8] = { 0x79, 0x08, 0x05, 0x00, 0xFF, 0xFF, 0xFF, 0xFF };
+    static const uint8_t enter_nak[8]    = { 0x79, 0x09, 0x05, 0x00, 0xFF, 0xFF, 0xFF, 0xFF };
+    static const uint8_t exit_ack[8]     = { 0x79, 0x0A, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF };
+
+    TEST_ASSERT_EQUAL_HEX8(0x08u, CAN_UPDATE_CMD_APP_INFO);
+    TEST_ASSERT_EQUAL_HEX8(0x09u, CAN_UPDATE_CMD_ENTER_UPDATER);
+    TEST_ASSERT_EQUAL_HEX8(0x0Au, CAN_UPDATE_CMD_EXIT_UPDATER);
+
+    assert_integration_layer_queries_naked();
+    TEST_ASSERT_TRUE(send_cmd(CAN_UPDATE_CMD_APP_INFO, CAN_UPDATE_PROTOCOL_VERSION, false, 0u));
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(app_info_nak, s_reply, sizeof(app_info_nak));
+    TEST_ASSERT_TRUE(send_cmd(CAN_UPDATE_CMD_ENTER_UPDATER, CAN_UPDATE_PROTOCOL_VERSION, true,
+                              CAN_UPDATE_ENTER_KEY));
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(enter_nak, s_reply, sizeof(enter_nak));
+    TEST_ASSERT_EQUAL(CAN_UPDATE_ACTION_NONE, s_action);
+
+    assert_integration_layer_queries_naked();
+    TEST_ASSERT_TRUE(send_cmd(CAN_UPDATE_CMD_EXIT_UPDATER, CAN_UPDATE_PROTOCOL_VERSION, true,
+                              CAN_UPDATE_ENTER_KEY));
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(exit_ack, s_reply, sizeof(exit_ack));
+    TEST_ASSERT_EQUAL(CAN_UPDATE_ACTION_EXIT, s_action);
+    TEST_ASSERT_EQUAL_UINT32(1u, s_exit_prepare_calls);
+}
+
+/* EXIT_UPDATER (0x0A): accepted in any phase until GO has activated a slot, and only with a
+ * bootable app (can_update.h). Every NAK carries arg 0x0A (v1.4.0+). */
+static bool send_exit(void)
+{
+    return send_cmd(CAN_UPDATE_CMD_EXIT_UPDATER, CAN_UPDATE_PROTOCOL_VERSION, true,
+                    CAN_UPDATE_ENTER_KEY);
+}
+
+static void assert_exit_refused(uint8_t err)
+{
+    assert_reply(CAN_UPDATE_CMD_EXIT_UPDATER, err, CAN_UPDATE_EXIT_NAK_ARG);
+    TEST_ASSERT_EQUAL(CAN_UPDATE_ACTION_NONE, s_action);
+    TEST_ASSERT_EQUAL_UINT32(0u, s_exit_prepare_calls);
+}
+
+static void test_exit_updater_acks_clears_counters_and_requests_exit(void)
+{
+    static const uint8_t expected[8] = { 0x79, 0x0A, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF };
+    TEST_ASSERT_TRUE(send_exit());
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(expected, s_reply, 8);
+    TEST_ASSERT_EQUAL(CAN_UPDATE_ACTION_EXIT, s_action);
+    TEST_ASSERT_EQUAL_UINT32(1u, s_bootable_calls);
+    TEST_ASSERT_EQUAL_UINT32(1u, s_exit_prepare_calls);
+    TEST_ASSERT_EQUAL_UINT32(0u, s_activate_calls);  /* the boot selection is never written */
+}
+
+static void test_exit_updater_without_bootable_app_naks_no_app_and_stays_parked(void)
+{
+    static const uint8_t expected[8] = { 0x79, 0x0A, 0x07, 0x0A, 0xFF, 0xFF, 0xFF, 0xFF };
+    s_app_bootable = false;
+    TEST_ASSERT_TRUE(send_exit());
+    assert_exit_refused(CAN_UPDATE_ERR_NO_APP);
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(expected, s_reply, 8);
+
+    s_app_bootable = true;  /* the refusal changed nothing: a retry succeeds */
+    TEST_ASSERT_TRUE(send_exit());
+    TEST_ASSERT_EQUAL(CAN_UPDATE_ACTION_EXIT, s_action);
+}
+
+static void test_exit_updater_counter_clear_failure_naks_flash_and_stays_parked(void)
+{
+    s_fail_exit_prepare = true;
+    TEST_ASSERT_TRUE(send_exit());
+    assert_reply(CAN_UPDATE_CMD_EXIT_UPDATER, CAN_UPDATE_ERR_FLASH, CAN_UPDATE_EXIT_NAK_ARG);
+    TEST_ASSERT_EQUAL(CAN_UPDATE_ACTION_NONE, s_action);
+    TEST_ASSERT_EQUAL_UINT32(0u, s_abort_calls);
+}
+
+static void test_exit_updater_without_hal_hooks_naks_no_app(void)
+{
+    static const can_update_hal_t bare = {
+        .slot_size = TEST_SLOT_SIZE, .slot_erase = fake_slot_erase, .slot_program = fake_slot_program,
+        .slot_read = fake_slot_read, .slot_commit = fake_slot_commit, .slot_activate = fake_slot_activate,
+    };
+    can_update_init(&s_state, &bare, s_cmd_id);
+    TEST_ASSERT_TRUE(send_exit());
+    assert_exit_refused(CAN_UPDATE_ERR_NO_APP);
+}
+
+static void test_exit_updater_bad_version_key_or_dlc_naks_state(void)
+{
+    TEST_ASSERT_TRUE(send_cmd(CAN_UPDATE_CMD_EXIT_UPDATER, 0x02u, true, CAN_UPDATE_ENTER_KEY));
+    assert_exit_refused(CAN_UPDATE_ERR_STATE);
+    TEST_ASSERT_TRUE(send_cmd(CAN_UPDATE_CMD_EXIT_UPDATER, CAN_UPDATE_PROTOCOL_VERSION, true,
+                              CAN_UPDATE_ENTER_KEY ^ 1u));
+    assert_exit_refused(CAN_UPDATE_ERR_STATE);
+    TEST_ASSERT_TRUE(send_cmd(CAN_UPDATE_CMD_EXIT_UPDATER, CAN_UPDATE_PROTOCOL_VERSION, false, 0u));
+    assert_exit_refused(CAN_UPDATE_ERR_STATE);
+
+    uint8_t d[8] = { CAN_UPDATE_CMD_EXIT_UPDATER, CAN_UPDATE_PROTOCOL_VERSION, 0xFE, 0xCA, 0x07, 0xB0, 0xFF, 0xFF };
+    TEST_ASSERT_TRUE(can_update_handle_frame(&s_state, s_cmd_id, 7u, d, s_reply, &s_action));
+    assert_exit_refused(CAN_UPDATE_ERR_STATE);  /* a short frame still carries the EXIT-aware arg */
+    TEST_ASSERT_EQUAL_UINT32(0u, s_bootable_calls);  /* a bad request never reaches the target */
+}
+
+static void assert_exit_accepted_in_session(can_update_phase_t phase)
+{
+    TEST_ASSERT_EQUAL(phase, s_state.phase);
+    const uint32_t aborts = s_abort_calls;
+    TEST_ASSERT_TRUE(send_exit());
+    assert_reply(CAN_UPDATE_CMD_EXIT_UPDATER, CAN_UPDATE_OK, 0u);
+    TEST_ASSERT_EQUAL(CAN_UPDATE_ACTION_EXIT, s_action);
+    TEST_ASSERT_EQUAL_UINT32(aborts + 1u, s_abort_calls);
+    TEST_ASSERT_FALSE(s_session_open);                  /* the OTA handle is closed          */
+    TEST_ASSERT_EQUAL(CAN_UPDATE_PHASE_IDLE, s_state.phase);
+    TEST_ASSERT_EQUAL_UINT32(0u, s_activate_calls);     /* the abandoned slot is never selected */
+}
+
+static void test_exit_updater_accepted_in_every_phase_before_go(void)
+{
+    /* Each phase gets a fresh engine: the accepted EXIT ends the session. */
+    for (int phase = CAN_UPDATE_PHASE_IDLE; phase <= CAN_UPDATE_PHASE_VERIFIED; ++phase) {
+        setUp();
+        if (phase >= CAN_UPDATE_PHASE_GREETED) {
+            TEST_ASSERT_TRUE(send_cmd(CAN_UPDATE_CMD_HELLO, CAN_UPDATE_PROTOCOL_VERSION, false, 0u));
+        }
+        if (phase >= CAN_UPDATE_PHASE_SIZED) {
+            TEST_ASSERT_TRUE(send_cmd(CAN_UPDATE_CMD_SIZE, 0xFFu, true, TEST_IMAGE_SIZE));
+        }
+        if (phase >= CAN_UPDATE_PHASE_TRANSFER) {
+            TEST_ASSERT_TRUE(send_cmd(CAN_UPDATE_CMD_ERASE, 0xFFu, false, 0u));
+        }
+        if (phase >= CAN_UPDATE_PHASE_TRANSFERRED) {
+            s_seq = 0u;
+            stream_block(0u);
+            stream_block(CAN_UPDATE_WINDOW_SIZE);
+            stream_block(2u * CAN_UPDATE_WINDOW_SIZE);
+        }
+        if (phase == CAN_UPDATE_PHASE_VERIFIED) {
+            verify_good_crc();
+            assert_reply(CAN_UPDATE_CMD_VERIFY, CAN_UPDATE_OK, 0u);
+        }
+        if (phase == CAN_UPDATE_PHASE_IDLE) {
+            TEST_ASSERT_TRUE(send_exit());
+            TEST_ASSERT_EQUAL(CAN_UPDATE_ACTION_EXIT, s_action);
+        } else {
+            assert_exit_accepted_in_session(phase);
+        }
+    }
+}
+
+static void test_exit_updater_mid_transfer_is_accepted_and_the_session_is_gone(void)
+{
+    TEST_ASSERT_TRUE(send_cmd(CAN_UPDATE_CMD_HELLO, CAN_UPDATE_PROTOCOL_VERSION, false, 0u));
+    TEST_ASSERT_TRUE(send_cmd(CAN_UPDATE_CMD_SIZE, 0xFFu, true, TEST_IMAGE_SIZE));
+    TEST_ASSERT_TRUE(send_cmd(CAN_UPDATE_CMD_ERASE, 0xFFu, false, 0u));
+    s_seq = 0u;
+    stream_block(0u);
+    assert_exit_accepted_in_session(CAN_UPDATE_PHASE_TRANSFER);
+    /* DATA after the accepted EXIT is out of order: nothing continues the dead session. */
+    TEST_ASSERT_TRUE(send_cmd(CAN_UPDATE_CMD_DATA, 0u, false, 0u));
+    TEST_ASSERT_EQUAL_HEX8(CAN_UPDATE_ERR_STATE, s_reply[2]);
+}
+
+static void test_exit_updater_refused_without_a_bootable_app_keeps_the_session(void)
+{
+    TEST_ASSERT_TRUE(send_cmd(CAN_UPDATE_CMD_HELLO, CAN_UPDATE_PROTOCOL_VERSION, false, 0u));
+    TEST_ASSERT_TRUE(send_cmd(CAN_UPDATE_CMD_SIZE, 0xFFu, true, TEST_IMAGE_SIZE));
+    TEST_ASSERT_TRUE(send_cmd(CAN_UPDATE_CMD_ERASE, 0xFFu, false, 0u));
+    s_app_bootable = false;
+    TEST_ASSERT_TRUE(send_exit());
+    assert_exit_refused(CAN_UPDATE_ERR_NO_APP);
+    TEST_ASSERT_EQUAL(CAN_UPDATE_PHASE_TRANSFER, s_state.phase);
+    TEST_ASSERT_EQUAL_UINT32(0u, s_abort_calls);
+}
+
+static void test_exit_updater_refused_after_go_activated_a_slot(void)
+{
+    TEST_ASSERT_TRUE(send_cmd(CAN_UPDATE_CMD_HELLO, CAN_UPDATE_PROTOCOL_VERSION, false, 0u));
+    TEST_ASSERT_TRUE(send_cmd(CAN_UPDATE_CMD_SIZE, 0xFFu, true, TEST_IMAGE_SIZE));
+    TEST_ASSERT_TRUE(send_cmd(CAN_UPDATE_CMD_ERASE, 0xFFu, false, 0u));
+    s_seq = 0u;
+    stream_block(0u);
+    stream_block(CAN_UPDATE_WINDOW_SIZE);
+    stream_block(2u * CAN_UPDATE_WINDOW_SIZE);
+    verify_good_crc();
+    assert_reply(CAN_UPDATE_CMD_VERIFY, CAN_UPDATE_OK, 0u);
+
+    /* A failed GO activated nothing: EXIT stays possible. */
+    s_fail_next_activate = true;
+    TEST_ASSERT_TRUE(send_cmd(CAN_UPDATE_CMD_GO, 0xFFu, false, 0u));
+    assert_reply(CAN_UPDATE_CMD_GO, CAN_UPDATE_ERR_FLASH, 0u);
+    TEST_ASSERT_EQUAL(CAN_UPDATE_PHASE_VERIFIED, s_state.phase);
+
+    TEST_ASSERT_TRUE(send_cmd(CAN_UPDATE_CMD_GO, 0xFFu, false, 0u));
+    assert_reply(CAN_UPDATE_CMD_GO, CAN_UPDATE_OK, 0u);
+    TEST_ASSERT_EQUAL(CAN_UPDATE_ACTION_RESET, s_action);
+
+    TEST_ASSERT_TRUE(send_exit());  /* the reset is under way: no release after activation */
+    assert_exit_refused(CAN_UPDATE_ERR_STATE);
+    TEST_ASSERT_EQUAL_UINT32(0u, s_abort_calls);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -614,5 +1041,23 @@ int main(void)
     RUN_TEST(test_malformed_dlc_naks_state);
     RUN_TEST(test_custom_cmd_id_is_matched_and_default_ignored);
     RUN_TEST(test_app_control_opcodes_naked_in_every_phase);
+    RUN_TEST(test_serial_query_does_not_disturb_a_session);
+    RUN_TEST(test_short_serial_frame_naks_as_malformed);
+    RUN_TEST(test_text_reply_geometry_is_five_frames);
+    RUN_TEST(test_text_reply_golden_frames_length_0);
+    RUN_TEST(test_text_reply_golden_frames_length_10);
+    RUN_TEST(test_text_reply_golden_frames_length_32);
+    RUN_TEST(test_text_reply_stays_inside_the_reply);
+    RUN_TEST(test_text_reply_length_over_the_field_encodes_no_text);
+    RUN_TEST(test_serial_opcode_leaves_app_control_and_exit_unchanged);
+    RUN_TEST(test_exit_updater_acks_clears_counters_and_requests_exit);
+    RUN_TEST(test_exit_updater_without_bootable_app_naks_no_app_and_stays_parked);
+    RUN_TEST(test_exit_updater_counter_clear_failure_naks_flash_and_stays_parked);
+    RUN_TEST(test_exit_updater_without_hal_hooks_naks_no_app);
+    RUN_TEST(test_exit_updater_bad_version_key_or_dlc_naks_state);
+    RUN_TEST(test_exit_updater_accepted_in_every_phase_before_go);
+    RUN_TEST(test_exit_updater_mid_transfer_is_accepted_and_the_session_is_gone);
+    RUN_TEST(test_exit_updater_refused_without_a_bootable_app_keeps_the_session);
+    RUN_TEST(test_exit_updater_refused_after_go_activated_a_slot);
     return UNITY_END();
 }

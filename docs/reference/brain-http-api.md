@@ -123,17 +123,24 @@ probed. Each ID is probed once with APP_INFO within a **300 ms total
 deadline**, listening on any standard reply ID. A running app answers with its
 complete 9-frame reply (`mode:"app"`); an updater NAKs it, then answers an
 INFO exchange for its name (`mode:"updater"`, the header plus four name frames
-on the same ID). Silent IDs cost one window, so an empty/default scan still
+on the same ID) and one SERIAL query for its
+[unit serial](can-protocol.md#serial-the-unit-serial). Silent IDs cost one window, so an empty/default scan still
 takes about **11.4 s**. With one parked, unprovisioned node and one running
 app, expect:
 
 ```json
-{"nodes":[{"cmd_id":5,"reply_id":6,"mode":"app","protocol":1,"project":"node_app","version":"v2.4.1"},{"cmd_id":1950,"reply_id":1951,"mode":"updater","name":"","protocol":1}],"truncated":false}
+{"nodes":[{"cmd_id":5,"reply_id":6,"mode":"app","protocol":1,"project":"node_app","version":"v2.4.1"},{"cmd_id":1950,"reply_id":1951,"mode":"updater","name":"","protocol":1,"serial":""}],"truncated":false}
 ```
 
 Each entry always has `cmd_id`, `reply_id`, `mode` and `protocol`. `updater`
 entries add `name` (as before); `app` entries add `project` and `version`
-instead of a name. Clients that only know updaters should skip entries whose
+instead of a name. An `updater` entry also carries `serial` when the updater
+answered SERIAL: the unit serial, or `""` when none is provisioned. The field
+is **absent** when the serial is unknown (an updater that predates SERIAL, one
+that received DATA of a firmware transfer within the last 2 s, or a lost or
+malformed reply) and on
+every `app` entry, so existing clients see the entries they
+already parse. Clients that only know updaters should skip entries whose
 `mode` is not `updater`, and treat a missing `mode` as `updater` (older
 firmware). Flash an `app` with the same IDs: `/node/flash` sends ENTER_UPDATER
 first.

@@ -22,9 +22,15 @@ already runs all CTest suites.
 
 ## What they cover
 
-- The shared pure-logic core in `src/boot/`: protocol engine, CRC32,
-  config-block parser, **`test_board_profile`** (both SOLO golden 24-byte v1
-  records and the 56-byte v2 records in `tests/vectors/board_profile_v2.txt`,
+- The shared pure-logic core in `src/boot/`: protocol engine (`test_can_update`,
+  including the INFO / SERIAL reply encoding as golden frames at text lengths
+  0, 10 and 32, the engine's byte-exact NAK of `0x0B` with the session
+  untouched in every phase, and a short `0x0B` frame NAKed as malformed), CRC32,
+  config-block parser, **`test_serial_record`** (the unit serial record: valid
+  and 32-character records, every rejection including a serial byte outside
+  printable ASCII, erased and all-zero flash, and the shared 44-byte golden
+  record for `A7-000-IDU`), **`test_board_profile`** (both SOLO golden 24-byte v1
+  records and the 56-byte v2 records (ODU, IDU, Interaction) in `tests/vectors/board_profile_v2.txt`,
   v1 read through a v2-sized buffer, default fallback, invalid
   header/CRC/rules for both versions, hold-HIGH and I2C rules, reserved fields
   and unused write pairs, high GPIOs, both encoders and bitrate codes),
@@ -32,7 +38,10 @@ already runs all CTest suites.
   open-drain bus and slave: exact bit sequence of one write, NACK, UM10204 bus
   clear with idle/stuck/permanently stuck SDA, clock-stretch budget, the SOLO
   ODU sequence and the 4,475 us worst-case bound), app-control codec (`test_app_control`, with golden
-  vectors shared with `can_flash.py --selftest`), package parser
+  vectors shared with `can_flash.py --selftest`, including EXIT_UPDATER's request
+  and its updater-only reply classification including the legacy NAK), the otadata
+  slot decision (`test_ota_select`: VALID, NEW, PENDING with and without an older
+  VALID entry, erased, bad CRC, sequence wrap), package parser
   (`test_update_pkg`), boot counter, and the RA4M1 image validator kept as
   prior art.
 - The SLCAN codec in `components/slcan_codec/`.
@@ -43,7 +52,15 @@ already runs all CTest suites.
   intermediate and final ACKs, final-frame loss, node reset/restart,
   CRC/image rejection, size/timeout errors, three-node discovery, mixed app/updater discovery
   (`can_flash_host_discover`) and every
-  name length 0..32. A 5099-byte deterministic image was cross-checked against
+  name length 0..32. The SERIAL query (`can_flash_host_serial`) is covered for
+  a provisioned serial at every length, none provisioned, an older updater's
+  NAK, silence, a running app, a short burst, non-zero padding, an oversized
+  length, a malformed DLC, non-printable bytes, frames of other traffic inside
+  the INFO and SERIAL replies, a slow burst against the attempt deadline, an
+  abandoned transfer (read on the second attempt, session untouched) and
+  discovery with a node mid-transfer (listed, serial unknown, one extra
+  window). The fake node restates the updater's 2 s quiet rule; the rule's own
+  code in `node_updater/main/main.c` is bench-tested, not host-tested. A 5099-byte deterministic image was cross-checked against
   the actual Python `CanFlasher`: all **857 frames / 6856 payload bytes**
   (HELLO through GO, including padding and sequence bytes) matched, CRC32
   `0xBBCFA65A`.

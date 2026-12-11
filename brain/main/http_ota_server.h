@@ -21,7 +21,8 @@
  *   POST /ota  raw app image as the request body (Content-Length required),
  *              streamed into ota_update; on success the board restarts
  *              about a second after the reply.
- *   GET  /node/scan?from=0x700&to=0x71F  discover parked nodes (JSON)
+ *   GET  /node/scan?from=0x700&to=0x71F  discover nodes (JSON); a parked updater
+ *              that answers SERIAL adds "serial" ("" = none provisioned)
  *   POST /node/flash?cmd=0x79E&reply=0x79F  stage a raw node .bin, then 202
  *   POST /node/recover?cmd=0x79E&reply=0x79F  pulse node EN, then probe INFO;
  *              202 accepted, 400 invalid IDs, 409 busy, 503 CAN unavailable

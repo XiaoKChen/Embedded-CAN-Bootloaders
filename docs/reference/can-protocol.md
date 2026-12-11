@@ -28,7 +28,7 @@ discovery (`--scan`) and `SERIAL (0x0B)` for the per-board unit serial.
 | APP_INFO | `0x08` | byte1 = protocol version | answered by a **running app** only (9-frame reply) |
 | ENTER_UPDATER | `0x09` | byte1 = protocol version, bytes2..5 = key `0xB007CAFE` (uint32 LE) | running app ACKs, then restarts into its updater |
 | EXIT_UPDATER | `0x0A` | byte1 = protocol version, bytes2..5 = key `0xB007CAFE` (uint32 LE) | answered by the **parked updater** only (`c-cpp-esp32-v1.4.0`+): ACKs, then restarts into the app `otadata` selects. See [EXIT_UPDATER](#exit_updater-releasing-a-parked-node) |
-| SERIAL | `0x0B` | — | answered by the **parked updater** only: its unit serial (5-frame reply). See [SERIAL](#serial-the-unit-serial) |
+| SERIAL | `0x0B` | — | answered by the **parked updater** only (`c-cpp-esp32-v1.5.0`+): its unit serial (5-frame reply). See [SERIAL](#serial-the-unit-serial) |
 
 Replies: ACK `{0x79, cmd_echo, 0x00, arg, ...}` / NAK `{0x79, cmd_echo, err, arg, ...}`
 with err `0x01` unexpected seq (arg = seq to rewind to), `0x02` flash failure,
@@ -104,7 +104,7 @@ The serial is per board; the INFO name is per product.
 | Reply, frame 0 | `{0x79, 0x0B, serial_len, 0x01, 0xFF, 0xFF, 0xFF, 0xFF}` on the reply ID; byte 3 is the protocol version |
 | Reply, frames 1..4 | the 32-byte serial field, `0x00`-padded past `serial_len` |
 | No serial provisioned | the same five frames with `serial_len` 0 and 32 zero bytes |
-| Updater without SERIAL | one frame, the unknown-command NAK `{0x79, 0x0B, 0x05, 0x00, ...}` |
+| Updater without SERIAL (`c-cpp-esp32-v1.4.0` and older) | one frame, the unknown-command NAK `{0x79, 0x0B, 0x05, 0x00, ...}` |
 
 The updater validates the record (magic, version, length `0..32`, CRC, and
 every serial byte printable ASCII `0x20..0x7E`), so no control character ever

@@ -118,7 +118,7 @@ The IDU is both a brain and a CAN node: its application must answer APP_INFO and
 
 ## Unit serial record
 
-A per-board serial such as `S3-001-IDU`, provisioned at flash time. The record is 44 bytes at `cancfg + 0x100` (the same record, at config base + `0x100`, on every bootloader variant), little-endian, and independent of the v2 block and the board profile. Firmware only reads it.
+A per-board serial such as `S3-001-IDU`, provisioned at flash time and reported by the updater from `c-cpp-esp32-v1.5.0`. The record is 44 bytes at `cancfg + 0x100` (the same record, at config base + `0x100`, on every bootloader variant), little-endian, and independent of the v2 block and the board profile. Firmware only reads it.
 
 | Offset | Type | Field | Rule |
 |---|---|---|---|

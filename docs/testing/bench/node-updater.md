@@ -271,6 +271,15 @@ and [first flash](../../getting-started/first-flash.md).
       node and run `can_flash.py --info`: `SERIAL: '<serial>'`, and the same
       text in `--scan` and in the brain's `/node/scan` (`"serial"`). Erase the
       record again: `SERIAL: not provisioned` and `"serial":""`.
+- [x] **Unit serial written, kept and shown over USB (short serial):**
+      `esp-prog2-flasher --flash-solo <preset> --serial <serial>` writes the
+      record; the updater's USB serial-number string is the serial; a second
+      `--flash-solo` without `--serial`, started on the updater's port, reaches
+      ROM download through the 1200-baud touch and keeps the serial.
+      **2026-12-10, Interaction (`node-16MB`), build `55e2d5a`, flasher v4.1.0:**
+      USB serial `SX-XXX-IDU`, product "SOLO IDU Interaction"; the keep run
+      logged `Keeping the unit serial already on the board: "SX-XXX-IDU"`;
+      `ota_0`, `ota_1` and NVS were unchanged.
 - [ ] **Unit serial over USB:** with a 31-character serial the USB
       serial-number string is the whole serial (not the MAC), and Windows
       assigns a COM port of its own to it. With a 32-character serial the USB
